@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "Muse2API Nhập Cookie",
+    "description": "Tên tiện ích"
+  },
+  "extDesc": {
+    "message": "Đồng bộ Cookie đăng nhập muse.ai sang dịch vụ muse2api chỉ với 1 click. Không cần cài Python hay mở terminal.",
+    "description": "Mô tả tiện ích"
+  }
+}

@@ -1,6 +1,6 @@
 FROM python:3.11-slim-bookworm
 
-# 基础环境与 Chromium 安装
+# Môi trường nền tảng và cấu hình Chromium
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     MUSE2API_HOME=/app \
@@ -15,7 +15,7 @@ LABEL org.opencontainers.image.revision=$BUILD_SHA
 
 WORKDIR /app
 
-# 安装 Chromium、中文字体与核心依赖
+# Cài đặt Chromium, phông chữ và các gói phụ thuộc cốt lõi
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     ffmpeg \
@@ -28,17 +28,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# 安装 Python 依赖
+# Cài đặt thư viện Python phụ thuộc
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 复制代码与必要目录
+# Sao chép mã nguồn và các thư mục cần thiết
 COPY admin.html app.py cdp.py config.py engine.py store.py proxy.py generation_timing.py thumbnails.py version.json ./
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
 COPY tools/ ./tools/
 
-# 创建持久化数据目录
+# Tạo thư mục lưu trữ dữ liệu bền vững
 RUN mkdir -p /app/data/media /app/data/downloads /root/muse2api-profiles
 
 VOLUME ["/app/data"]

@@ -12,12 +12,12 @@ const STORE = 'muse2api_ext_cfg';
 const ESSENTIAL = ['hatch_sess'];
 
 /* ================= 界面语言 / UI language =================
- * 中文是源语言；英文通过下面的词典替换。
- * 新增中文文案时，请在 I18N_EN（整句，可含 {name} 占位符）或 I18N_EN_PATTERNS（服务端返回的含变量文案）里补上英文。 */
+ * 中文是源语言；越南语和英文通过下面的词典替换。
+ * 新增中文文案时，请在 I18N_VI / I18N_EN（整句，可含 {name} 占位符）或 I18N_VI_PATTERNS / I18N_EN_PATTERNS（服务端返回的含变量文案）里补上译文。 */
 const LANG_STORE = 'muse2api_lang';
 const LANG = (() => {
-  try { const v = localStorage.getItem(LANG_STORE); if (v === 'zh' || v === 'en') return v; } catch (e) {}
-  return /^zh\b/i.test(navigator.language || '') ? 'zh' : 'en';
+  try { const v = localStorage.getItem(LANG_STORE); if (v === 'vi' || v === 'en' || v === 'zh') return v; } catch (e) {}
+  return 'vi';
 })();
 function setLang(v) {
   try { localStorage.setItem(LANG_STORE, v); } catch (e) {}
@@ -82,11 +82,73 @@ const I18N_EN_PATTERNS = [
   [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Missing core cookies: $1; this account may not be able to generate'],
 ];
 
+/* 整句：中文 → 越南语 */
+const I18N_VI = {
+  // popup.html 静态文案
+  'Muse2API Cookie 导入': 'Muse2API Nhập Cookie',
+  '把当前浏览器里 muse.ai 的登录态，一键同步到你的 muse2api 服务。':
+    'Đồng bộ phiên đăng nhập muse.ai từ trình duyệt này sang dịch vụ muse2api chỉ với 1 click.',
+  '服务地址（BASE URL）': 'Địa chỉ dịch vụ (BASE URL)',
+  '账号标签（可留空）': 'Nhãn tài khoản (có thể để trống)',
+  '例如 muse-main': 'Ví dụ: muse-main',
+  '读取并导入': 'Đọc và nhập',
+  // popup.js 日志 / 状态
+  '请先填服务地址': 'Vui lòng nhập địa chỉ dịch vụ trước',
+  '请先填 API Key': 'Vui lòng nhập API Key trước',
+  '正在读取 muse.ai 的 Cookie…': 'Đang đọc Cookie của muse.ai…',
+  '无法确认当前窗口的 Cookie 存储区。请在已登录 Muse 的窗口中打开扩展，并确认已允许扩展在无痕/InPrivate 模式运行。':
+    'Không xác định được vùng lưu trữ Cookie của cửa sổ hiện tại. Hãy mở tiện ích trong cửa sổ đang đăng nhập Muse và bật quyền chạy ở chế độ Ẩn danh/InPrivate nếu cần.',
+  '正在读取当前{window}窗口的 muse.ai Cookie…': 'Đang đọc Cookie muse.ai từ cửa sổ {window} hiện tại…',
+  '无痕/InPrivate': 'Ẩn danh/InPrivate',
+  '普通': 'thường',
+  '\nCookie 来源：当前{window}窗口。导入仅保存登录态，请到管理页测试账号。':
+    '\nNguồn Cookie: cửa sổ {window} hiện tại. Việc nhập chỉ lưu phiên đăng nhập, hãy vào trang quản trị để thử tài khoản.',
+  '没读到 muse.ai 的 Cookie。\n请先在这个浏览器里打开并登录 https://muse.ai/ ，再回来点一次。':
+    'Không đọc được Cookie của muse.ai.\nHãy mở và đăng nhập https://muse.ai/ trên trình duyệt này trước, sau đó quay lại nhấn lại.',
+  '读到 {n} 条 Cookie，但缺核心项：{missing}\n未读到登录会话，请检查当前浏览器的登录状态和扩展权限。':
+    'Đã đọc {n} Cookie nhưng thiếu mục cốt lõi: {missing}\nKhông lấy được phiên đăng nhập, hãy kiểm tra trạng thái đăng nhập và quyền của tiện ích.',
+  '读到 {n} 条 Cookie，正在上传到 {base} …': 'Đã đọc {n} Cookie, đang tải lên {base} …',
+  'API Key 不对（服务返回 401）。\n请到管理页「账号池」页顶部复制正确的 API Key。':
+    'API Key không đúng (dịch vụ trả về 401).\nHãy sao chép lại API Key đúng ở đầu tab "Pool tài khoản" trên trang quản trị.',
+  '导入失败：HTTP {status}\n{body}': 'Nhập thất bại: HTTP {status}\n{body}',
+  '(自动)': '(tự động)',
+  '未知': 'chưa rõ',
+  '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
+    '✓ Nhập thành công\nNhãn tài khoản: {label}\nID tài khoản: {id}\nSố lượng Cookie: {count}\nHết hạn lúc: {expires}\n',
+  '\n注意：{warning}': '\nLưu ý: {warning}',
+  '出错了：{msg}\n\n常见原因：\n· 服务地址填错或服务没启动\n· 这个地址不是 https（或证书不被信任）\n· 浏览器拦截了跨域请求':
+    'Đã xảy ra lỗi: {msg}\n\nNguyên nhân thường gặp:\n· Nhập sai địa chỉ dịch vụ hoặc dịch vụ chưa chạy\n· Địa chỉ không phải https (hoặc chứng chỉ chưa được tin cậy)\n· Trình duyệt chặn yêu cầu khác nguồn (CORS)',
+  // 服务端（/admin/accounts）可能返回的整句
+  '未解析到任何 cookie，请检查格式': 'Không phân tích được cookie nào, hãy kiểm tra định dạng',
+  '缺少 Authorization: Bearer <key>': 'Thiếu Authorization: Bearer <key>',
+  'API key 无效': 'API key không hợp lệ',
+};
+
+/* 含富文本的块：data-i18n="key" → 越南语 innerHTML */
+const I18N_VI_HTML = {
+  steps: '<b>Trước khi dùng hãy kiểm tra 2 điều sau:</b><br>\n'
+    + '    1. Bạn đã đăng nhập <a href="https://muse.ai/" target="_blank"\n'
+    + '       style="color:#4f8cff">muse.ai</a> trong <b>trình duyệt này</b> (nhìn thấy giao diện chat).<br>\n'
+    + '    2. Đã điền Địa chỉ dịch vụ và API Key ở trên (có thể sao chép ở đầu tab "Pool tài khoản" trong trang quản trị muse2api).',
+  foot: 'Tiện ích này chỉ làm đúng một việc: dùng API <code>chrome.cookies</code> của trình duyệt để đọc\n'
+    + '    Cookie của muse.ai (bao gồm các cookie httpOnly) và gửi POST tới địa chỉ dịch vụ bạn nhập.\n'
+    + '    Không thu thập hay gửi dữ liệu lên bất kỳ máy chủ bên thứ ba nào.',
+};
+
+/* 服务端返回的含变量文案（越南语）：[正则, 替换串] */
+const I18N_VI_PATTERNS = [
+  [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Thiếu cookie cốt lõi: $1; tài khoản này có thể không tạo được nội dung'],
+];
+
+const I18N_DICT = LANG === 'vi' ? I18N_VI : (LANG === 'en' ? I18N_EN : null);
+const I18N_HTML = LANG === 'vi' ? I18N_VI_HTML : (LANG === 'en' ? I18N_EN_HTML : null);
+const I18N_PATTERNS = LANG === 'vi' ? I18N_VI_PATTERNS : (LANG === 'en' ? I18N_EN_PATTERNS : null);
+
 function t(s, vars) {
   let out = s;
-  if (LANG === 'en' && typeof s === 'string') {
-    if (Object.prototype.hasOwnProperty.call(I18N_EN, s)) out = I18N_EN[s];
-    else for (const [re, rep] of I18N_EN_PATTERNS) if (re.test(s)) { out = s.replace(re, rep); break; }
+  if (I18N_DICT && typeof s === 'string') {
+    if (Object.prototype.hasOwnProperty.call(I18N_DICT, s)) out = I18N_DICT[s];
+    else for (const [re, rep] of I18N_PATTERNS) if (re.test(s)) { out = s.replace(re, rep); break; }
   }
   if (vars) out = out.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
   return out;
@@ -94,11 +156,11 @@ function t(s, vars) {
 
 function applyLang() {
   $('langSel').value = LANG;
-  if (LANG !== 'en') return;
-  document.documentElement.lang = 'en';
+  if (!I18N_DICT) return;
+  document.documentElement.lang = LANG;
   document.title = t(document.title);
   document.querySelectorAll('[data-i18n]').forEach((el) => {
-    const html = I18N_EN_HTML[el.dataset.i18n];
+    const html = I18N_HTML[el.dataset.i18n];
     if (html) el.innerHTML = html;
   });
   document.querySelectorAll('[data-i18n-text]').forEach((el) => {
@@ -200,7 +262,7 @@ async function run() {
     if (missing.length) {
       log(t('读到 {n} 条 Cookie，但缺核心项：{missing}\n'
           + '未读到登录会话，请检查当前浏览器的登录状态和扩展权限。',
-          { n: names.length, missing: missing.join(LANG === 'en' ? ', ' : '、') }), 'warn');
+          { n: names.length, missing: missing.join(LANG === 'zh' ? '、' : ', ') }), 'warn');
       return;
     }
 

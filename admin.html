@@ -213,7 +213,7 @@
   <div class="hwrap">
     <div class="logo">
       <span class="dot"></span>muse2api <small>Muse 网页额度 · 反代 API</small>
-      <a href="https://github.com/czg86389-hub/muse2api" target="_blank" id="repoHomeLink" class="pill" style="margin-left:10px;text-decoration:none;color:var(--text);border-color:var(--line2);cursor:pointer" title="打开 GitHub 开源仓库 (https://github.com/czg86389-hub/muse2api)">
+      <a href="https://github.com/HadesDev99/muse2api" target="_blank" id="repoHomeLink" class="pill" style="margin-left:10px;text-decoration:none;color:var(--text);border-color:var(--line2);cursor:pointer" title="打开 GitHub 开源仓库 (https://github.com/HadesDev99/muse2api)">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" style="vertical-align:-2px"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
         <b>GitHub 仓库</b>
       </a>
@@ -231,9 +231,10 @@
         <input id="key" type="password" placeholder="粘贴 m2a_ 开头的密钥" autocomplete="off">
         <button class="ghost mini" onclick="saveKey()">保存</button>
       </span>
-      <select id="langSel" class="langsel" data-no-i18n onchange="setLang(this.value)" title="Language / 语言">
-        <option value="zh">中文</option>
+      <select id="langSel" class="langsel" data-no-i18n onchange="setLang(this.value)" title="Ngôn ngữ / Language / 语言">
+        <option value="vi">Tiếng Việt</option>
         <option value="en">English</option>
+        <option value="zh">中文</option>
       </select>
     </div>
   </div>
@@ -262,7 +263,7 @@
     <h3>
       <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
       仓库版本检测与更新
-      <a href="https://github.com/czg86389-hub/muse2api" target="_blank" id="repoPanelLink" class="tag" style="color:var(--accent)">czg86389-hub/muse2api ↗</a>
+      <a href="https://github.com/HadesDev99/muse2api" target="_blank" id="repoPanelLink" class="tag" style="color:var(--accent)">HadesDev99/muse2api ↗</a>
       <span id="repoBadge" class="badge info" style="margin-left:auto">检测中…</span>
     </h3>
     <div class="hint" id="repoStatusDesc" data-i18n="repo-status-desc">正在实时对比本地版本与 GitHub 官方仓库最新版本…（在线升级自动保留 <code>.env</code> 密钥与 <code>data/</code> 账号池及媒体数据）</div>
@@ -270,7 +271,7 @@
     <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       <button onclick="upgradeNow()" id="btnRepoPull">⚡ 一键从 GitHub 在线更新并重启</button>
       <button class="ghost" onclick="loadRepoStatus(true)">🔍 立即重新检测更新</button>
-      <a id="repoCommitsLink" href="https://github.com/czg86389-hub/muse2api/commits/main" target="_blank" class="btnlike ghostlike" style="padding:7px 13px;font-size:12.5px">查看 GitHub 完整提交记录 ↗</a>
+      <a id="repoCommitsLink" href="https://github.com/HadesDev99/muse2api/commits/main" target="_blank" class="btnlike ghostlike" style="padding:7px 13px;font-size:12.5px">查看 GitHub 完整提交记录 ↗</a>
     </div>
   </div>
 
@@ -764,7 +765,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
 </main>
 
 <footer style="max-width:1280px;margin:18px auto 32px;padding:12px 24px;text-align:center;color:var(--muted);font-size:12px;border-top:1px solid var(--line)">
-  <span>开源仓库：<a href="https://github.com/czg86389-hub/muse2api" target="_blank" style="color:var(--acc);text-decoration:none">GitHub · muse2api</a></span>
+  <span>开源仓库：<a href="https://github.com/HadesDev99/muse2api" target="_blank" style="color:var(--acc);text-decoration:none">GitHub · muse2api</a></span>
 </footer>
 
 <div id="toasts"></div>
@@ -809,12 +810,12 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
 
 <script>
 /* ================= 界面语言 / UI language =================
- * 中文是源语言；英文通过下面的词典在渲染时替换（静态文本、动态插入的节点、alert/confirm/prompt）。
- * 新增中文文案时，请在 I18N_EN（整句）或 I18N_EN_PATTERNS（含变量）里补上英文。 */
+ * 中文是源语言；越南语和英文通过下面的词典在渲染时替换（静态文本、动态插入的节点、alert/confirm/prompt）。
+ * 新增中文文案时，请在 I18N_VI / I18N_EN（整句）或 I18N_VI_PATTERNS / I18N_EN_PATTERNS（含变量）里补上对应译文。 */
 const LANG_STORE = 'muse2api_lang';
 const LANG = (() => {
-  try { const v = localStorage.getItem(LANG_STORE); if (v === 'zh' || v === 'en') return v; } catch (e) {}
-  return /^zh\b/i.test(navigator.language || '') ? 'zh' : 'en';
+  try { const v = localStorage.getItem(LANG_STORE); if (v === 'vi' || v === 'en' || v === 'zh') return v; } catch (e) {}
+  return 'vi';
 })();
 function setLang(v){
   try { localStorage.setItem(LANG_STORE, v); } catch (e) {}
@@ -884,7 +885,7 @@ const I18N_EN = {
   "账号或任务正在使用中，请稍后重试 (HTTP 409)": "The account or task is busy; retry later (HTTP 409)",
   "muse2api · 账号池控制台": "muse2api · Account Pool Console",
   "Muse 网页额度 · 反代 API": "Muse web quota · Reverse-proxy API",
-  "打开 GitHub 开源仓库 (https://github.com/czg86389-hub/muse2api)": "Open the GitHub repository (https://github.com/czg86389-hub/muse2api)",
+  "打开 GitHub 开源仓库 (https://github.com/HadesDev99/muse2api)": "Open the GitHub repository (https://github.com/HadesDev99/muse2api)",
   "GitHub 仓库": "GitHub repo",
   "查看官方仓库最新版本状态与更新通知": "View the latest version status and update notices from the official repository",
   "版本检测": "Version check",
@@ -1171,7 +1172,7 @@ const I18N_EN = {
   "🔔 检测到新版本更新！": "🔔 A new version is available!",
   "✓ 当前已是官方仓库最新版本": "✓ You are on the latest version of the official repository",
   "待鉴权": "Awaiting auth",
-  "确定立即从 GitHub 官方仓库 (czg86389-hub/muse2api) 拉取最新代码并自动重启服务吗？\n\n（注：本地 .env 密钥、账号池 Cookie 和已生成的媒体文件均会自动保留，不受任何影响）": "Pull the latest code from the official GitHub repository (czg86389-hub/muse2api) and restart the service now?\n\n(Note: your local .env keys, account pool cookies and generated media files are preserved automatically and will not be affected)",
+  "确定立即从 GitHub 官方仓库 (HadesDev99/muse2api) 拉取最新代码并自动重启服务吗？\n\n（注：本地 .env 密钥、账号池 Cookie 和已生成的媒体文件均会自动保留，不受任何影响）": "Pull the latest code from the official GitHub repository (HadesDev99/muse2api) and restart the service now?\n\n(Note: your local .env keys, account pool cookies and generated media files are preserved automatically and will not be affected)",
   "正在在线更新…": "Updating…",
   "更新完成": "Update complete",
   "正常": "OK",
@@ -1375,13 +1376,592 @@ const I18N_EN_PATTERNS = ([
   ["CDP (\\S+) 超时", "CDP $1 timed out"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
+
+/* 整句：中文 → 越南语 */
+const I18N_VI = {
+  "排队与生成时限": "Thời gian chờ & tạo nội dung",
+  "排队不占用生成时限。任务获得并发槽位和账号后开始计算生成时间；重试时等待账号也不计入。": "Thời gian chờ hàng đợi không trừ vào thời gian tạo. Thời gian tạo chỉ tính sau khi có slot đồng thời và tài khoản; chờ đổi tài khoản khi thử lại cũng không tính.",
+  "独立排队时限（秒，0 为不限）": "Giới hạn chờ hàng đợi riêng (giây, 0 = không giới hạn)",
+  "保存排队设置": "Lưu cài đặt hàng đợi",
+  "排队设置已保存": "Đã lưu cài đặt hàng đợi",
+  "播放视频": "Phát video",
+  "关闭预览": "Đóng xem trước",
+  "代理配置已保存，账号浏览器状态待测试": "Đã lưu proxy, trạng thái trình duyệt của tài khoản cần kiểm tra lại",
+  "代理地址或完整链接": "Địa chỉ proxy hoặc URL đầy đủ",
+  "可直接粘贴包含用户名和密码的 HTTP、SOCKS5 或 SOCKS5h 链接，立即测试，无需先保存。": "Có thể dán trực tiếp URL HTTP, SOCKS5 hoặc SOCKS5h kèm tài khoản/mật khẩu và kiểm tra ngay mà không cần lưu trước.",
+  "手动填写认证信息（可选）": "Nhập thông tin xác thực thủ công (tùy chọn)",
+  "测试连通性": "Kiểm tra kết nối",
+  "请输入代理链接": "Vui lòng nhập URL proxy",
+  "请输入代理链接或先保存该账号的代理": "Vui lòng nhập URL proxy hoặc lưu proxy cho tài khoản này trước",
+  "正在通过当前输入的代理检测出口与 Muse 会话…": "Đang kiểm tra IP đầu ra và phiên Muse qua proxy vừa nhập…",
+  "取消": "Hủy",
+  "http://proxy.example.com:8080 或 socks5://proxy.example.com:1080": "http://proxy.example.com:8080 hoặc socks5://proxy.example.com:1080",
+  "请先保存该账号的代理": "Vui lòng lưu proxy cho tài khoản này trước",
+  "账号正在执行任务或检测，请稍后再试": "Tài khoản đang chạy tác vụ hoặc kiểm tra, vui lòng thử lại sau",
+  "账号正在执行任务或检测，请稍后再修改代理": "Tài khoản đang chạy tác vụ hoặc kiểm tra, vui lòng đợi rồi sửa proxy sau",
+  "代理已修改，请重新测试": "Proxy đã thay đổi, vui lòng kiểm tra lại tài khoản",
+  "请先保存该账号的 HTTP 代理": "Vui lòng lưu proxy HTTP cho tài khoản này trước",
+  "代理出口检测未成功，请检查代理连接或认证": "Kiểm tra đầu ra proxy thất bại, hãy kiểm tra kết nối hoặc thông tin xác thực",
+  "代理出口与 Muse 会话检查通过；生成能力请使用账号测试和实际任务验证": "Kiểm tra đầu ra proxy và phiên Muse đạt; hãy dùng nút Thử tài khoản và tác vụ thực tế để xác minh khả năng tạo",
+  "代理可连接，但 Muse 会话认证失败，请重新导入 Cookie": "Proxy kết nối được nhưng xác thực phiên Muse thất bại, hãy nhập lại Cookie",
+  "代理出口检测失败，请检查代理地址、认证和网络": "Kiểm tra đầu ra proxy thất bại, hãy kiểm tra địa chỉ proxy, xác thực và mạng",
+  "账号代理认证失败 (HTTP 407)，请检查代理用户名和密码": "Xác thực proxy tài khoản thất bại (HTTP 407), hãy kiểm tra tên người dùng và mật khẩu proxy",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 唤醒": "Xác thực proxy tài khoản thất bại (HTTP 407), chưa hoàn tất đánh thức VM",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 状态确认": "Xác thực proxy tài khoản thất bại (HTTP 407), chưa xác nhận được trạng thái VM",
+  "账号代理浏览器连接失败，请检查节点或认证；未回退直连": "Trình duyệt không kết nối được qua proxy của tài khoản, hãy kiểm tra node hoặc xác thực; không tự chuyển về kết nối trực tiếp",
+  "代理未测试": "Chưa test proxy",
+  "代理已连通": "Proxy thông",
+  "代理未通过": "Proxy lỗi",
+  "代理未确认": "Proxy chưa rõ",
+  "账号代理": "Proxy tài khoản",
+  "该账号的浏览器、会话检测与保活使用同一代理。代理失败会报告错误，不会自动直连。": "Trình duyệt, kiểm tra phiên và gia hạn của tài khoản này đều dùng chung một proxy. Lỗi proxy sẽ báo lỗi, không tự động kết nối trực tiếp.",
+  "连接方式": "Chế độ kết nối",
+  "默认网络": "Mạng mặc định",
+  "指定代理": "Dùng proxy riêng",
+  "代理": "Proxy",
+  "代理地址": "Địa chỉ proxy",
+  "代理用户名（可选）": "Tên đăng nhập proxy (tùy chọn)",
+  "代理密码": "Mật khẩu proxy",
+  "支持 HTTP 与 SOCKS5（socks5/socks5h）代理及用户名/密码认证。127.0.0.1 指部署服务器，不是你的电脑。": "Hỗ trợ proxy HTTP và SOCKS5 (socks5/socks5h) có xác thực tài khoản/mật khẩu. Lưu ý 127.0.0.1 là máy chủ chạy dịch vụ, không phải máy cá nhân của bạn.",
+  "密码不会回显。地址与用户名不变时，留空保留已保存密码；修改地址或用户名后请重新输入密码。": "Mật khẩu đã lưu sẽ không hiển thị lại. Nếu địa chỉ và tên đăng nhập không đổi, để trống để giữ mật khẩu cũ; nếu sửa một trong hai hãy nhập lại mật khẩu.",
+  "账号正在执行任务时，请稍后再修改代理。保存后，下次请求使用新设置。": "Hãy đợi tác vụ hiện tại xong trước khi sửa proxy. Cài đặt mới sẽ áp dụng cho yêu cầu tiếp theo.",
+  "测试已保存代理": "Kiểm tra proxy đã lưu",
+  "移除代理": "Gỡ proxy",
+  "代理已保存，下次请求生效": "Đã lưu proxy, có hiệu lực ở yêu cầu tiếp theo",
+  "代理已移除，恢复默认网络": "Đã gỡ proxy, khôi phục mạng mặc định",
+  "请先保存代理设置，再重新打开此窗口测试": "Hãy lưu cài đặt proxy trước, sau đó mở lại hộp thoại này để kiểm tra",
+  "代理连通：已确认": "Kết nối proxy: Đã xác nhận",
+  "代理连通：未通过": "Kết nối proxy: Thất bại",
+  "代理连通：未确认": "Kết nối proxy: Chưa xác nhận",
+  "Muse 会话：已确认": "Phiên Muse: Đã xác nhận",
+  "Muse 会话：未通过": "Phiên Muse: Thất bại",
+  "Muse 会话：未确认": "Phiên Muse: Chưa xác nhận",
+  "账号或任务正在使用中，请稍后重试 (HTTP 409)": "Tài khoản hoặc tác vụ đang bận, vui lòng thử lại sau (HTTP 409)",
+  "muse2api · 账号池控制台": "muse2api · Bảng điều khiển Pool tài khoản",
+  "Muse 网页额度 · 反代 API": "Hạn mức web Muse · Reverse-proxy API",
+  "打开 GitHub 开源仓库 (https://github.com/HadesDev99/muse2api)": "Mở kho mã nguồn GitHub (https://github.com/HadesDev99/muse2api)",
+  "GitHub 仓库": "Kho GitHub",
+  "查看官方仓库最新版本状态与更新通知": "Xem trạng thái phiên bản mới nhất và thông báo cập nhật từ kho GitHub",
+  "版本检测": "Kiểm tra phiên bản",
+  "服务": "Dịch vụ",
+  "账号": "Tài khoản",
+  "浏览器": "Trình duyệt",
+  "自动刷新": "Tự động làm mới",
+  "粘贴 m2a_ 开头的密钥": "Dán khóa bắt đầu bằng m2a_",
+  "保存": "Lưu",
+  "检测到 muse2api 官方仓库发布了新版本更新！": "Phát hiện phiên bản mới của muse2api trên kho GitHub!",
+  "新版本": "Bản mới",
+  "官方仓库已有新功能或性能优化提交，点击右侧按钮即可一键在线升级（自动保留本地 .env 密钥与账号池数据）。": "Kho GitHub đã có tính năng mới hoặc tối ưu hiệu năng. Nhấn nút bên phải để nâng cấp trực tuyến và khởi động lại (giữ nguyên .env và dữ liệu pool tài khoản).",
+  "⚡ 一键在线升级并重启": "⚡ Nâng cấp & khởi động lại",
+  "查看更新内容": "Xem thay đổi",
+  "暂不提醒": "Nhắc lại sau",
+  "仓库版本检测与更新": "Kiểm tra phiên bản & cập nhật từ GitHub",
+  "检测中…": "Đang kiểm tra…",
+  "⚡ 一键从 GitHub 在线更新并重启": "⚡ Cập nhật từ GitHub & khởi động lại",
+  "🔍 立即重新检测更新": "🔍 Kiểm tra cập nhật ngay",
+  "查看 GitHub 完整提交记录 ↗": "Xem toàn bộ lịch sử commit trên GitHub ↗",
+  "账号池": "Pool tài khoản",
+  "获取 Cookie": "Lấy Cookie",
+  "任务记录": "Lịch sử tác vụ",
+  "媒体库": "Thư viện Media",
+  "接口测试": "Thử nghiệm API",
+  "接入文档": "Tài liệu tích hợp",
+  "去重新登录": "Đăng nhập lại",
+  "接入信息": "Thông tin kết nối",
+  "下游项目填这两个值": "Điền 2 giá trị này vào ứng dụng khách",
+  "把下面两项填进你的项目就能调用。BASE URL 就是接口地址前缀。": "Điền hai thông tin dưới đây vào dự án của bạn để gọi API. BASE URL là tiền tố địa chỉ API.",
+  "BASE URL（接口地址）": "BASE URL (Địa chỉ API)",
+  "复制": "Sao chép",
+  "API Key（访问密钥）": "API Key (Khóa truy cập)",
+  "显示": "Hiện",
+  "重新生成": "Tạo lại",
+  "账号总数": "Tổng tài khoản",
+  "可用": "Sẵn sàng",
+  "异常": "Lỗi",
+  "已禁用": "Đã tắt",
+  "媒体文件": "Tệp Media",
+  "添加账号": "Thêm tài khoản",
+  "支持批量": "Hỗ trợ hàng loạt",
+  "账号标签（单条导入用）": "Nhãn tài khoản (nhập đơn lẻ)",
+  "例如 muse-main": "Ví dụ: muse-main",
+  "Cookie 字符串": "Chuỗi Cookie",
+  "hatch_sess=...; hatch_vml=...\n或批量：\nacc-01 | hatch_sess=...; hatch_vml=...\nacc-02 | hatch_sess=...; hatch_vml=...": "hatch_sess=...; hatch_vml=...\nhoặc nhập hàng loạt:\nacc-01 | hatch_sess=...; hatch_vml=...\nacc-02 | hatch_sess=...; hatch_vml=...",
+  "导入账号": "Nhập tài khoản",
+  "清空": "Xóa trắng",
+  "账号列表": "Danh sách tài khoản",
+  "● 自动保活轮转中 (30m)": "● Đang tự động gia hạn & xoay vòng (30p)",
+  "⚡ 一键保活所有账号": "⚡ Gia hạn tất cả tài khoản",
+  "标签": "Nhãn",
+  "账号 ID": "ID",
+  "状态": "Trạng thái",
+  "有效期": "Hết hạn",
+  "额度": "Hạn mức",
+  "启用": "Bật",
+  "最后使用": "Dùng cuối",
+  "备注": "Ghi chú",
+  "操作": "Thao tác",
+  "加载中…": "Đang tải…",
+  "方式一：浏览器扩展": "Cách 1: Tiện ích trình duyệt",
+  "推荐 · 零命令行 · 全平台": "Khuyên dùng · Không cần dòng lệnh · Đa nền tảng",
+  "下载并解压扩展": "Tải về và giải nén tiện ích",
+  "⬇ 下载 muse2api-extension.zip": "⬇ Tải muse2api-extension.zip",
+  "查看包含哪些文件": "Xem danh sách tệp bên trong",
+  "在浏览器里加载扩展": "Cài đặt tiện ích vào trình duyệt",
+  "以 Chrome 为例（Edge / Brave / 360 极速 等 Chromium 内核浏览器步骤类似）：": "Ví dụ với Chrome (Edge / Brave / Vivaldi và các trình duyệt nhân Chromium tương tự):",
+  "登录 muse.ai，然后点扩展图标导入": "Đăng nhập muse.ai rồi nhấn biểu tượng tiện ích để nhập",
+  "BASE URL（填进扩展）": "BASE URL (dán vào tiện ích)",
+  "API Key（填进扩展）": "API Key (dán vào tiện ích)",
+  "方式二：手动复制": "Cách 2: Sao chép thủ công",
+  "零安装 · 兜底": "Không cần cài đặt · Dự phòng",
+  "方式三：粘贴导入 / 本机脚本": "Cách 3: Dán trực tiếp / Script dòng lệnh",
+  "进阶": "Nâng cao",
+  "已经拿到 cookie 串的话，直接粘在这里导入（方式二手动复制的串也粘这里）。": "Nếu đã có chuỗi cookie, dán trực tiếp vào đây để nhập (chuỗi chép từ Cách 2 cũng dán vào đây).",
+  "账号标签": "Nhãn tài khoản",
+  "例如 acc-01": "Ví dụ: acc-01",
+  "① 下载脚本": "① Tải script",
+  "查看源码": "Xem mã nguồn",
+  "② 运行（地址和密钥已帮你填好）": "② Chạy lệnh (đã điền sẵn URL và Key)",
+  "正在生成命令…": "Đang tạo lệnh…",
+  "③ 在弹出的浏览器窗口里登录 muse.ai → 脚本自动抓取并上传 → 自动关窗。": "③ Đăng nhập muse.ai trong cửa sổ trình duyệt vừa mở → script tự thu thập & tải lên → tự đóng cửa sổ.",
+  "Cookie 有效期说明": "Thời hạn hiệu lực của Cookie",
+  "实测": "Thực tế",
+  "实测 muse.ai 各条 cookie 的有效期（不同账号可能略有差异）：": "Thời hạn thực tế của từng cookie trên muse.ai (có thể chênh lệch nhẹ tùy tài khoản):",
+  "实测有效期": "Thời hạn thực tế",
+  "作用": "Vai trò",
+  "是": "Có",
+  "约 30 天": "~30 ngày",
+  "主会话，决定能不能登录": "Phiên chính, quyết định trạng thái đăng nhập",
+  "约 1 年": "~1 năm",
+  "可选的网关路由缓存（不是登录必要项）": "Bộ nhớ đệm định tuyến cổng tùy chọn (không bắt buộc để đăng nhập)",
+  "网关令牌": "Token cổng",
+  "约 2 天": "~2 ngày",
+  "设备标识（匿名访客也有，不是登录凭证）": "Định danh thiết bị (khách ẩn danh cũng có, không phải chứng chỉ đăng nhập)",
+  "可选设备标识（匿名访客也有，不是登录凭证）": "Định danh thiết bị tùy chọn (khách ẩn danh cũng có, không phải chứng chỉ đăng nhập)",
+  "生成任务记录": "Lịch sử tác vụ tạo nội dung",
+  "生视频是异步任务，状态会从 queued → processing → succeeded / failed。": "Tạo video là tác vụ bất đồng bộ, trạng thái chuyển từ queued → processing → succeeded / failed.",
+  "刷新": "Làm mới",
+  "清空全部": "Xóa tất cả",
+  "任务 ID": "ID tác vụ",
+  "类型": "Loại",
+  "提示词": "Prompt",
+  "耗时": "Thời gian",
+  "创建时间": "Tạo lúc",
+  "结果 / 错误": "Kết quả / Lỗi",
+  "所有已生成并落盘的图片 / 视频，可直接下载或把链接给下游项目使用。": "Toàn bộ ảnh / video đã tạo và lưu trên ổ đĩa. Có thể tải xuống trực tiếp hoặc đưa liên kết cho ứng dụng khác.",
+  "全选": "Chọn tất cả",
+  "删除选中 (": "Xóa đã chọn (",
+  "在线生图测试": "Thử tạo ảnh trực tuyến",
+  "真实调用 muse.ai 生成，图片约 10–30 秒返回。": "Gọi trực tiếp muse.ai để tạo, ảnh thường trả về sau khoảng 10–30 giây.",
+  "比例": "Tỉ lệ",
+  "开始生成图片": "Bắt đầu tạo ảnh",
+  "在线生视频测试": "Thử tạo video trực tuyến",
+  "异步任务，一般 60–120 秒完成，页面会自动轮询进度。": "Tác vụ bất đồng bộ, thường hoàn thành sau 60–120 giây; trang sẽ tự động kiểm tra tiến độ.",
+  "时长(秒)": "Thời lượng (giây)",
+  "开始生成视频": "Bắt đầu tạo video",
+  "接入说明": "Hướng dẫn tích hợp",
+  "1. 可用模型": "1. Các model khả dụng",
+  "模型 ID": "Model ID",
+  "用途": "Công dụng",
+  "接口": "Endpoint",
+  "文本 / 代码对话（支持流式）": "Trò chuyện văn bản / lập trình (hỗ trợ stream)",
+  "文生图 / 图像编辑": "Tạo ảnh từ văn bản / chỉnh sửa ảnh",
+  "文生视频 / 图生视频": "Tạo video từ văn bản / ảnh",
+  "2. 对话 / 写代码": "2. Trò chuyện / Viết code",
+  "# 非流式": "# Không stream",
+  "'{\"model\":\"muse-spark\",\"messages\":[{\"role\":\"user\",\"content\":\"写一个 Python 快排\"}]}'": "'{\"model\":\"muse-spark\",\"messages\":[{\"role\":\"user\",\"content\":\"Viết hàm quicksort bằng Python\"}]}'",
+  "# 流式：加 \"stream\":true，返回标准 SSE（data: {...} / data: [DONE]）": "# Stream: thêm \"stream\":true để nhận SSE chuẩn (data: {...} / data: [DONE])",
+  "3. 生图（curl）": "3. Tạo ảnh (curl)",
+  "'{\"prompt\":\"一只戴宇航头盔的柴犬\",\"size\":\"1:1\",\"response_format\":\"url\"}'": "'{\"prompt\":\"Chú chó Shiba đội mũ phi hành gia\",\"size\":\"1:1\",\"response_format\":\"url\"}'",
+  "# 返回": "# Kết quả trả về",
+  "\"一只戴宇航头盔的柴犬\"": "\"Chú chó Shiba đội mũ phi hành gia\"",
+  "# url 是完整绝对地址，可直接给下游渲染 / 下载；/v1/media/* 无需鉴权。": "# url là đường dẫn tuyệt đối đầy đủ để ứng dụng khác hiển thị / tải về; /v1/media/* không cần xác thực.",
+  "# 想要 base64 就传 \"response_format\":\"b64_json\"。": "# Muốn nhận base64 thì truyền \"response_format\":\"b64_json\".",
+  "4. 生视频（curl，异步）": "4. Tạo video (curl, bất đồng bộ)",
+  "# ① 创建任务": "# ① Tạo tác vụ",
+  "'{\"prompt\":\"一只小猫在草地上走动\",\"duration\":5,\"size\":\"16:9\"}'": "'{\"prompt\":\"Một chú mèo con đang đi trên bãi cỏ\",\"duration\":5,\"size\":\"16:9\"}'",
+  "# ② 轮询结果": "# ② Kiểm tra kết quả",
+  "5. Python（openai SDK 兼容）": "5. Python (tương thích openai SDK)",
+  "# 生图": "# Tạo ảnh",
+  "# 生视频（走原生接口，因为是异步任务）": "# Tạo video (gọi endpoint gốc vì đây là tác vụ bất đồng bộ)",
+  "\"小猫走动\"": "\"Mèo con đi dạo\"",
+  "6. 管理接口": "6. API quản trị",
+  "方法": "Phương thức",
+  "路径": "Đường dẫn",
+  "说明": "Mô tả",
+  "服务总览 + 账号池 + 最近任务": "Tổng quan dịch vụ + Pool tài khoản + tác vụ gần đây",
+  "账号列表": "Danh sách tài khoản",
+  "添加账号（单条 / batch 批量文本）": "Thêm tài khoản (đơn lẻ / văn bản hàng loạt)",
+  "改标签 / 启用禁用": "Đổi nhãn / bật tắt",
+  "删除账号": "Xóa tài khoản",
+  "真实校验会话有效性（顺带刷新额度）": "Xác minh phiên thực tế (kèm làm mới hạn mức)",
+  "实时读取该账号剩余额度": "Đọc trực tiếp hạn mức còn lại của tài khoản",
+  "更新该账号 cookie": "Cập nhật cookie cho tài khoản",
+  "媒体库列表": "Danh sách thư viện media",
+  "批量删除媒体文件": "Xóa hàng loạt tệp media",
+  "7. 鉴权": "7. Xác thực",
+  "8. 接入各类客户端 / 智能体": "8. Kết nối các client / AI Agent",
+  "凡是支持「自定义 OpenAI 兼容端点」的客户端，都只填三个值就能用：": "Mọi ứng dụng hỗ trợ \"Endpoint tương thích OpenAI tùy chỉnh\" chỉ cần điền 3 thông tin sau:",
+  "配置项": "Mục cấu hình",
+  "填什么": "Giá trị điền",
+  "Base URL / API 地址": "Base URL / Địa chỉ API",
+  "http://<你的服务器IP或域名>:18610/v1": "http://<IP-hoặc-tên-miền-máy-chủ>:18610/v1",
+  "m2a_...（本页顶部「接入信息」里那个）": "m2a_... (khóa ở mục \"Thông tin kết nối\" phía trên)",
+  "模型名": "Tên model",
+  "按客户端类型看能不能用": "Mức độ tương thích theo loại ứng dụng",
+  "客户端类型": "Loại ứng dụng",
+  "依赖能力": "Tính năng sử dụng",
+  "对话 / 聊天类（桌面端、Web UI、浏览器插件）": "Ứng dụng chat (Desktop, Web UI, tiện ích trình duyệt)",
+  "✅ 可用": "✅ Hoạt động tốt",
+  "流式输出（打字机效果）": "Xuất stream (hiệu ứng gõ chữ)",
+  "stream:true（标准 SSE）": "stream:true (SSE chuẩn)",
+  "代码补全 / 内联补全插件": "Plugin gợi ý / hoàn thiện mã nguồn",
+  "翻译 / 总结 / 解释类工具": "Công cụ dịch / tóm tắt / giải thích",
+  "画图类客户端": "Ứng dụng tạo ảnh",
+  "视频生成客户端": "Ứng dụng tạo video",
+  "POST /v1/videos（异步轮询）": "POST /v1/videos (polling bất đồng bộ)",
+  "需要「工具调用」的自主 Agent 模式": "Chế độ Agent tự hành cần \"tool calling\"",
+  "⚠️ 不可用": "⚠️ Không hỗ trợ",
+  "开源仓库：": "Mã nguồn mở: ",
+  "一只戴宇航头盔的柴犬，赛博朋克风格，霓虹灯背景": "Chú chó Shiba đội mũ phi hành gia, phong cách cyberpunk, nền đèn neon",
+  "一只橙色小猫在草地上慢慢走动，阳光明媚": "Một chú mèo con màu cam đang đi chậm trên bãi cỏ dưới ánh nắng rực rỡ",
+  "✓ 已登录": "✓ Đã đăng nhập",
+  "API Key 必填": "Bắt buộc nhập API Key",
+  "已清除 API Key": "Đã xóa API Key",
+  "API Key 已保存到本机浏览器，下次打开自动带上": "Đã lưu API Key vào trình duyệt, lần mở sau sẽ tự động điền",
+  "API Key 未填写或填写错误": "Chưa nhập API Key hoặc API Key không đúng",
+  "请求参数有误 (HTTP 400)，请检查输入内容": "Tham số yêu cầu không hợp lệ (HTTP 400), vui lòng kiểm tra lại dữ liệu nhập",
+  "服务器拒绝了该请求 (HTTP 403)，请确认登录状态与访问权限": "Máy chủ từ chối yêu cầu (HTTP 403), vui lòng kiểm tra trạng thái đăng nhập và quyền truy cập",
+  "接口不存在 (HTTP 404)，可能是版本不匹配，请刷新页面或更新服务端": "Không tìm thấy endpoint (HTTP 404), có thể phiên bản không khớp — hãy tải lại trang hoặc cập nhật máy chủ",
+  "服务端不支持该请求方式 (HTTP 405)，请刷新页面或更新服务端": "Máy chủ không hỗ trợ phương thức này (HTTP 405), hãy tải lại trang hoặc cập nhật máy chủ",
+  "提交内容过大 (HTTP 413)，请减少本次提交的数据量后重试": "Dữ liệu gửi lên quá lớn (HTTP 413), hãy giảm dung lượng rồi thử lại",
+  "请求过于频繁 (HTTP 429)，请稍等片刻后重试": "Gửi yêu cầu quá nhanh (HTTP 429), vui lòng đợi một lát rồi thử lại",
+  "服务端内部错误 (HTTP 500)，请稍后重试或查看服务器日志": "Lỗi nội bộ máy chủ (HTTP 500), vui lòng thử lại sau hoặc xem log máy chủ",
+  "服务返回网关错误 (HTTP 502)，请稍后重试；持续失败请查看服务器日志": "Lỗi cổng kết nối (HTTP 502), vui lòng thử lại sau; nếu lỗi tiếp diễn hãy kiểm tra log máy chủ",
+  "服务暂时不可用 (HTTP 503)，可能正在重启或过载，请稍后重试": "Dịch vụ tạm thời không khả dụng (HTTP 503), có thể đang khởi động lại hoặc quá tải — vui lòng thử lại sau",
+  "网关超时 (HTTP 504)，上游处理时间过长，请稍后重试或调整反代超时设置": "Hết thời gian chờ cổng (HTTP 504), upstream xử lý quá lâu — vui lòng thử lại sau hoặc tăng timeout của reverse proxy",
+  "从未": "Chưa từng",
+  "已复制": "Đã sao chép",
+  "已复制到剪贴板": "Đã sao chép vào bộ nhớ tạm",
+  "没有可复制的内容": "Không có nội dung để sao chép",
+  "复制失败，请手动选中复制": "Sao chép thất bại, vui lòng tự bôi đen và chép thủ công",
+  "（先在右上角填入 API Key，这里会生成完整命令）": "(Hãy nhập API Key ở góc trên bên phải trước, lệnh đầy đủ sẽ tự tạo tại đây)",
+  "隐藏": "Ẩn",
+  "读取中…": "Đang đọc…",
+  "（扩展目录为空，请检查部署）": "(Thư mục tiện ích trống, vui lòng kiểm tra lại bản triển khai)",
+  "、": ", ",
+  "重新生成 API Key？\n\n旧 Key 会立即失效，已经接入的下游项目必须同步更新，否则会报 401。": "Tạo lại API Key mới?\n\nKey cũ sẽ mất hiệu lực ngay lập tức; các ứng dụng đang kết nối phải cập nhật Key mới nếu không sẽ bị lỗi 401.",
+  "已生成新 Key 并立即生效，本页已自动更新": "Đã tạo Key mới và có hiệu lực ngay, trang đã được cập nhật",
+  "未查": "Chưa k.tra",
+  "还没查过。点「操作」里的「额度」实时查询": "Chưa từng kiểm tra. Nhấn nút \"Hạn mức\" ở cột Thao tác để xem trực tiếp",
+  "额度数据已超过 1 小时，需重新查询": "Dữ liệu hạn mức đã quá 1 giờ, cần kiểm tra lại",
+  "查询中…": "Đang kiểm tra…",
+  "设置面板里没有读到额度数据（可能是页面结构变了）": "Không đọc được dữ liệu hạn mức trong bảng cài đặt (có thể giao diện trang đã thay đổi)",
+  "未知": "Chưa rõ",
+  "未记录有效期": "Chưa ghi nhận thời hạn",
+  "已过期": "Đã hết hạn",
+  "的有效期不足 12 小时。muse.ai 的会话约 2 天到期且不会因使用而延长，建议现在重新登录一次，避免生成时突然失败。": "còn hạn dưới 12 giờ. Phiên muse.ai hết hạn sau khoảng 2 ngày và không tự gia hạn khi dùng, hãy đăng nhập lại ngay để tránh lỗi đột ngột.",
+  "还没有账号。去「获取 Cookie」页签按三步导入一个": "Chưa có tài khoản nào. Hãy sang tab \"Lấy Cookie\" và làm theo 3 bước để nhập",
+  "● 可用": "● Sẵn sàng",
+  "● 异常": "● Lỗi",
+  "○ 未检测": "○ Chưa k.tra",
+  "缺少核心 cookie，无法生成": "Thiếu cookie cốt lõi, không thể tạo nội dung",
+  "缺核心": "Thiếu lõi",
+  "开": "Bật",
+  "关": "Tắt",
+  "测试": "Thử",
+  "保活": "Gia hạn",
+  "静默刷新会话令牌与有效期": "Làm mới ngầm token phiên và thời hạn sử dụng",
+  "禁用": "Tắt",
+  "改名": "Đổi tên",
+  "更新Cookie": "Đổi Cookie",
+  "删除": "Xóa",
+  "🔑 请先在右上角填入 API Key 并点「保存」": "🔑 Vui lòng nhập API Key ở góc trên bên phải và nhấn \"Lưu\" trước",
+  "请先粘贴 Cookie": "Vui lòng dán Cookie trước",
+  "正在真实打开 muse.ai 校验会话…": "Đang mở muse.ai để xác minh phiên…",
+  "正在为该账号执行会话静默续期…": "Đang thực hiện gia hạn ngầm cho tài khoản này…",
+  "✓ 账号保活成功，新到期时间已更新": "✓ Gia hạn thành công, thời hạn mới đã được cập nhật",
+  "未知错误": "lỗi không xác định",
+  "保活执行中…": "Đang gia hạn…",
+  "正在唤醒无头浏览器，为账号池执行静默续期与保活…": "Đang khởi chạy trình duyệt ẩn để gia hạn ngầm toàn bộ pool tài khoản…",
+  "保活任务正在后台运行中，请稍候查看": "Tác vụ gia hạn đang chạy ngầm, vui lòng kiểm tra lại sau",
+  "已启用": "Đã bật",
+  "新的账号标签：": "Nhãn tài khoản mới:",
+  "标签已更新": "Đã cập nhật nhãn",
+  "粘贴该账号最新的 Cookie 字符串：": "Dán chuỗi Cookie mới nhất của tài khoản này:",
+  "已删除": "Đã xóa",
+  "暂无任务记录": "Chưa có lịch sử tác vụ",
+  "查看结果": "Xem kết quả",
+  "视频": "Video",
+  "图片": "Ảnh",
+  "删": "Xóa",
+  "确定清空全部任务记录？（已生成的媒体文件不会被删除）": "Xóa toàn bộ lịch sử tác vụ? (Các tệp ảnh/video đã tạo sẽ không bị xóa)",
+  "取消全选": "Bỏ chọn tất cả",
+  "删除成功": "Đã xóa",
+  "文件不存在或已被删除": "Tệp không tồn tại hoặc đã bị xóa",
+  "请先选择要删除的媒体文件": "Vui lòng chọn các tệp media muốn xóa trước",
+  "删除中…": "Đang xóa…",
+  "还没有生成任何媒体文件": "Chưa có tệp media nào được tạo",
+  "勾选以批量操作": "Đánh dấu để thao tác hàng loạt",
+  "打开": "Mở",
+  "下载": "Tải về",
+  "请输入提示词": "Vui lòng nhập prompt",
+  "生成中…": "Đang tạo…",
+  "正在提交图片任务，生成期间会持续查询状态…": "Đang gửi tác vụ tạo ảnh và liên tục theo dõi trạng thái…",
+  "等待超过 15 分钟，请在任务记录查看结果，勿重复提交": "Đã chờ quá 15 phút, vui lòng xem kết quả tại Lịch sử tác vụ và không gửi lại",
+  "图片生成失败": "Tạo ảnh thất bại",
+  "状态查询暂时失败，请在任务记录查看，勿重复提交": "Truy vấn trạng thái tạm thời thất bại, vui lòng xem tại Lịch sử tác vụ và không gửi lại",
+  "✓ 生成成功": "✓ Tạo thành công",
+  "✗ 生成失败": "✗ Tạo thất bại",
+  "正在创建视频任务…": "Đang tạo tác vụ video…",
+  "✗ 创建任务失败": "✗ Tạo tác vụ thất bại",
+  "旧版": "cũ",
+  "最新": "mới nhất",
+  "最新仓库提交：": "Commit mới nhất trên kho: ",
+  "性能优化与功能更新": "Tối ưu hiệu năng và cập nhật tính năng",
+  "· 点击右侧「⚡ 一键在线升级并重启」即可自动拉取更新（保留本地配置与账号数据）。": "· Nhấn \"⚡ Nâng cấp & khởi động lại\" bên phải để tự động kéo bản cập nhật (giữ nguyên cấu hình và tài khoản).",
+  "点击顶部一键升级": "nhấn nút nâng cấp nhanh ở phía trên",
+  "当前已部署版本：": "Phiên bản đã cài: ",
+  "（Commit:": " (Commit:",
+  "） · GitHub 官方仓库最新：": ") · Mới nhất trên GitHub: ",
+  "）": ")",
+  "📜 官方仓库最近提交动态：": "📜 Các commit gần đây trên GitHub:",
+  "暂无提交记录": "Chưa có lịch sử commit",
+  "🔔 检测到新版本更新！": "🔔 Đã có phiên bản mới!",
+  "✓ 当前已是官方仓库最新版本": "✓ Bạn đang dùng phiên bản mới nhất",
+  "待鉴权": "Chờ xác thực",
+  "确定立即从 GitHub 官方仓库 (HadesDev99/muse2api) 拉取最新代码并自动重启服务吗？\n\n（注：本地 .env 密钥、账号池 Cookie 和已生成的媒体文件均会自动保留，不受任何影响）": "Kéo mã nguồn mới nhất từ kho GitHub (HadesDev99/muse2api) và khởi động lại dịch vụ ngay?\n\n(Lưu ý: khóa .env, cookie tài khoản và các tệp media đã tạo sẽ được giữ nguyên hoàn toàn)",
+  "正在在线更新…": "Đang cập nhật…",
+  "更新完成": "Cập nhật hoàn tất",
+  "正常": "Bình thường",
+  "运行中": "Đang chạy",
+  "空闲": "Nhàn rỗi",
+  "待登录": "Chờ đăng nhập",
+  "等待空闲账号超时，当前所有账号均处于繁忙中": "Hết thời gian chờ tài khoản rảnh, tất cả tài khoản hiện đang bận",
+  "没有可用账号，请先在管理页面导入 cookie": "Không có tài khoản khả dụng, vui lòng nhập cookie trên trang quản trị trước",
+  "缺少 Authorization: Bearer <key>": "Thiếu header Authorization: Bearer <key>",
+  "API key 无效": "API key không hợp lệ",
+  "等待浏览器队列超时，请稍后重试": "Hết thời gian chờ hàng đợi trình duyệt, vui lòng thử lại sau",
+  "等待对话并发槽位超时": "Hết thời gian chờ slot hội thoại đồng thời",
+  "排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限": "Hết thời gian chờ hàng đợi khi chưa bắt đầu tạo; vui lòng thử lại sau hoặc tăng giới hạn chờ hàng đợi",
+  "生成时限已到（不含排队时间），已停止等待": "Hết thời gian tạo (không tính thời gian chờ hàng đợi), đã ngừng đợi",
+  "生成准备超时（不含排队时间），尚未发送本次提示词": "Hết thời gian chuẩn bị tạo (không tính thời gian chờ), chưa gửi prompt",
+  "任务总等待时限已到，停止重试": "Đã hết tổng thời gian chờ của tác vụ, ngừng thử lại",
+  "image task 不存在": "Tác vụ ảnh không tồn tại",
+  "task 不存在": "Tác vụ không tồn tại",
+  "messages 为空": "messages bị trống",
+  "input 为空": "input bị trống",
+  "非法文件名": "Tên tệp không hợp lệ",
+  "文件不存在": "Tệp không tồn tại",
+  "视频缩略图暂不可用": "Ảnh thu nhỏ video tạm thời không khả dụng",
+  "未解析到任何 cookie，请检查格式": "Không phân tích được cookie nào, hãy kiểm tra định dạng",
+  "未解析到 cookie": "Không phân tích được cookie",
+  "账号不存在": "Tài khoản không tồn tại",
+  "该账号没有 cookie": "Tài khoản này chưa có cookie",
+  "没有可用账号": "Không có tài khoản khả dụng",
+  "额度面板未读到有效数据；旧缓存未覆盖": "Không đọc được dữ liệu hạn mức hợp lệ; giữ nguyên bộ nhớ đệm cũ",
+  "会话有效": "Phiên hợp lệ",
+  "会话有效；额度读取失败": "Phiên hợp lệ; lỗi đọc hạn mức",
+  "会话有效，可正常生成": "Phiên hợp lệ, có thể tạo nội dung bình thường",
+  "已更新 cookie": "Đã cập nhật cookie",
+  "已生成新 Key 并立即生效；旧 Key 已失效，请更新下游项目": "Đã tạo Key mới và kích hoạt ngay; Key cũ đã hết hiệu lực, hãy cập nhật các ứng dụng đang kết nối",
+  "助手脚本缺失": "Thiếu script hỗ trợ",
+  "扩展目录缺失": "Thiếu thư mục tiện ích",
+  "任务不存在": "Tác vụ không tồn tại",
+  "names 必须是文件名数组": "names phải là một mảng tên tệp",
+  "账号无有效 cookie": "Tài khoản không có cookie hợp lệ",
+  "会话充足且近期已保活": "Phiên còn dài hạn và vừa được gia hạn gần đây",
+  "保活任务正在执行中，请稍候": "Tác vụ gia hạn đang chạy, vui lòng đợi",
+  "已成功提交并推送到 GitHub 仓库": "Đã commit và push lên kho GitHub thành công",
+  "服务重启中断了任务，请重新提交": "Dịch vụ khởi động lại làm gián đoạn tác vụ, vui lòng gửi lại",
+  "远端提交读取失败": "Không đọc được danh sách commit từ xa",
+  "远端版本文件读取失败": "Không đọc được tệp phiên bản từ xa",
+  "此实例通过镜像部署，请从配置的仓库分支构建并更新容器": "Phiên bản này chạy qua Docker image, vui lòng build và cập nhật container từ nhánh đã cấu hình",
+  "此实例通过镜像部署，请从配置的仓库分支更新容器": "Phiên bản này chạy qua Docker image, vui lòng cập nhật container từ nhánh đã cấu hình",
+  "此实例通过镜像部署，更新需从上述分支构建并切换容器。": "Phiên bản này chạy qua Docker image, việc cập nhật cần build và chuyển container từ nhánh trên.",
+  "仍有任务排队或运行，请等待任务完成后更新": "Vẫn còn tác vụ đang chờ hoặc đang chạy, vui lòng đợi hoàn tất rồi mới cập nhật",
+  "无法确认远端目标提交，未执行更新": "Không xác nhận được commit đích từ xa, chưa thực hiện cập nhật",
+  "会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie": "Xác thực phiên thất bại (/api/session HTTP 401), hãy kiểm tra đăng nhập trên trang chủ rồi nhập lại cookie",
+  "/api/session HTTP 200 返回非 JSON；会话状态未确认": "/api/session HTTP 200 trả về dữ liệu không phải JSON; chưa xác nhận được trạng thái phiên",
+  "/api/session HTTP 200 未返回 assigned 会话；请在官网检查账号/工作区状态": "/api/session HTTP 200 không trả về phiên assigned; hãy kiểm tra trạng thái tài khoản/workspace trên trang chủ",
+  "页面网关连接超时 (Connecting...)，正在自动切换账号": "Kết nối cổng trang quá hạn (Connecting...), đang tự động đổi tài khoản",
+  "会话已被 muse.ai 登出（可能被其它登录挤掉或触发风控），请用浏览器扩展重新导入 cookie": "Phiên đã bị muse.ai đăng xuất (có thể bị đăng nhập khác đẩy ra hoặc kích hoạt bảo vệ), vui lòng dùng tiện ích trình duyệt nhập lại cookie",
+  "muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效": "Tải trang muse.ai quá hạn (không thấy ô nhập chat), hãy kiểm tra mạng máy chủ rồi thử lại; chưa kết luận phiên hỏng",
+  "找不到设置入口（Settings／設定／设置）": "Không tìm thấy mục Cài đặt (Settings)",
+  "设置菜单未出现可识别的设置项": "Menu cài đặt không hiển thị mục hợp lệ",
+  "额度面板未读到有效用量；旧缓存未覆盖": "Không đọc được mức sử dụng hợp lệ từ bảng hạn mức; giữ nguyên bộ nhớ đệm cũ",
+  "找不到聊天输入框": "Không tìm thấy ô nhập chat",
+  "客户端已断开连接，终止生成任务": "Ứng dụng khách đã ngắt kết nối, hủy bỏ tác vụ tạo",
+  "账号额度不足": "Tài khoản hết hạn mức",
+  "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试": "Prompt chưa gửi tới máy chủ (Still sending / Delivery not confirmed), dừng chờ và thử lại",
+  "云端 VM 连接超时 (Still sending)": "Kết nối VM đám mây quá hạn (Still sending)",
+  "等待助手首字响应超时": "Quá thời gian chờ ký tự phản hồi đầu tiên từ trợ lý",
+  "等待助手回复超时": "Quá thời gian chờ phản hồi từ trợ lý",
+  "参考图读取失败，已停止生成": "Đọc ảnh tham chiếu thất bại, đã dừng tạo",
+  "附加参考图失败，已停止生成": "Đính kèm ảnh tham chiếu thất bại, đã dừng tạo",
+  "参考图上传未确认，已停止生成": "Chưa xác nhận tải lên ảnh tham chiếu, đã dừng tạo",
+  "任务准备超时，已停止发送": "Quá thời gian chuẩn bị tác vụ, đã ngừng gửi",
+  "提示词发送未确认，已停止生成": "Chưa xác nhận gửi prompt, đã dừng tạo",
+  "等待生成超时，未出现新的生成结果": "Hết thời gian chờ tạo, chưa xuất hiện kết quả mới",
+  "已生成但未能取回文件": "Đã tạo xong nhưng không tải được tệp kết quả",
+  "免费计划": "Miễn phí",
+  "免費計劃": "Miễn phí",
+  "免费方案": "Miễn phí",
+  "免費方案": "Miễn phí",
+  "✓ 会话有效，可正常生成": "✓ Phiên hợp lệ, có thể tạo nội dung bình thường",
+  "✗ 保活失败: 未知错误": "✗ Gia hạn thất bại: lỗi không xác định",
+};
+/* 含富文本的块：data-i18n="key" → 越南语 innerHTML（须保留原有子元素的 id/class/属性） */
+const I18N_VI_HTML = {
+  "extension-upgrade-notice": "<b>Quan trọng: vui lòng nâng cấp thủ công tiện ích trình duyệt lên bản 1.0.3</b><br>Cập nhật dịch vụ không tự động nâng cấp tiện ích đã giải nén. Hãy tải gói mới, ghi đè vào thư mục tiện ích cũ rồi nhấn \"Tải lại\" tại <code>chrome://extensions</code> hoặc <code>edge://extensions</code> (làm riêng cho từng hồ sơ trình duyệt).<br><a href=\"/admin/extension\">Tải tiện ích 1.0.3</a>; người dùng Tampermonkey vui lòng nâng cấp script lên 1.1.2.",
+  "repo-status-desc": "Đang đối chiếu phiên bản hiện tại với phiên bản mới nhất trên GitHub… (nâng cấp trực tuyến tự động giữ lại khóa <code>.env</code>, dữ liệu pool tài khoản và tệp media trong <code>data/</code>)",
+  "auth-banner": "\n      <b>Cần nhập API Key trước để trang có thể đọc dữ liệu</b><br>\n      <span style=\"color:var(--muted)\">\n        API Key là \"mật khẩu truy cập\" riêng của dịch vụ này nhằm ngăn người khác dùng trái phép hạn mức Muse của bạn.\n        Nó <b style=\"color:var(--text)\">không phải</b> mật khẩu tài khoản Muse, mà là chuỗi ngẫu nhiên được tạo khi triển khai (bắt đầu bằng <code>m2a_</code>).<br>\n        Hãy dán vào ô ở góc trên bên phải rồi nhấn \"Lưu\" — trình duyệt sẽ ghi nhớ để lần sau không cần nhập lại.\n      </span>\n    ",
+  "model-names-hint": "\n        Tên model: <code>muse-spark</code> (hội thoại/lập trình), <code>muse-image</code> (tạo ảnh), <code>muse-video</code> (tạo video).\n        Xem ví dụ gọi API đầy đủ tại tab \"Tài liệu tích hợp\".\n      ",
+  "add-account-hint": "\n        Sao chép chuỗi Cookie từ <b>muse.ai</b> trên trình duyệt và dán vào đây. Cookie bắt buộc:\n        <code>hatch_sess</code>. <code>hatch_vml</code> là token workspace tùy chọn, thiếu vẫn nhập được bình thường.\n        Khi nhập hàng loạt, mỗi dòng một tài khoản theo định dạng <code>nhãn | chuỗi cookie</code> (có thể bỏ qua nhãn).\n      ",
+  "keepalive-hint": "Hệ thống đang bật <b>tự động gia hạn ngầm mỗi 30 phút</b> và <b>xoay vòng công bằng đa tài khoản (LRU)</b>; nút \"Thử\" sẽ mở thật trang muse.ai để xác minh phiên.",
+  "ext-why-hint": "\n        Dùng một tiện ích trình duyệt nhỏ để đồng bộ <b>trạng thái đã đăng nhập muse.ai trên máy tính của bạn</b>.\n        Không cần cài Python, không cần mở terminal, không cần gõ lệnh.<br>\n        <b>Vì sao bắt buộc dùng tiện ích</b>: cookie phiên đăng nhập của muse.ai có cờ\n        <code>httpOnly</code>, nên script trên trang web (gõ <code>document.cookie</code> trong F12\n        hay bookmarklet) không đọc được; chỉ API <code>cookies</code> của tiện ích mới lấy được.\n      ",
+  "ext-unzip-hint": "\n            Giải nén vào một thư mục cố định không xóa nhầm, ví dụ <code>D:\\muse2api-extension</code>.\n          ",
+  "ext-load-steps": "\n            <li>Nhập <code>chrome://extensions</code> vào thanh địa chỉ rồi nhấn Enter</li>\n            <li>Bật công tắc <b>Chế độ dành cho nhà phát triển (Developer mode)</b> ở góc trên bên phải</li>\n            <li>Nhấn <b>Tải tiện ích đã giải nén (Load unpacked)</b> ở góc trên bên trái</li>\n            <li>Chọn <b>thư mục</b> bạn vừa giải nén ở bước 1 (không chọn từng tệp lẻ bên trong)</li>\n          ",
+  "ext-login-hint": "\n            Trước tiên mở <code>https://muse.ai/</code> trên trình duyệt của bạn và đăng nhập\n            (cho đến khi thấy giao diện chat), sau đó nhấn biểu tượng tiện ích trên thanh công cụ,\n            điền hai thông tin dưới đây rồi nhấn \"Đọc và nhập\".\n          ",
+  "manual-copy-hint": "\n        Nếu không muốn cài tiện ích, bạn có thể tự chép chuỗi cookie thủ công. Bí quyết là lấy từ\n        <b>Request Headers trong tab \"Network\"</b> chứ không phải Console — dòng <code>cookie:</code>\n        trong tiêu đề yêu cầu <b>có chứa các cookie httpOnly</b> mà Console không đọc được.\n      ",
+  "manual-copy-steps": "\n        <li>Mở và đăng nhập <code>https://muse.ai/</code> trên trình duyệt, dừng ở màn hình chat</li>\n        <li>Nhấn <kbd>F12</kbd> mở Công cụ nhà phát triển, chuyển sang tab <b>Network</b></li>\n        <li>Nhấn <kbd>F5</kbd> tải lại trang để danh sách yêu cầu hiện ra</li>\n        <li>Nhấn vào <b>một yêu cầu bất kỳ của muse.ai</b> trong danh sách (cái đầu tiên cũng được)</li>\n        <li>Ở cột bên phải chọn <b>Headers</b> → cuộn xuống mục <b>Request Headers</b></li>\n        <li>Tìm dòng bắt đầu bằng <code>cookie:</code> và <b>chép toàn bộ chuỗi phía sau dấu hai chấm</b>\n            (bắt đầu từ <code>hatch_sess=</code> cho đến hết dòng)</li>\n        <li>Dán vào ô ở \"Cách 3\" bên dưới rồi nhấn Nhập tài khoản</li>\n      ",
+  "manual-copy-warn": "\n        Lưu ý: lấy dòng <code>cookie:</code> trong <b>Request Headers</b>, không phải \"Response Headers\".\n        <code>set-cookie</code> ở phần phản hồi chỉ có một phần cookie nên sẽ bị thiếu.\n      ",
+  "cli-script-hint": "\n        Nếu bạn quen dùng dòng lệnh hoặc muốn đăng nhập bằng trình duyệt tách biệt (không đụng trình duyệt chính), bạn có thể dùng script này.\n        Script chỉ dùng thư viện chuẩn Python, <b>không cần cài thêm bất kỳ gói pip nào</b>.\n      ",
+  "vml-role": "Token workspace tùy chọn; <b>không bắt buộc khi nhập</b>",
+  "lifetime-hint": "Hiệu lực phiên đăng nhập phụ thuộc vào xác thực từ máy chủ gốc. hatch_vml là token workspace tùy chọn có thể thiếu hoặc được cấp lại; không thể chỉ dựa vào việc thiếu nó hay thời gian hết hạn của nó để kết luận tài khoản hỏng. Hãy nhấn \"Thử\" sau khi nhập; chỉ cần đăng nhập và nhập lại khi nhận HTTP 401.",
+  "docs-intro": "\n        API tuân theo chuẩn OpenAI, ứng dụng khách chỉ cần đổi <code>base_url</code> và <code>api_key</code>.\n        <br>BASE URL: <code id=\"dBase\">—</code>\n      ",
+  "models-hint": "\n        Ba tên trên là 3 năng lực thực tế của dòng Muse: <b>Muse Spark</b> (ngôn ngữ / code), <b>Muse Image</b> (tạo ảnh),\n        <b>Muse Video</b> (tạo video). Giao diện web muse.ai là agent tự động định tuyến và không có menu chọn model,\n        nên trường <code>model</code> chỉ để tương thích ứng dụng ngoài — các tên phổ biến như <code>gpt-4o</code>,\n        <code>claude-sonnet-4</code>, <code>dall-e-3</code> sẽ tự động ánh xạ sang năng lực tương ứng.\n      ",
+  "auth-hint": "\n        Ngoại trừ <code>/healthz</code>, <code>/readyz</code> và <code>/v1/media/*</code>, mọi endpoint đều yêu cầu\n        <code>Authorization: Bearer &lt;API Key&gt;</code>. API Key được cấu hình trong biến\n        <code>MUSE2API_KEY</code> tại tệp <code>/opt/muse2api/.env</code> trên máy chủ.\n      ",
+  "model-alias-hint": "\n        <b>Truyền tên model nào cũng chạy được</b>: các tên quen thuộc (<code>gpt-4o</code>, <code>gpt-5</code>,\n        <code>claude-sonnet-4</code>, <code>deepseek-chat</code>, <code>gemini-2.5-pro</code>, v.v.)\n        sẽ tự ánh xạ sang năng lực tương ứng; tên lạ hơn sẽ được truyền thẳng qua vì muse.ai vốn tự động định tuyến,\n        không ảnh hưởng đến kết quả.\n      ",
+  "tool-calls-hint": "\n        <b>Về giới hạn \"Tool Calling\" (quan trọng, đã kiểm chứng thực tế):</b><br>\n        Trợ lý web của muse.ai có cơ chế căn chỉnh từ chối rõ ràng việc \"xuất JSON giả lập gọi công cụ\" — câu trả lời thực tế khi thử nghiệm là:\n        \"Tôi sẽ không xuất 'lệnh gọi công cụ giả' theo định dạng JSON này — tôi không có công cụ get_weather\".\n        Đã thử nghiệm 3 cách diễn đạt và vị trí prompt khác nhau nhưng đều thất bại.<br>\n        Vì vậy: các <b>chế độ Agent tự hành</b> phụ thuộc vào <code>tool_calls</code> (tự đọc/ghi tệp, chạy lệnh shell...) sẽ không dùng được;\n        nhưng mọi nhu cầu <b>hỏi-đáp</b> — trò chuyện, viết code, giải thích, dịch thuật, tóm tắt, tạo ảnh, tạo video — <b>đều hoạt động hoàn toàn bình thường</b>.<br>\n        Nếu client vẫn gửi trường <code>tools</code>, API sẽ không báo lỗi mà bỏ qua phần khai báo công cụ và trả lời như hội thoại thông thường.\n      ",
+  "col-enabled": "Bật",
+};
+/* 含变量的文案：[正则源码, 替换串]，按顺序匹配整段文本（越南语） */
+const I18N_VI_PATTERNS = ([
+  ["账号代理请求失败 \\((.*?)\\)；请检查代理连接或认证，未回退直连", "Yêu cầu qua proxy tài khoản thất bại ($1); hãy kiểm tra kết nối hoặc xác thực proxy. Không tự chuyển về kết nối trực tiếp"],
+  ["经账号代理唤醒或确认 VM 失败 \\((.*?)\\)；未回退直连", "Đánh thức hoặc xác nhận VM qua proxy tài khoản thất bại ($1); không tự chuyển về kết nối trực tiếp"],
+  ["代理异常: (.*)", "Lỗi proxy: $1"],
+  ["出口 IP：(.*)", "IP đầu ra: $1"],
+  ["工作区状态：(.*)", "Trạng thái workspace: $1"],
+  ["(\\d+) 秒前", "$1 giây trước"],
+  ["(\\d+) 分钟前", "$1 phút trước"],
+  ["(\\d+) 小时前", "$1 giờ trước"],
+  ["(\\d+) 天前", "$1 ngày trước"],
+  ["查询 (\\d+) 秒前", "k.tra $1s trước"],
+  ["查询 (\\d+) 分钟前", "k.tra $1p trước"],
+  ["查询 (\\d+) 小时前", "k.tra $1h trước"],
+  ["查询 (\\d+) 天前", "k.tra $1d trước"],
+  ["服务返回了无法解析的响应 \\(HTTP (\\d+)\\)，请稍后重试或查看服务器日志", "Dịch vụ trả về phản hồi không thể phân tích (HTTP $1); vui lòng thử lại sau hoặc xem log máy chủ"],
+  ["(python get_muse_cookie\\.py .*--key )你的API_KEY( .*)", "$1API_KEY_CUA_BAN$2"],
+  ["包含 (\\d+) 个文件：", "Bao gồm $1 tệp: "],
+  ["计划：(.*)", "Gói: $1"],
+  ["周限额重置：(.*)", "Đặt lại hạn mức tuần: $1"],
+  ["周用量：已用 (.*)%", "Hạn mức tuần: đã dùng $1%"],
+  ["额外代币：剩 (.*)（已用 (.*)%）", "Token bổ sung: còn $1 (đã dùng $2%)"],
+  ["查询时间：(.*)", "Kiểm tra lúc: $1"],
+  ["(.*) · 已用 ([\\d.?]+)%", "$1 · Đã dùng $2%"],
+  ["额度：(.*?)，周用量已用 (.*?)%，额外剩 (.*)", "Hạn mức: $1, tuần đã dùng $2%, bổ sung còn $3"],
+  ["额度：(.*?)，周用量已用 (.*?)%", "Hạn mức: $1, tuần đã dùng $2%"],
+  ["已于 (.*?) 过期（按 hatch_vml 约 2 天寿命推算，未取到精确 expires）", "Đã hết hạn lúc $1 (ước tính theo vòng đời ~2 ngày của hatch_vml; không lấy được expires chính xác)"],
+  ["已于 (.*?) 过期（hatch_vml 实测到期时间）", "Đã hết hạn lúc $1 (thời điểm hết hạn thực tế của hatch_vml)"],
+  ["到期时间：(.*?)（按 hatch_vml 约 2 天寿命推算，未取到精确 expires）", "Hết hạn lúc: $1 (ước tính theo vòng đời ~2 ngày của hatch_vml; không lấy được expires chính xác)"],
+  ["到期时间：(.*?)（hatch_vml 实测到期时间）", "Hết hạn lúc: $1 (thời điểm hết hạn thực tế của hatch_vml)"],
+  ["剩 ([\\d.]+) 天", "Còn $1 ngày"],
+  ["剩 (\\d+) 小时", "Còn $1 giờ"],
+  ["(\\d+) 个账号已过期", "$1 tài khoản đã hết hạn"],
+  ["，另有 (\\d+) 个即将过期（(.*)）。过期的账号无法生成，请重新登录一次（约 30 秒）。", ", thêm $1 tài khoản sắp hết hạn ($2). Tài khoản hết hạn không thể tạo nội dung, vui lòng đăng nhập lại (mất khoảng 30 giây)."],
+  ["，(.*)。过期的账号无法生成，请重新登录一次（约 30 秒）。", ", $1. Tài khoản hết hạn không thể tạo nội dung, vui lòng đăng nhập lại (mất khoảng 30 giây)."],
+  ["成功导入 (\\d+) 个账号", "Đã nhập thành công $1 tài khoản"],
+  ["([✓✗] )(.*?)；额度读取失败：(.*)", "$1$2; lỗi đọc hạn mức: $3"],
+  ["([✓✗] )(.*?)；额度已刷新：(.*?)%", "$1$2; đã làm mới hạn mức: $3%"],
+  ["✗ 保活失败: (.*)", "✗ Gia hạn thất bại: $1"],
+  ["✓ 成功保活 (\\d+) 个账号，跳过 (\\d+) 个", "✓ Đã gia hạn $1 tài khoản, bỏ qua $2"],
+  ["Cookie 已更新（(\\d+) 条）", "Đã cập nhật Cookie ($1 mục)"],
+  ["确定删除账号「(.*)」？此操作不可撤销。", "Xóa tài khoản \"$1\"? Thao tác này không thể hoàn tác."],
+  ["已清空 (\\d+) 条记录", "Đã xóa $1 bản ghi"],
+  ["确定要删除媒体文件「(.*)」？此操作无法撤销。", "Xóa tệp media \"$1\"? Thao tác này không thể hoàn tác."],
+  ["确定要永久删除选中的 (\\d+) 个媒体文件？此操作无法撤销。", "Xóa vĩnh viễn $1 tệp media đã chọn? Thao tác này không thể hoàn tác."],
+  ["已成功删除 (\\d+) 个文件", "Đã xóa $1 tệp"],
+  ["读取失败：(.*)", "Đọc thất bại: $1"],
+  ["生成失败：(.*)", "Tạo thất bại: $1"],
+  ["额度查询失败：(.*)", "Kiểm tra hạn mức thất bại: $1"],
+  ["加载失败：(.*)", "Tải thất bại: $1"],
+  ["导入失败：(.*)", "Nhập thất bại: $1"],
+  ["测试失败：(.*)", "Kiểm tra thất bại: $1"],
+  ["保活执行失败：(.*)", "Gia hạn thất bại: $1"],
+  ["保活失败：(.*)", "Gia hạn thất bại: $1"],
+  ["操作失败：(.*)", "Thao tác thất bại: $1"],
+  ["改名失败：(.*)", "Đổi tên thất bại: $1"],
+  ["批量删除失败：(.*)", "Xóa hàng loạt thất bại: $1"],
+  ["删除失败：(.*)", "Xóa thất bại: $1"],
+  ["更新失败：(.*)", "Cập nhật thất bại: $1"],
+  ["清空失败：(.*)", "Xóa trắng thất bại: $1"],
+  ["在线更新失败：(.*)", "Cập nhật trực tuyến thất bại: $1"],
+  ["任务 (.*?) · (.*?) · 已等待 (\\d+) 秒", "Tác vụ $1 · $2 · đã chờ $3 giây"],
+  ["任务 (.*?) · 已等待 (\\d+)s（视频通常 60–120 秒）…", "Tác vụ $1 · đã chờ $2s (video thường mất 60–120 giây)…"],
+  ["🔔 发现新版本 (\\S+) \\((.*)\\)", "🔔 Đã có phiên bản mới $1 ($2)"],
+  ["发现新更新 \\((.*)\\)", "Có bản cập nhật ($1)"],
+  ["🔔 官方仓库发布了新更新 \\((.*?)\\)：(.*)", "🔔 Kho GitHub có bản cập nhật mới ($1): $2"],
+  ["✓ 已是最新 (\\S+) \\((.*)\\)", "✓ Đã là bản mới nhất $1 ($2)"],
+  ["(.*) · 已是最新", "$1 · Mới nhất"],
+  ["✨ 当前版本核心特性 \\((.*)\\)：", "✨ Điểm nổi bật của phiên bản ($1):"],
+  ["✓ (.*)，服务正在重启，就绪后将自动刷新页面…", "✓ $1; dịch vụ đang khởi động lại, trang sẽ tự tải lại khi sẵn sàng…"],
+  ["(\\S+) \\((.*?)\\) → (\\S+) \\((.*?)\\)", "$1 ($2) → $3 ($4)"],
+  ["(.*) 等 (\\d+) 个", "$1 và tổng cộng $2 tài khoản"],
+  ["([✓✗] )(.*)", "$1$2"],
+  ["✓ 会话有效，可正常生成；额度已刷新：(.*?)%", "✓ Phiên hợp lệ, có thể tạo bình thường; đã làm mới hạn mức: $1%"],
+  ["✓ 会话有效，可正常生成；额度读取失败：(.*)", "✓ Phiên hợp lệ, có thể tạo bình thường; lỗi đọc hạn mức: $1"],
+  ["✓ 已成功更新至最新版本 (.+?) \\(([^()]*)\\)，服务正在重启，就绪后将自动刷新页面…", "✓ Đã cập nhật thành công lên phiên bản mới nhất $1 ($2); dịch vụ đang khởi động lại và sẽ tự làm mới trang khi sẵn sàng…"],
+  ["已安装版本 (.+?) \\(([^()]*)\\)", "Đã cài đặt phiên bản $1 ($2)"],
+  ["确定从 (.*?) 更新并重启服务吗？", "Cập nhật và khởi động lại từ $1?"],
+  ["✗ 保活失败: (.*)", "✗ Gia hạn thất bại: $1"],
+  ["指定账号 (.+?) 不存在或已禁用", "Tài khoản chỉ định $1 không tồn tại hoặc đã bị tắt"],
+  ["请求参数校验失败：(.*)", "Xác thực tham số yêu cầu thất bại: $1"],
+  ["会话正常 \\(VM: (.*?)\\)", "Phiên bình thường (VM: $1)"],
+  ["会话有效 · 自动保活 \\(VM: (.*?)\\)", "Phiên hợp lệ · Tự động gia hạn (VM: $1)"],
+  ["任务异常: (.*)", "Lỗi tác vụ: $1"],
+  ["生成失败: (.*)", "Tạo thất bại: $1"],
+  ["助手超时: (.*)", "Trợ lý quá thời gian: $1"],
+  ["内部错误: (.*)", "Lỗi nội bộ: $1"],
+  ["缺少核心 cookie：(.*?)，该账号可能无法生成", "Thiếu cookie cốt lõi: $1; tài khoản này có thể không tạo được nội dung"],
+  ["(\\w+)；额度缓存未更新", "$1; chưa cập nhật bộ nhớ đệm hạn mức"],
+  ["测试未确认（保留账号状态）: (.*)", "Kiểm tra chưa ngã ngũ (giữ nguyên trạng thái tài khoản): $1"],
+  ["保活认证失败: (.*)", "Xác thực gia hạn thất bại: $1"],
+  ["保活未确认（保留账号状态）: (.*)", "Gia hạn chưa ngã ngũ (giữ nguyên trạng thái tài khoản): $1"],
+  ["额度查询失败: (.*)", "Kiểm tra hạn mức thất bại: $1"],
+  ["非法文件名: (.*)", "Tên tệp không hợp lệ: $1"],
+  ["删除失败: (.*)", "Xóa thất bại: $1"],
+  ["下载 GitHub 更新包失败 \\(HTTP (\\d+)\\)", "Tải gói cập nhật GitHub thất bại (HTTP $1)"],
+  ["下载更新包失败 \\(HTTP (\\d+)\\)", "Tải gói cập nhật thất bại (HTTP $1)"],
+  ["已成功更新至最新版本 (.+?) \\(([^()]*)\\)", "Đã cập nhật thành công lên phiên bản mới nhất $1 ($2)"],
+  ["Git commit 失败: (.*)", "Git commit thất bại: $1"],
+  ["Git push 失败: (.*)", "Git push thất bại: $1"],
+  ["Chromium 启动失败: (.*)", "Khởi động Chromium thất bại: $1"],
+  ["/api/session 网络请求失败 \\((\\w+)\\)；请检查服务器网络/代理后重试", "Yêu cầu mạng /api/session thất bại ($1); hãy kiểm tra mạng/proxy máy chủ rồi thử lại"],
+  ["/api/session HTTP (\\d+)：访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效", "/api/session HTTP $1: Bị từ chối truy cập; hãy kiểm tra IP đầu ra/khu vực/giới hạn mạng của máy chủ. Không thể dựa vào đây để kết luận Cookie hỏng"],
+  ["/api/session HTTP (\\d+)：上游请求未成功，请稍后重试并检查服务器网络", "/api/session HTTP $1: Yêu cầu upstream không thành công; hãy thử lại sau và kiểm tra mạng máy chủ"],
+  ["模型未生成媒体，仅返回文本: (.*)", "Model không tạo ra media mà chỉ trả về văn bản: $1"],
+  ["未能取回生成结果: 未知", "Không thể lấy kết quả đã tạo: không rõ nguyên nhân"],
+  ["未能取回生成结果: 解析失败 (.*)", "Không thể lấy kết quả đã tạo: phân tích thất bại $1"],
+  ["未能取回生成结果: (.*)", "Không thể lấy kết quả đã tạo: $1"],
+  ["期望生成视频，但提取成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Yêu cầu tạo video nhưng kết quả trích xuất lại là ảnh ($1); từ chối trả ảnh thay cho video"],
+  ["期望生成视频，但下载成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Yêu cầu tạo video nhưng tệp tải về lại là ảnh ($1); từ chối trả ảnh thay cho video"],
+  ["参考素材最多 (\\d+) 个（当前 (\\d+) 个）", "Tối đa $1 tệp tham chiếu (hiện tại $2 tệp)"],
+  ["参考素材总大小超过 (\\d+) MiB 限制", "Tổng dung lượng tệp tham chiếu vượt giới hạn $1 MiB"],
+  ["CDP (\\S+) 超时", "CDP $1 quá thời gian chờ"],
+  ["✗ (.+)", "✗ $1"],
+]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
+
+const I18N_DICT = LANG === 'vi' ? I18N_VI : (LANG === 'en' ? I18N_EN : null);
+const I18N_HTML = LANG === 'vi' ? I18N_VI_HTML : (LANG === 'en' ? I18N_EN_HTML : null);
+const I18N_PATTERNS = LANG === 'vi' ? I18N_VI_PATTERNS : (LANG === 'en' ? I18N_EN_PATTERNS : null);
+
 const HAN_RE = /[㐀-鿿！-～　-〿]/;
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 function t(s, depth = 0){
-  if (LANG !== 'en' || typeof s !== 'string' || !HAN_RE.test(s) || depth > 4) return s;
+  if (!I18N_DICT || typeof s !== 'string' || !HAN_RE.test(s) || depth > 4) return s;
   const k = s.trim();
-  if (hasOwn(I18N_EN, k)) return s.replace(k, () => I18N_EN[k]);
-  for (const [re, rep] of I18N_EN_PATTERNS) {
+  if (hasOwn(I18N_DICT, k)) return s.replace(k, () => I18N_DICT[k]);
+  for (const [re, rep] of I18N_PATTERNS) {
     if (!re.test(k)) continue;
     // 捕获组（多为嵌套的服务端消息）也递归翻译
     const out = k.replace(re, (...m) => rep.replace(/\$(\d)/g, (_, i) => t(m[+i] ?? '', depth + 1)));
@@ -1393,7 +1973,7 @@ function t(s, depth = 0){
 const I18N_ATTRS = ['placeholder', 'title', 'aria-label', 'alt'];
 const I18N_SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA']);
 function translateTree(root){
-  if (LANG !== 'en' || !root) return;
+  if (!I18N_DICT || !root) return;
   if (root.nodeType === 3) {
     const p = root.parentElement;
     if (p && !I18N_SKIP.has(p.tagName) && !p.closest('[data-no-i18n]')) {
@@ -1406,7 +1986,7 @@ function translateTree(root){
   const blocks = root.matches('[data-i18n]') ? [root] : [];
   blocks.push(...root.querySelectorAll('[data-i18n]'));
   for (const el of blocks) {
-    const html = I18N_EN_HTML[el.dataset.i18n];
+    const html = I18N_HTML[el.dataset.i18n];
     if (html && !el.dataset.i18nDone) { el.innerHTML = html; el.dataset.i18nDone = '1'; }
   }
   for (const el of [root, ...root.querySelectorAll('*')]) {
@@ -1425,8 +2005,8 @@ function translateTree(root){
   nodes.forEach(translateTree);
 }
 document.getElementById('langSel').value = LANG;
-if (LANG === 'en') {
-  document.documentElement.lang = 'en';
+if (LANG !== 'zh') {
+  document.documentElement.lang = LANG;
   document.title = t(document.title);
   translateTree(document.body);
   new MutationObserver(muts => {
@@ -1544,7 +2124,7 @@ function ago(ts){
   return Math.floor(s/86400) + ' 天前';
 }
 function cp(el){
-  const t = el.parentElement.innerText.replace(/^(复制|Copy)\n?/, '');
+  const t = el.parentElement.innerText.replace(/^(复制|Copy|Sao chép)\n?/, '');
   navigator.clipboard.writeText(t).then(() => toast('已复制', 'ok'));
 }
 
@@ -2327,22 +2907,27 @@ async function loadRepoStatus(force){
     const lVer = 'v' + (s.local_version || '1.5.0');
     const rVer = 'v' + (s.remote_version || s.local_version || '1.5.0');
 
-    const state = LANG === 'en'
-      ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
-      : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
+    const state = LANG === 'vi'
+      ? (s.has_update ? 'Có bản cập nhật' : s.up_to_date === true ? 'Mới nhất' : 'Chưa xác nhận phiên bản')
+      : LANG === 'en'
+        ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
+        : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
     badge.className = 'badge ' + (s.has_update ? 'warn' : s.up_to_date === true ? 'ok' : 'mute');
     badge.textContent = `${state} · ${lVer} (${s.local_sha || 'unknown'})`;
     topBtn.classList.toggle('updpill-alert', !!s.has_update);
     topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(lVer)} · ${esc(state)}</span>`;
-    const bannerHighlights = LANG === 'en' ? (s.highlights_en || s.highlights) : s.highlights;
+    const bannerHighlights = LANG === 'vi'
+      ? ((Array.isArray(s.highlights_vi) && s.highlights_vi.length) ? s.highlights_vi : (s.highlights_en || s.highlights))
+      : LANG === 'en' ? (s.highlights_en || s.highlights) : s.highlights;
     $('updBannerVer').textContent = rVer + ' (' + (s.remote_sha || 'unknown') + ')';
     $('updBannerMsg').textContent = s.managed_deployment
-      ? (LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。')
+      ? (LANG === 'vi' ? 'Hãy build lại và chuyển sang image đã cấu hình để cập nhật.'
+        : LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。')
       : ((bannerHighlights || [])[0] || s.remote_msg || state);
     banner.classList.toggle('show', !!s.has_update && !!s.remote_sha && s.remote_sha !== _dismissedSha);
-    desc.innerHTML = `${LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(lVer)}</code>（Commit: <code>${esc(s.local_sha || '—')}</code>） · ` +
-      `${LANG === 'en' ? 'Update source: ' : '更新来源：'}<a href="${esc(s.repo_url)}" target="_blank">${esc(s.repo_url)}</a> / <code>${esc(s.repo_ref || 'main')}</code><br>` +
-      `${LANG === 'en' ? 'Remote version: ' : '远端版本：'}<code>${esc(s.remote_version || '未知')}</code>（Commit: <code>${esc(s.remote_sha || '—')}</code>）` +
+    desc.innerHTML = `${LANG === 'vi' ? 'Phiên bản đã cài: ' : LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(lVer)}</code> (Commit: <code>${esc(s.local_sha || '—')}</code>) · ` +
+      `${LANG === 'vi' ? 'Nguồn cập nhật: ' : LANG === 'en' ? 'Update source: ' : '更新来源：'}<a href="${esc(s.repo_url)}" target="_blank">${esc(s.repo_url)}</a> / <code>${esc(s.repo_ref || 'main')}</code><br>` +
+      `${LANG === 'vi' ? 'Phiên bản từ xa: ' : LANG === 'en' ? 'Remote version: ' : '远端版本：'}<code>${esc(s.remote_version || (LANG === 'vi' ? 'Chưa rõ' : LANG === 'en' ? 'Unknown' : '未知'))}</code> (Commit: <code>${esc(s.remote_sha || '—')}</code>)` +
       (s.check_error ? `<br>${esc(s.check_error)}` : '') +
       (s.managed_deployment ? '<br>此实例通过镜像部署，更新需从上述分支构建并切换容器。' : '');
     for (const id of ['btnRepoPull', 'btnBannerUpgrade']) {
@@ -2350,7 +2935,11 @@ async function loadRepoStatus(force){
     }
 
     let html = '';
-    const highlights = (LANG === 'en' && Array.isArray(s.highlights_en) && s.highlights_en.length) ? s.highlights_en : s.highlights;
+    const highlights = (LANG === 'vi' && Array.isArray(s.highlights_vi) && s.highlights_vi.length)
+      ? s.highlights_vi
+      : (LANG === 'en' && Array.isArray(s.highlights_en) && s.highlights_en.length)
+        ? s.highlights_en
+        : s.highlights;
     if (Array.isArray(highlights) && highlights.length){
       html += `<div style="margin-bottom:8px"><b style="color:var(--text)">✨ 当前版本核心特性 (${esc(rVer)})：</b><ul style="margin:4px 0 0 18px;padding:0;color:var(--muted)">` +
         highlights.map(h => `<li>${esc(h)}</li>`).join('') + `</ul></div>`;
@@ -2370,9 +2959,9 @@ async function loadRepoStatus(force){
 
 async function upgradeNow(){
   if (_lastRepoStatus?.managed_deployment) return toast('此实例通过镜像部署，请从配置的仓库分支更新容器', 'warn');
-  const upgradePrompt = (LANG === 'en' ? 'Update and restart from ' : '确定从 ')
+  const upgradePrompt = (LANG === 'vi' ? 'Cập nhật và khởi động lại từ ' : LANG === 'en' ? 'Update and restart from ' : '确定从 ')
     + (_lastRepoStatus?.repo_url || '') + ' / ' + (_lastRepoStatus?.repo_ref || 'main')
-    + (LANG === 'en' ? '?' : ' 更新并重启服务吗？');
+    + (LANG === 'vi' ? '?' : LANG === 'en' ? '?' : ' 更新并重启服务吗？');
   if (!confirm(upgradePrompt)) return;
   const btn1 = $('btnRepoPull'), btn2 = $('btnBannerUpgrade');
   if (btn1) { btn1.disabled = true; btn1.innerHTML = '<span class="spin"></span>正在在线更新…'; }
@@ -2403,9 +2992,11 @@ let generationQueueLoaded = false;
 function renderGenerationQueue(settings, config) {
   if (!settings) return;
   if (!generationQueueLoaded) { $('generationQueueTimeout').value = settings.queue_timeout; generationQueueLoaded = true; }
-  $('generationQueueSummary').textContent = LANG === 'en'
-    ? `Execution budget: video ${config.video_timeout}s · image ${config.image_timeout}s`
-    : `实际生成时限：视频 ${config.video_timeout} 秒 · 图片 ${config.image_timeout} 秒`;
+  $('generationQueueSummary').textContent = LANG === 'vi'
+    ? `Giới hạn thực thi: video ${config.video_timeout}s · ảnh ${config.image_timeout}s`
+    : LANG === 'en'
+      ? `Execution budget: video ${config.video_timeout}s · image ${config.image_timeout}s`
+      : `实际生成时限：视频 ${config.video_timeout} 秒 · 图片 ${config.image_timeout} 秒`;
 }
 async function saveGenerationQueue() {
   if (!$('generationQueueForm').reportValidity()) return;
@@ -2418,7 +3009,10 @@ function taskDuration(task) {
   const total = task.total_elapsed ?? Math.max(0, Date.now()/1000 - task.created_at);
   const queue = task.status === 'queued' ? total : task.queue_elapsed || 0;
   const generation = task.elapsed ?? (task.status === 'processing' ? Math.max(0, total - queue) : 0);
-  return `${LANG === 'en' ? 'Queue' : '排队'} ${queue.toFixed(1)}s<br>${LANG === 'en' ? 'Generate' : '生成'} ${generation.toFixed(1)}s<br>${LANG === 'en' ? 'Total' : '总计'} ${total.toFixed(1)}s`;
+  const ql = LANG === 'vi' ? 'Chờ' : LANG === 'en' ? 'Queue' : '排队';
+  const gl = LANG === 'vi' ? 'Tạo' : LANG === 'en' ? 'Generate' : '生成';
+  const tl = LANG === 'vi' ? 'Tổng' : LANG === 'en' ? 'Total' : '总计';
+  return `${ql} ${queue.toFixed(1)}s<br>${gl} ${generation.toFixed(1)}s<br>${tl} ${total.toFixed(1)}s`;
 }
 
 

@@ -1,7 +1,7 @@
 {
   "version": "1.6.14",
   "updated_at": "2026-11-24",
-  "repo": "https://github.com/czg86389-hub/muse2api",
+  "repo": "https://github.com/HadesDev99/muse2api",
   "highlights": [
     "1.6.14：muse.ai 过载时视频更快出结果。muse.ai 过载时，一次失败的视频要等 6~7 分钟才会说“503”，再换号重试又是一轮。现在只要最近 20 分钟内出现过过载回复，新的视频任务会同时在 2 个空闲账号上生成，先出片者为准，另一路立即取消（不记为账号异常、不再重试）。",
     "muse.ai 正常时行为不变（单账号）；图片任务、指定账号的任务不并行。代价：过载期间每个视频消耗 2 个账号的额度。可用 MUSE2API_VIDEO_HEDGE=0 关闭，MUSE2API_VIDEO_HEDGE_WINDOW 调整时长。服务重启后会从最近的任务记录恢复并行状态。无需升级浏览器插件。"
@@ -9,5 +9,9 @@
   "highlights_en": [
     "1.6.14: faster videos while muse.ai is overloaded. A failed video turn takes 6-7 minutes before muse.ai reports the 503, and the retry is another full round. For 20 minutes after any overload reply, new video tasks now run on two idle accounts at once; the first finished video wins and the other attempt is cancelled at once (not booked as an account fault, not retried).",
     "Nothing changes while muse.ai is healthy (one account); image tasks and tasks pinned to an account never run in parallel. Cost: during an overload each video uses two accounts' allowance. MUSE2API_VIDEO_HEDGE=0 turns it off, MUSE2API_VIDEO_HEDGE_WINDOW sets the duration. After a restart the state is restored from recent task records. No extension upgrade is needed."
+  ],
+  "highlights_vi": [
+    "1.6.14: tạo video nhanh hơn khi muse.ai quá tải. Khi muse.ai quá tải, một lượt video lỗi phải chờ 6-7 phút mới báo 503 rồi mới đổi tài khoản thử lại. Hiện tại trong vòng 20 phút sau khi gặp phản hồi quá tải, tác vụ video mới sẽ chạy song song trên 2 tài khoản rảnh; bên nào xong trước sẽ lấy kết quả và hủy ngay luồng còn lại (không tính lỗi tài khoản, không thử lại).",
+    "Khi muse.ai hoạt động bình thường thì không có gì thay đổi (chạy 1 tài khoản); tác vụ ảnh và tác vụ chỉ định tài khoản không chạy song song. Lưu ý: trong lúc quá tải mỗi video sẽ tiêu tốn hạn mức của 2 tài khoản. Có thể tắt bằng MUSE2API_VIDEO_HEDGE=0 hoặc chỉnh thời lượng bằng MUSE2API_VIDEO_HEDGE_WINDOW. Sau khi khởi động lại dịch vụ, trạng thái sẽ được khôi phục từ lịch sử tác vụ gần nhất. Không cần nâng cấp tiện ích trình duyệt."
   ]
 }

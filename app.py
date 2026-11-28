@@ -2841,7 +2841,7 @@ def get_keepalive_status(_=Depends(auth)):
 
 
 # ------------------------- 仓库实时更新检测、通知与一键在线升级 -------------------------
-REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "czg86389-hub/muse2api")
+REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "HadesDev99/muse2api")
 if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO_SLUG):
     raise ValueError("Invalid MUSE2API_REPOSITORY")
 REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
@@ -2904,7 +2904,7 @@ def _git(args: list[str], timeout: int = 30):
 
 
 def _ensure_git_repo(token: str = ""):
-    """确保 BASE_DIR 已初始化为绑定 czg86389-hub/muse2api 的 Git 仓库。"""
+    """确保 BASE_DIR 已初始化为绑定 HadesDev99/muse2api 的 Git 仓库。"""
     git_dir = os.path.join(BASE_DIR, ".git")
     remote_url = f"https://x-access-token:{token}@github.com/{REPO_SLUG}.git" if token else f"{REPO_URL}.git"
     if not os.path.isdir(git_dir):
@@ -2912,8 +2912,8 @@ def _ensure_git_repo(token: str = ""):
         _git(["remote", "add", "origin", remote_url])
     else:
         _git(["remote", "set-url", "origin", remote_url])
-    _git(["config", "user.name", "czg86389-hub"])
-    _git(["config", "user.email", "czg86389-hub@users.noreply.github.com"])
+    _git(["config", "user.name", "HadesDev99"])
+    _git(["config", "user.email", "HadesDev99@users.noreply.github.com"])
 
 
 def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
@@ -2940,7 +2940,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         changed = _git(["status", "--porcelain", "--", *TRACKED_REPO_PATHS])
         local_dirty = changed.returncode == 0 and bool(changed.stdout.strip())
     remote_version, remote_sha, remote_commit, remote_msg, remote_time = "", "", "", "", ""
-    commits, highlights, highlights_en, errors = [], [], [], []
+    commits, highlights, highlights_en, highlights_vi, errors = [], [], [], [], []
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "muse2api-updater"}
     token = _read_env_key("GITHUB_TOKEN")
     if token:
@@ -2971,6 +2971,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         remote_version = str(remote.get("version") or "")
         highlights = list(remote.get("highlights") or [])
         highlights_en = list(remote.get("highlights_en") or [])
+        highlights_vi = list(remote.get("highlights_vi") or [])
     except Exception:
         errors.append("远端版本文件读取失败")
     verified = bool(local_sha and remote_sha and remote_version)
@@ -2983,7 +2984,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
             "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,
             "local_dirty": local_dirty,
             "check_error": "; ".join(errors), "managed_deployment": MANAGED_DEPLOYMENT,
-            "highlights": highlights, "highlights_en": highlights_en,
+            "highlights": highlights, "highlights_en": highlights_en, "highlights_vi": highlights_vi,
             "recent_commits": commits, "checked_at": int(now)}
     _UPDATE_CACHE.update(ts=now, data=data)
     return data

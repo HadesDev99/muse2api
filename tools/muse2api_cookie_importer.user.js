@@ -1,13 +1,13 @@
 // ==UserScript==
-// @name         Muse2API Cookie 导入助手
-// @namespace    https://github.com/czg86389-hub/muse2api
+// @name         Muse2API Trợ lý nhập Cookie
+// @namespace    https://github.com/HadesDev99/muse2api
 // @version      1.1.2
-// @description  在 muse.ai 网页上一键导出并推送核心 Cookie 至 muse2api 账号池，支持现代化悬浮面板、状态指示与剪贴板备份
+// @description  Xuất và đẩy Cookie cốt lõi trên trang muse.ai sang pool tài khoản muse2api chỉ với 1 click, hỗ trợ bảng nổi hiện đại, hiển thị trạng thái và sao lưu clipboard
 // @author       MUSE2API Contributors
 // @match        https://muse.ai/*
 // @match        https://*.muse.ai/*
-// @updateURL    https://raw.githubusercontent.com/czg86389-hub/muse2api/main/tools/muse2api_cookie_importer.user.js
-// @downloadURL  https://raw.githubusercontent.com/czg86389-hub/muse2api/main/tools/muse2api_cookie_importer.user.js
+// @updateURL    https://raw.githubusercontent.com/HadesDev99/muse2api/main/tools/muse2api_cookie_importer.user.js
+// @downloadURL  https://raw.githubusercontent.com/HadesDev99/muse2api/main/tools/muse2api_cookie_importer.user.js
 // @grant        GM_cookie
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
@@ -130,7 +130,7 @@
 
     if (btnEl) {
       btnEl.disabled = true;
-      btnEl.innerHTML = '<span style="opacity:0.8">⏳ 提取中…</span>';
+      btnEl.innerHTML = '<span style="opacity:0.8">⏳ Đang trích xuất…</span>';
     }
 
     try {
@@ -138,13 +138,13 @@
       const names = Object.keys(cookies);
 
       if (!names.length) {
-        showToast('未检测到 muse.ai Cookie，请确保已登录账号！', 'err');
+        showToast('Không phát hiện Cookie muse.ai, hãy đảm bảo bạn đã đăng nhập tài khoản!', 'err');
         return;
       }
 
       const missing = ESSENTIAL.filter(n => !(n in cookies));
       if (missing.length) {
-        showToast(`读到 ${names.length} 条 Cookie，但缺少核心会话令牌：${missing.join(', ')}。请确保已登录账号！`, 'err');
+        showToast(`Đã đọc ${names.length} Cookie nhưng thiếu token phiên cốt lõi: ${missing.join(', ')}. Hãy đảm bảo đã đăng nhập!`, 'err');
         return;
       }
 
@@ -154,11 +154,11 @@
       }
 
       if (!base) {
-        showToast('✓ 完整 Cookie 已复制到剪贴板！请在上方配置服务地址以启用一键入库。', 'ok');
+        showToast('✓ Đã sao chép đầy đủ Cookie vào clipboard! Hãy điền địa chỉ dịch vụ ở trên để bật nhập 1 chạm.', 'ok');
         return;
       }
 
-      if (btnEl) btnEl.innerHTML = '<span style="opacity:0.8">🚀 推送至服务…</span>';
+      if (btnEl) btnEl.innerHTML = '<span style="opacity:0.8">🚀 Đang đẩy lên máy chủ…</span>';
 
       const headers = { 'Content-Type': 'application/json' };
       if (key) {
@@ -190,24 +190,24 @@
       try { data = JSON.parse(txt); } catch (_) {}
 
       if (r.status === 401) {
-        showToast('推送失败：API Key 错误 (401)', 'err');
+        showToast('Đẩy thất bại: API Key không đúng (401)', 'err');
         return;
       }
       if (!r.ok) {
-        showToast(`推送失败 (HTTP ${r.status})：${txt.slice(0, 80)}。已复制 Cookie 到剪贴板！`, 'err');
+        showToast(`Đẩy thất bại (HTTP ${r.status}): ${txt.slice(0, 80)}. Đã sao chép Cookie vào clipboard!`, 'err');
         return;
       }
 
       const a = (data.added && data.added[0]) || {};
-      const expDate = a.expires_at ? new Date(a.expires_at * 1000).toLocaleDateString() : '有效';
-      showToast(`✓ 账号成功导入 muse2api！\nID: ${a.id || '?'}\n有效期至: ${expDate}`, 'ok');
+      const expDate = a.expires_at ? new Date(a.expires_at * 1000).toLocaleDateString() : 'Hợp lệ';
+      showToast(`✓ Đã nhập tài khoản vào muse2api!\nID: ${a.id || '?'}\nHạn sử dụng: ${expDate}`, 'ok');
       updateStatusBadge();
     } catch (e) {
-      showToast(`请求异常：${e.message || e}。已自动复制 Cookie 到剪贴板！`, 'err');
+      showToast(`Lỗi yêu cầu: ${e.message || e}. Đã tự động chép Cookie vào clipboard!`, 'err');
     } finally {
       if (btnEl) {
         btnEl.disabled = false;
-        btnEl.innerHTML = '⚡ 一键推送至账号池';
+        btnEl.innerHTML = '⚡ Đẩy ngay vào Pool tài khoản';
       }
     }
   }
@@ -218,10 +218,10 @@
     const st = await checkSessionStatus();
     if (st.hasCore) {
       badge.style.color = '#22c55e';
-      badge.textContent = `✓ 登录态完整 (${st.count} 项)`;
+      badge.textContent = `✓ Phiên đầy đủ (${st.count} mục)`;
     } else {
       badge.style.color = '#f59e0b';
-      badge.textContent = `⚠ 登录态未就绪`;
+      badge.textContent = '⚠ Phiên chưa sẵn sàng';
     }
   }
 
@@ -250,33 +250,33 @@
                   box-shadow:0 20px 50px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(96, 165, 250, 0.25);
                   backdrop-filter:blur(16px); font-size:13px; line-height:1.4;">
         
-        <!-- 头部 -->
+        <!-- Đầu bảng -->
         <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid #1e293b;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:#38bdf8; box-shadow:0 0 10px #38bdf8;"></span>
-            <b style="font-size:15px; color:#f1f5f9; letter-spacing:0.3px;">muse2api 导入面板</b>
+            <b style="font-size:15px; color:#f1f5f9; letter-spacing:0.3px;">Bảng nhập muse2api</b>
             <span style="font-size:11px; background:#1e293b; color:#94a3b8; padding:1px 6px; border-radius:6px;">v1.1.2</span>
           </div>
           <button id="muse-close-btn" style="background:transparent; border:none; color:#64748b; font-size:18px; cursor:pointer; padding:0 4px; line-height:1;">✕</button>
         </div>
 
-        <!-- 状态指示栏 -->
+        <!-- Thanh trạng thái -->
         <div style="background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:10px 12px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-size:12px; color:#94a3b8;">当前网页会话</span>
-          <span id="muse-status-tag" style="font-size:12px; font-weight:600; color:#94a3b8;">检测中…</span>
+          <span style="font-size:12px; color:#94a3b8;">Phiên trang hiện tại</span>
+          <span id="muse-status-tag" style="font-size:12px; font-weight:600; color:#94a3b8;">Đang kiểm tra…</span>
         </div>
 
-        <!-- 表单配置项（直接内嵌输入框，自动记忆） -->
+        <!-- Cấu hình -->
         <div style="margin-bottom:12px;">
-          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">服务地址 (Base URL)</div>
-          <input id="muse-cfg-base" type="text" placeholder="如 https://muse.yourdomain.com 或 http://localhost:18610"
+          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">Địa chỉ dịch vụ (Base URL)</div>
+          <input id="muse-cfg-base" type="text" placeholder="Ví dụ: https://muse.yourdomain.com hoặc http://localhost:18610"
                  value="${cfg.base || ''}"
                  style="width:100%; box-sizing:border-box; padding:8px 11px; background:#0b1120; border:1px solid #334155;
                         border-radius:8px; color:#f1f5f9; font-size:12px; font-family:monospace; outline:none; transition:border-color 0.2s;">
         </div>
 
         <div style="margin-bottom:12px;">
-          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">API Key（若服务未开鉴权可留空）</div>
+          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">API Key (để trống nếu máy chủ không bật xác thực)</div>
           <input id="muse-cfg-key" type="password" placeholder="m2a_..."
                  value="${cfg.key || ''}"
                  style="width:100%; box-sizing:border-box; padding:8px 11px; background:#0b1120; border:1px solid #334155;
@@ -284,38 +284,38 @@
         </div>
 
         <div style="margin-bottom:16px;">
-          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">账号标签 (可选显示名称)</div>
-          <input id="muse-cfg-label" type="text" placeholder="如 acc-01（留空自动生成）"
+          <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; font-weight:500;">Nhãn tài khoản (tùy chọn)</div>
+          <input id="muse-cfg-label" type="text" placeholder="Ví dụ: acc-01 (để trống sẽ tự đặt)"
                  value="${cfg.label || ''}"
                  style="width:100%; box-sizing:border-box; padding:8px 11px; background:#0b1120; border:1px solid #334155;
                         border-radius:8px; color:#f1f5f9; font-size:12px; outline:none;">
         </div>
 
-        <!-- 动作操作区 -->
+        <!-- Khu vực thao tác -->
         <div style="display:flex; flex-direction:column; gap:8px;">
           <button id="muse-action-push" style="width:100%; padding:10px 0; border:none; border-radius:10px;
                   background:linear-gradient(135deg, #0284c7, #2563eb); color:#fff;
                   font-weight:600; font-size:13px; cursor:pointer; box-shadow:0 4px 14px rgba(37, 99, 235, 0.4);
                   transition:all 0.2s;">
-            ⚡ 一键推送至账号池
+            ⚡ Đẩy ngay vào Pool tài khoản
           </button>
 
           <div style="display:flex; gap:8px;">
             <button id="muse-action-copy" style="flex:1; padding:7px 0; border:1px solid #334155; border-radius:8px;
                     background:#0f172a; color:#cbd5e1; font-size:12px; cursor:pointer; transition:all 0.2s;">
-              📋 仅复制 Cookie
+              📋 Chỉ chép Cookie
             </button>
             <button id="muse-action-save" style="flex:1; padding:7px 0; border:1px solid #334155; border-radius:8px;
                     background:#0f172a; color:#cbd5e1; font-size:12px; cursor:pointer; transition:all 0.2s;">
-              💾 保存配置
+              💾 Lưu cấu hình
             </button>
           </div>
         </div>
 
-        <!-- 底部提示 -->
+        <!-- Ghi chú chân bảng -->
         <div style="margin-top:14px; padding-top:10px; border-top:1px solid #1e293b; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#64748b;">
-          <span>配置将自动保存于浏览器本地</span>
-          <span>按 Esc 或右上角关闭</span>
+          <span>Cấu hình được lưu tự động trên trình duyệt</span>
+          <span>Nhấn Esc hoặc ✕ để đóng</span>
         </div>
       </div>
     `;
@@ -323,7 +323,6 @@
     document.body.appendChild(panel);
     updateStatusBadge();
 
-    // 绑定事件与自动保存
     const baseIn = document.getElementById('muse-cfg-base');
     const keyIn = document.getElementById('muse-cfg-key');
     const labelIn = document.getElementById('muse-cfg-label');
@@ -345,7 +344,7 @@
     document.getElementById('muse-close-btn').onclick = () => panel.remove();
     document.getElementById('muse-action-save').onclick = () => {
       saveInputs();
-      showToast('✓ 配置已保存！', 'ok');
+      showToast('✓ Đã lưu cấu hình!', 'ok');
     };
 
     document.getElementById('muse-action-copy').onclick = async () => {
@@ -353,9 +352,9 @@
       const str = Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
       if (str) {
         if (typeof GM_setClipboard === 'function') GM_setClipboard(str);
-        showToast('✓ 完整 Cookie 已复制到剪贴板！', 'ok');
+        showToast('✓ Đã sao chép đầy đủ Cookie vào clipboard!', 'ok');
       } else {
-        showToast('未检测到任何 Cookie！', 'err');
+        showToast('Không phát hiện thấy Cookie nào!', 'err');
       }
     };
 
@@ -375,7 +374,7 @@
                   color:#fff; display:flex; align-items:center; justify-content:center;
                   cursor:pointer; box-shadow:0 8px 24px rgba(37, 99, 235, 0.45); font-size:18px;
                   user-select:none; transition:transform 0.2s, box-shadow 0.2s;"
-           title="点击展开 muse2api 导入面板"
+           title="Nhấn để mở bảng nhập muse2api"
            onmouseover="this.style.transform='scale(1.08)'"
            onmouseout="this.style.transform='scale(1)'">
         ⚡
@@ -386,8 +385,8 @@
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('🚀 打开 muse2api 导入面板', togglePanel);
-    GM_registerMenuCommand('⚡ 直接一键推送当前账号', () => executePush());
+    GM_registerMenuCommand('🚀 Mở bảng nhập muse2api', togglePanel);
+    GM_registerMenuCommand('⚡ Đẩy ngay tài khoản hiện tại', () => executePush());
   }
 
   if (document.readyState === 'loading') {

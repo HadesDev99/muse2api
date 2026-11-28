@@ -1,73 +1,72 @@
-Muse2API Cookie 导入扩展 —— 安装说明
-=====================================
+Tiện ích nhập Cookie Muse2API —— Hướng dẫn cài đặt
+=====================================================
 
-这个扩展只做一件事：把你浏览器里 muse.ai 的登录 Cookie
-同步到你的 muse2api 服务。不用装 Python、不用开终端。
+Tiện ích này chỉ làm một việc duy nhất: đồng bộ Cookie đăng nhập muse.ai
+từ trình duyệt của bạn lên dịch vụ muse2api. Không cần cài Python, không cần mở terminal.
 
 
-一、解压
---------
-把 muse2api-extension.zip 解压到一个你不会删掉的目录，例如：
+1. Giải nén
+-----------
+Giải nén tệp muse2api-extension.zip vào một thư mục cố định để không bị xóa nhầm, ví dụ:
 
     Windows : D:\muse2api-extension
     macOS   : ~/Documents/muse2api-extension
 
-解压后应该能看到 manifest.json、popup.html、popup.js 三个文件。
+Sau khi giải nén, bên trong phải có các tệp manifest.json, popup.html, popup.js và thư mục _locales.
 
 
-二、在 Chrome / Edge 里加载
+2. Cài đặt trên Chrome / Edge
+-----------------------------
+Chrome:
+  1. Nhập  chrome://extensions  vào thanh địa chỉ rồi nhấn Enter
+  2. Bật công tắc "Chế độ dành cho nhà phát triển" (Developer mode) ở góc trên bên phải
+  3. Nhấn "Tải tiện ích đã giải nén" (Load unpacked) ở góc trên bên trái
+  4. Chọn thư mục vừa giải nén ở bước 1 (không chọn từng tệp lẻ bên trong)
+  5. Biểu tượng mảnh ghép xuất hiện trên thanh công cụ, bạn có thể ghim (pin) lại để tiện sử dụng
+
+Edge:
+  1. Nhập  edge://extensions  vào thanh địa chỉ rồi nhấn Enter
+  2. Bật "Chế độ nhà phát triển" (Developer mode) ở góc dưới bên trái
+  3. Nhấn "Tải giải nén" (Load unpacked)
+  4. Các bước còn lại tương tự như trên
+
+Các trình duyệt nhân Chromium khác (Brave / Vivaldi / Cốc Cốc, v.v.) thao tác tương tự.
+
+
+3. Cách sử dụng
+---------------
+1. Mở https://muse.ai/ trên trình duyệt này và đăng nhập cho tới khi vào được giao diện chat.
+2. Vào trang quản trị muse2api, ở đầu tab "Pool tài khoản", sao chép BASE URL và API Key.
+3. Nhấn vào biểu tượng tiện ích trên thanh công cụ trình duyệt và điền 2 thông tin trên (chỉ cần nhập một lần, tiện ích sẽ tự lưu).
+4. Trong đúng cửa sổ đang đăng nhập Muse, nhấn "Đọc và nhập". Nếu dùng cửa sổ Ẩn danh/InPrivate, cần bật tùy chọn "Cho phép ở chế độ ẩn danh" trong phần chi tiết của tiện ích.
+5. Kiểm tra dòng "Nguồn Cookie" trong kết quả xem có đúng cửa sổ mong muốn không, sau đó vào trang quản trị nhấn "Thử" tài khoản. Nhập thành công chỉ nghĩa là đã lưu phiên, chưa đại diện cho phiên đã được xác minh hợp lệ.
+
+
+4. Câu hỏi thường gặp (FAQ)
 ---------------------------
-Chrome：
-  1. 地址栏输入  chrome://extensions  回车
-  2. 打开右上角的「开发者模式」开关
-  3. 点左上角「加载已解压的扩展程序」
-  4. 选中第 1 步解压出来的那个文件夹（不是里面的单个文件）
-  5. 工具栏出现一个拼图图标，把它固定到工具栏（可选但方便）
+Hỏi: Đã đăng nhập ở cửa sổ Ẩn danh nhưng lại nhập nhầm tài khoản cửa sổ thường, hoặc kiểm tra báo /api/session HTTP 401?
+Đáp: Bản 1.0.2 trở về trước chưa chọn kho Cookie theo từng cửa sổ nên có thể đọc nhầm phiên cũ ở cửa sổ thường.
+     Hãy tải bản 1.0.3 từ trang quản trị Muse2API, ghi đè vào thư mục tiện ích cũ và nhấn Tải lại; sau đó thử lại ngay tại cửa sổ đang đăng nhập Muse.
+     Bản 1.0.3 sẽ dừng lại nếu không tìm thấy kho lưu trữ tương ứng chứ không tự lấy nhầm cửa sổ khác. Phiên đã đăng xuất vẫn cần đăng nhập lại trên trang chủ.
 
-Edge：
-  1. 地址栏输入  edge://extensions  回车
-  2. 打开左下角「开发人员模式」
-  3. 点「加载解压缩的扩展」
-  4. 其余同上
+Hỏi: Báo "Không đọc được Cookie của muse.ai"?
+Đáp: Nghĩa là trình duyệt này chưa đăng nhập muse.ai. Hãy mở https://muse.ai/ và đăng nhập trước.
 
-其他 Chromium 内核浏览器（Brave / Vivaldi / 360 极速 等）步骤类似。
+Hỏi: Báo "thiếu mục cốt lõi: hatch_sess"?
+Đáp: Tương tự trên — quá trình đăng nhập chưa hoàn tất. Đảm bảo đã vào tới giao diện chat rồi mới nhấn.
 
+Hỏi: Báo "API Key không đúng (dịch vụ trả về 401)"?
+Đáp: Quay lại trang quản trị sao chép lại API Key. Lưu ý Key bắt đầu bằng m2a_.
 
-三、使用
---------
-1. 先在这个浏览器里打开 https://muse.ai/ 并登录，
-   登录到能看到聊天界面为止。
-2. 到 muse2api 管理页「账号池」页顶部，复制 BASE URL 和 API Key。
-3. 点浏览器工具栏上的扩展图标，把这两项填进去（只需要填一次，会记住）。
-4. 在登录 Muse 的同一个窗口中点「读取并导入」。无痕/InPrivate 使用前，需要在扩展详情中开启「允许在无痕模式下运行」。
-5. 检查结果中的「Cookie 来源」是否为预期窗口，再到管理页测试账号。导入成功只表示保存成功，不代表会话已验证。
+Hỏi: Báo lỗi CORS / lỗi mạng?
+Đáp: Kiểm tra lại địa chỉ dịch vụ xem có đúng http/https và dịch vụ có đang mở hay không
+     (thử mở trực tiếp địa chỉ_dịch_vụ/admin trên trình duyệt).
+
+Hỏi: Tiện ích có gửi Cookie của tôi đi nơi khác không?
+Đáp: Không. Tiện ích chỉ dùng quyền cookies, storage và activeTab; toàn bộ mã nguồn nằm trong popup.js,
+     bạn có thể tự kiểm tra: nó chỉ gửi một yêu cầu POST tới đúng địa chỉ dịch vụ bạn điền, không gửi đi đâu khác.
 
 
-四、常见问题
-------------
-Q: 无痕窗口已登录，但导入了普通窗口账号，或测试提示 /api/session HTTP 401
-A: 1.0.2 及更早版本没有按当前窗口选择 Cookie 存储区，可能读到普通窗口里的旧会话。
-   从你的 Muse2API 管理页下载 1.0.3，替换原扩展目录并重新加载；在登录 Muse 的同一窗口重试。
-   1.0.3 找不到对应存储区时会停止导入，不会回退到其它窗口。已注销的会话仍需要在官网重新登录。
-
-Q: 提示「没读到 muse.ai 的 Cookie」
-A: 说明这个浏览器里还没登录 muse.ai。先打开 https://muse.ai/ 登录。
-
-Q: 提示「缺核心项 hatch_sess 等」
-A: 同上 —— 登录没完成。确认能看到聊天界面再点。
-
-Q: 提示「API Key 不对（服务返回 401）」
-A: 到管理页重新复制一次 API Key。注意 Key 以 m2a_ 开头。
-
-Q: 提示跨域 / 网络错误
-A: 检查服务地址是不是 https，以及服务本身能不能打开
-   （浏览器直接访问 服务地址/admin 试试）。
-
-Q: 会不会把我的 Cookie 传到别的地方？
-A: 不会。扩展使用 cookies、storage 和 activeTab 权限，代码就在 popup.js 里，
-   你可以自己看：它只往你填的那个服务地址发一个 POST，没有别的请求。
-
-
-五、卸载
---------
-chrome://extensions → 找到「Muse2API Cookie 导入」→ 移除。
+5. Gỡ cài đặt
+-------------
+Vào chrome://extensions → tìm "Muse2API Nhập Cookie" → nhấn Xóa (Remove).
