@@ -377,7 +377,8 @@
           <h3 style="margin:0">账号列表 <span class="tag" id="poolCount">0</span></h3>
           <span class="badge ok" id="keepaliveBadge" style="font-size:11px">● 自动保活轮转中 (30m)</span>
         </div>
-        <div style="display:flex;gap:8px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="primary mini" id="btnGuidedLoginTop" onclick="openGuidedLogin()" style="font-size:12px;padding:6px 14px">🚀 登录 Muse</button>
           <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ 一键保活所有账号</button>
         </div>
       </div>
@@ -394,6 +395,18 @@
 
   <!-- ==================== 获取 Cookie ==================== -->
   <section class="tab" id="tab-cookie">
+    <div class="card" style="border-color:rgba(79,140,255,.5)">
+      <h3>方式零：网页引导登录 <span class="tag">Docker 可用 · 自填账密 · 自动抓 Cookie</span></h3>
+      <div class="hint" data-i18n="guided-login-card-hint">
+        服务端自动打开隔离浏览器并把画面实时推到网页上；你<b>自己输入账号、密码和验证码</b>，
+        登录进聊天界面后自动抓取完整 Cookie（含 <code>httpOnly</code>）存入账号池，随后自动销毁临时浏览器。
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="primary-lg" onclick="openGuidedLogin()">🚀 打开网页引导登录</button>
+        <span class="hint" style="margin:0" data-i18n="guided-login-local-hint">若使用 Google 第三方登录遇到拦截，可在宿主机运行 <code>./login_muse.sh</code> 打开本机真实 Chrome。</span>
+      </div>
+    </div>
+
     <div class="card" style="border-color:rgba(52,211,153,.45)">
       <h3>方式一：浏览器扩展 <span class="tag">推荐 · 零命令行 · 全平台</span></h3>
       <div class="hint" data-i18n="ext-why-hint">
@@ -804,6 +817,35 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
       <button type="button" class="danger" id="proxyRemove">移除代理</button>
       <button type="button" class="ghost" onclick="$('proxyDialog').close()">取消</button>
       <button type="submit" id="proxySave">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="guidedLoginDialog" class="proxy-dialog" aria-labelledby="guidedTitle">
+  <form id="guidedForm" onsubmit="event.preventDefault();startGuidedLogin()">
+    <h2 id="guidedTitle">网页引导登录 Muse</h2>
+    <p class="hint" id="guidedHelp">将启动隔离的临时浏览器并实时串流画面。由你自己输入邮箱、密码或验证码，登录成功后自动保存 Cookie 并关闭浏览器。</p>
+    <label for="guidedAccount">目标账号</label>
+    <select id="guidedAccount" onchange="onGuidedAccountChange()">
+      <option value="">＋ 添加新账号</option>
+    </select>
+    <div id="guidedLabelWrap">
+      <label for="guidedLabel">账号标签（可留空）</label>
+      <input id="guidedLabel" type="text" placeholder="例如 muse-01" autocomplete="off">
+    </div>
+    <div id="guidedSessionBox" style="display:none;margin-top:14px;padding:12px;background:var(--bg2);border:1px solid var(--line);border-radius:9px">
+      <label style="margin-top:0">登录页面链接（可复制发到任意浏览器打开）</label>
+      <div class="copyline">
+        <input id="guidedUrlInput" type="text" readonly>
+        <button type="button" class="ghost mini" onclick="copyEl('guidedUrlInput')">复制</button>
+        <a id="guidedOpenLink" class="btnlike" style="padding:5px 11px;font-size:12px" href="#" target="_blank">打开画面 ↗</a>
+      </div>
+      <div id="guidedStatusLine" class="hint" style="margin:10px 0 0">等待开始…</div>
+    </div>
+    <div class="proxy-actions">
+      <button type="button" class="danger" id="guidedCancelBtn" style="display:none" onclick="cancelGuidedLogin()">取消会话</button>
+      <button type="button" class="ghost" onclick="$('guidedLoginDialog').close()">关闭</button>
+      <button type="submit" id="guidedStartBtn">🚀 开始引导登录</button>
     </div>
   </form>
 </dialog>
@@ -1240,9 +1282,30 @@ const I18N_EN = {
   "免費方案": "Free",
   "✓ 会话有效，可正常生成": "✓ Session valid; generation should work",
   "✗ 保活失败: 未知错误": "✗ Keep-alive failed: unknown error",
+  "🚀 登录 Muse": "🚀 Sign in to Muse",
+  "方式零：网页引导登录": "Option 0: Guided Web Login",
+  "Docker 可用 · 自填账密 · 自动抓 Cookie": "Works in Docker · Enter your own credentials · Auto-capture cookies",
+  "🚀 打开网页引导登录": "🚀 Open Guided Web Login",
+  "网页引导登录 Muse": "Guided Muse Login",
+  "将启动隔离的临时浏览器并实时串流画面。由你自己输入邮箱、密码或验证码，登录成功后自动保存 Cookie 并关闭浏览器。": "Launches an isolated temporary browser and streams it live. Enter your own email, password, or OTP; cookies are saved automatically once logged in.",
+  "目标账号": "Target account",
+  "＋ 添加新账号": "+ Add new account",
+  "例如 muse-01": "e.g. muse-01",
+  "登录页面链接（可复制发到任意浏览器打开）": "Login link (copy to open in any browser)",
+  "打开画面 ↗": "Open screen ↗",
+  "等待开始…": "Waiting to start…",
+  "取消会话": "Cancel session",
+  "关闭": "Close",
+  "🚀 开始引导登录": "🚀 Start Guided Login",
+  "正在启动浏览器…": "Starting browser…",
+  "✓ 引导登录成功！": "✓ Guided login succeeded!",
+  "已取消引导登录": "Guided login cancelled",
+  "引导登录会话已启动，请打开登录画面完成登录": "Guided login started; open the login screen to sign in",
 };
 /* 含富文本的块：data-i18n="key" → 英文 innerHTML（须保留原有子元素的 id/class/属性） */
 const I18N_EN_HTML = {
+  "guided-login-card-hint": "\n        The server opens an isolated browser and streams its screen live to the web. You <b>enter your own email, password, and OTP</b>;\n        once logged in, full cookies (including <code>httpOnly</code>) are captured into the Account Pool and the temporary browser is destroyed.\n      ",
+  "guided-login-local-hint": "If Google OAuth blocks headless login, run <code>./login_muse.sh</code> on the host to open real Chrome.",
   "extension-upgrade-notice": "<b>Important: manually upgrade the extension to 1.0.3</b><br>Updating the service does not update unpacked extensions. Replace files in the original folder and click Reload at <code>chrome://extensions</code> or <code>edge://extensions</code>, separately for each browser profile.<br><a href=\"/admin/extension\">Download extension 1.0.3</a>; upgrade the userscript to 1.1.2.",
   "repo-status-desc": "Comparing your local version with the latest version in the official GitHub repository… (online upgrades keep your <code>.env</code> keys and the <code>data/</code> Account Pool and media data)",
   "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time (it starts with <code>m2a_</code>).<br>\n        Paste it into the box at the top right and click \"Save\". Your browser remembers it, so you won't need to enter it again.\n      </span>\n    ",
@@ -1374,6 +1437,14 @@ const I18N_EN_PATTERNS = ([
   ["期望生成视频，但提取成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Expected a video, but the extracted result is an image ($1); refusing to deliver an image as a video"],
   ["期望生成视频，但下载成品类型为图片 \\((.*?)\\)，拒绝以图片冒充视频交付", "Expected a video, but the downloaded result is an image ($1); refusing to deliver an image as a video"],
   ["CDP (\\S+) 超时", "CDP $1 timed out"],
+  ["启动失败：(.*)", "Failed to start: $1"],
+  ["✗ 引导登录失败：(.*)", "✗ Guided login failed: $1"],
+  ["引导登录失败: (.*)", "Guided login failed: $1"],
+  ["正在启动临时浏览器…", "Starting temporary browser…"],
+  ["等待用户在浏览器画面中完成 Muse 登录…", "Waiting for Muse login in the streamed browser…"],
+  ["正在保存账号凭证到账号池…", "Saving credentials to Account Pool…"],
+  ["已更新账号: (.*)", "Account updated: $1"],
+  ["已添加账号: (.*)", "Account added: $1"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
 
@@ -1809,9 +1880,30 @@ const I18N_VI = {
   "免費方案": "Miễn phí",
   "✓ 会话有效，可正常生成": "✓ Phiên hợp lệ, có thể tạo nội dung bình thường",
   "✗ 保活失败: 未知错误": "✗ Gia hạn thất bại: lỗi không xác định",
+  "🚀 登录 Muse": "🚀 Đăng nhập Muse",
+  "方式零：网页引导登录": "Cách 0: Đăng nhập Muse trực tuyến (Guided Login)",
+  "Docker 可用 · 自填账密 · 自动抓 Cookie": "Chạy trong Docker · Tự nhập TK/MK · Tự động bắt Cookie",
+  "🚀 打开网页引导登录": "🚀 Mở màn hình đăng nhập Muse",
+  "网页引导登录 Muse": "Đăng nhập Muse trực tuyến",
+  "将启动隔离的临时浏览器并实时串流画面。由你自己输入邮箱、密码或验证码，登录成功后自动保存 Cookie 并关闭浏览器。": "Mở trình duyệt tạm cô lập và stream màn hình trực tiếp. Bạn tự nhập email, mật khẩu hoặc OTP; sau khi đăng nhập thành công hệ thống tự lưu Cookie và đóng trình duyệt.",
+  "目标账号": "Tài khoản đích",
+  "＋ 添加新账号": "+ Thêm tài khoản mới",
+  "例如 muse-01": "Ví dụ: muse-01",
+  "登录页面链接（可复制发到任意浏览器打开）": "Liên kết đăng nhập (có thể sao chép mở trên mọi trình duyệt)",
+  "打开画面 ↗": "Mở màn hình ↗",
+  "等待开始…": "Đang chờ bắt đầu…",
+  "取消会话": "Hủy phiên",
+  "关闭": "Đóng",
+  "🚀 开始引导登录": "🚀 Bắt đầu đăng nhập",
+  "正在启动浏览器…": "Đang khởi động trình duyệt…",
+  "✓ 引导登录成功！": "✓ Đăng nhập thành công!",
+  "已取消引导登录": "Đã hủy phiên đăng nhập",
+  "引导登录会话已启动，请打开登录画面完成登录": "Đã tạo phiên đăng nhập, hãy mở màn hình để đăng nhập",
 };
 /* 含富文本的块：data-i18n="key" → 越南语 innerHTML（须保留原有子元素的 id/class/属性） */
 const I18N_VI_HTML = {
+  "guided-login-card-hint": "\n        Máy chủ tự mở trình duyệt cô lập và stream màn hình trực tiếp lên web. Bạn <b>tự nhập tài khoản, mật khẩu và mã xác minh</b>;\n        khi vào được giao diện chat, hệ thống tự lấy trọn bộ Cookie (gồm cả <code>httpOnly</code>) lưu vào Pool rồi xóa trình duyệt tạm.\n      ",
+  "guided-login-local-hint": "Nếu đăng nhập qua Google bị chặn trên trình duyệt ẩn, hãy chạy <code>./login_muse.sh</code> trên máy Mac để mở Chrome thật.",
   "extension-upgrade-notice": "<b>Quan trọng: vui lòng nâng cấp thủ công tiện ích trình duyệt lên bản 1.0.3</b><br>Cập nhật dịch vụ không tự động nâng cấp tiện ích đã giải nén. Hãy tải gói mới, ghi đè vào thư mục tiện ích cũ rồi nhấn \"Tải lại\" tại <code>chrome://extensions</code> hoặc <code>edge://extensions</code> (làm riêng cho từng hồ sơ trình duyệt).<br><a href=\"/admin/extension\">Tải tiện ích 1.0.3</a>; người dùng Tampermonkey vui lòng nâng cấp script lên 1.1.2.",
   "repo-status-desc": "Đang đối chiếu phiên bản hiện tại với phiên bản mới nhất trên GitHub… (nâng cấp trực tuyến tự động giữ lại khóa <code>.env</code>, dữ liệu pool tài khoản và tệp media trong <code>data/</code>)",
   "auth-banner": "\n      <b>Cần nhập API Key trước để trang có thể đọc dữ liệu</b><br>\n      <span style=\"color:var(--muted)\">\n        API Key là \"mật khẩu truy cập\" riêng của dịch vụ này nhằm ngăn người khác dùng trái phép hạn mức Muse của bạn.\n        Nó <b style=\"color:var(--text)\">không phải</b> mật khẩu tài khoản Muse, mà là chuỗi ngẫu nhiên được tạo khi triển khai (bắt đầu bằng <code>m2a_</code>).<br>\n        Hãy dán vào ô ở góc trên bên phải rồi nhấn \"Lưu\" — trình duyệt sẽ ghi nhớ để lần sau không cần nhập lại.\n      </span>\n    ",
@@ -1948,6 +2040,14 @@ const I18N_VI_PATTERNS = ([
   ["参考素材最多 (\\d+) 个（当前 (\\d+) 个）", "Tối đa $1 tệp tham chiếu (hiện tại $2 tệp)"],
   ["参考素材总大小超过 (\\d+) MiB 限制", "Tổng dung lượng tệp tham chiếu vượt giới hạn $1 MiB"],
   ["CDP (\\S+) 超时", "CDP $1 quá thời gian chờ"],
+  ["启动失败：(.*)", "Khởi động thất bại: $1"],
+  ["✗ 引导登录失败：(.*)", "✗ Đăng nhập thất bại: $1"],
+  ["引导登录失败: (.*)", "Đăng nhập thất bại: $1"],
+  ["正在启动临时浏览器…", "Đang khởi động trình duyệt tạm…"],
+  ["等待用户在浏览器画面中完成 Muse 登录…", "Đang chờ bạn hoàn tất đăng nhập Muse trên màn hình…"],
+  ["正在保存账号凭证到账号池…", "Đang lưu Cookie vào Pool tài khoản…"],
+  ["已更新账号: (.*)", "Đã cập nhật tài khoản: $1"],
+  ["已添加账号: (.*)", "Đã thêm tài khoản: $1"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
 
@@ -3037,6 +3137,107 @@ async function loadStatus(){
     }
   }
 }
+
+/* ================= 网页引导登录 (Guided Login) ================= */
+let _guidedSessionId = null;
+let _guidedPollTimer = null;
+
+function onGuidedAccountChange(){
+  const aid = $('guidedAccount').value;
+  $('guidedLabelWrap').style.display = aid ? 'none' : '';
+}
+
+function openGuidedLogin(preselectAid = ''){
+  if (_guidedPollTimer) { clearInterval(_guidedPollTimer); _guidedPollTimer = null; }
+  _guidedSessionId = null;
+  const sel = $('guidedAccount');
+  const firstOpt = sel.options[0];
+  sel.innerHTML = '';
+  sel.appendChild(firstOpt);
+  for (const a of accounts) {
+    const opt = document.createElement('option');
+    opt.value = a.id;
+    opt.textContent = `${a.label} (${a.id})`;
+    sel.appendChild(opt);
+  }
+  sel.value = preselectAid || '';
+  onGuidedAccountChange();
+  $('guidedLabel').value = '';
+  $('guidedSessionBox').style.display = 'none';
+  $('guidedCancelBtn').style.display = 'none';
+  $('guidedStartBtn').disabled = false;
+  $('guidedStartBtn').style.display = '';
+  $('guidedLoginDialog').showModal();
+}
+
+async function startGuidedLogin(){
+  const btn = $('guidedStartBtn');
+  btn.disabled = true;
+  btn.textContent = t('正在启动浏览器…');
+  try{
+    const account_id = $('guidedAccount').value || '';
+    const label = account_id ? '' : $('guidedLabel').value.trim();
+    const r = await api('/admin/guided-login/start', {
+      method: 'POST',
+      body: JSON.stringify({ label, account_id, timeout: 300, headless: true }),
+    });
+    _guidedSessionId = r.session_id;
+    const fullUrl = location.origin + r.login_url;
+    $('guidedUrlInput').value = fullUrl;
+    $('guidedOpenLink').href = fullUrl;
+    $('guidedStatusLine').textContent = t(r.message || '正在启动临时浏览器…');
+    $('guidedSessionBox').style.display = '';
+    $('guidedCancelBtn').style.display = '';
+    btn.style.display = 'none';
+    toast(t('引导登录会话已启动，请打开登录画面完成登录'), 'ok');
+    window.open(fullUrl, '_blank', 'noopener');
+    if (_guidedPollTimer) clearInterval(_guidedPollTimer);
+    _guidedPollTimer = setInterval(pollGuidedLogin, 2000);
+  }catch(e){
+    toast(t('启动失败：' + e.message), 'bad');
+    btn.disabled = false;
+    btn.textContent = t('🚀 开始引导登录');
+  }
+}
+
+async function pollGuidedLogin(){
+  if (!_guidedSessionId) return;
+  try{
+    const s = await api('/admin/guided-login/status/' + encodeURIComponent(_guidedSessionId));
+    $('guidedStatusLine').textContent = t(s.message || s.status || '');
+    if (s.status === 'succeeded') {
+      clearInterval(_guidedPollTimer); _guidedPollTimer = null;
+      $('guidedCancelBtn').style.display = 'none';
+      $('guidedStartBtn').disabled = false;
+      $('guidedStartBtn').textContent = t('🚀 开始引导登录');
+      $('guidedStartBtn').style.display = '';
+      toast(t('✓ 引导登录成功！'), 'ok');
+      loadPool();
+    } else if (s.status === 'failed' || s.status === 'cancelled') {
+      clearInterval(_guidedPollTimer); _guidedPollTimer = null;
+      $('guidedCancelBtn').style.display = 'none';
+      $('guidedStartBtn').disabled = false;
+      $('guidedStartBtn').textContent = t('🚀 开始引导登录');
+      $('guidedStartBtn').style.display = '';
+      if (s.status === 'failed') toast(t('✗ 引导登录失败：' + (s.error || s.message || '')), 'bad');
+    }
+  }catch(_){}
+}
+
+async function cancelGuidedLogin(){
+  if (!_guidedSessionId) return;
+  try{ await api('/admin/guided-login/cancel/' + encodeURIComponent(_guidedSessionId), {method:'POST'}); }catch(_){}
+  if (_guidedPollTimer) { clearInterval(_guidedPollTimer); _guidedPollTimer = null; }
+  $('guidedCancelBtn').style.display = 'none';
+  $('guidedStartBtn').disabled = false;
+  $('guidedStartBtn').textContent = t('🚀 开始引导登录');
+  $('guidedStartBtn').style.display = '';
+  $('guidedStatusLine').textContent = t('已取消引导登录');
+}
+
+$('guidedLoginDialog').addEventListener('close', () => {
+  if (_guidedPollTimer) { clearInterval(_guidedPollTimer); _guidedPollTimer = null; }
+});
 
 function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
 

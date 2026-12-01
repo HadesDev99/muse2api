@@ -43,7 +43,8 @@ import time
 import uuid
 import zipfile
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
@@ -55,6 +56,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
+from guided_login import guided_login_manager
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -2654,6 +2656,86 @@ def admin_page():
     return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
 
 
+# ------------------------- 在线引导登录 (Web-streamed Guided Login) -------------------------
+def _guided_login_html() -> str:
+    p = os.path.join(BASE_DIR, "guided_login.html")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return "<!doctype html><meta charset=utf-8><body>guided_login.html missing</body>"
+
+
+@app.get("/admin/guided-login/capabilities")
+def guided_login_capabilities(_=Depends(auth)):
+    return guided_login_manager.get_capabilities(CFG.chromium)
+
+
+@app.post("/admin/guided-login/start")
+async def guided_login_start(payload: dict = Body(default={}), _=Depends(auth)):
+    label = str(payload.get("label") or "").strip()
+    account_id = str(payload.get("account_id") or "").strip()
+    timeout = int(payload.get("timeout") or 300)
+    headless = bool(payload.get("headless", True))
+    try:
+        return await guided_login_manager.start_session(
+            store=store,
+            label=label,
+            account_id=account_id,
+            timeout=timeout,
+            headless=headless,
+            configured_chromium=CFG.chromium,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/admin/guided-login/status/{session_id}")
+def guided_login_status(session_id: str, _=Depends(auth)):
+    session = guided_login_manager.get_status(session_id)
+    if session is None:
+        raise HTTPException(404, "引导登录会话不存在")
+    return session
+
+
+@app.post("/admin/guided-login/cancel/{session_id}")
+async def guided_login_cancel(session_id: str, _=Depends(auth)):
+    cancelled = await guided_login_manager.cancel_session(session_id)
+    if not cancelled:
+        raise HTTPException(404, "引导登录会话不存在")
+    return {"ok": True, "status": "cancelled"}
+
+
+@app.get("/guided-login/{session_id}", response_class=HTMLResponse)
+def guided_login_page(session_id: str, token: str = ""):
+    if not guided_login_manager.verify_session_token(session_id, token):
+        raise HTTPException(403, "引导登录链接无效或已过期")
+    return HTMLResponse(
+        _guided_login_html(),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.websocket("/admin/guided-login/ws/{session_id}")
+async def guided_login_ws(websocket: WebSocket, session_id: str):
+    token = websocket.query_params.get("token", "")
+    if not guided_login_manager.verify_session_token(session_id, token):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    await guided_login_manager.attach_viewer(session_id, websocket)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            await guided_login_manager.handle_viewer_message(session_id, msg)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        guided_login_manager.detach_viewer(session_id, websocket)
+
+
 
 # ------------------------- 账号自动保活与静默续期 -------------------------
 KEEPALIVE_LOCK = asyncio.Lock()
@@ -2849,6 +2931,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
+    "guided_login.py", "guided_login.html", "login_muse.sh",
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",

@@ -133,11 +133,22 @@ const zeroCjkFiles = [
   'extension/_locales/vi/messages.json',
   'tools/get_muse_cookie.py',
   'tools/mailtm_otp.py',
+  'login_muse.sh',
 ];
 
 for (const rel of zeroCjkFiles) {
   const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
   assert.ok(!CJK_RE.test(txt), `CJK character found in ${rel}`);
+}
+
+// 5. Check guided_login.html inline script syntax & default vi
+{
+  const gHtml = fs.readFileSync(path.join(ROOT, 'guided_login.html'), 'utf8');
+  const sStart = gHtml.lastIndexOf('<script>') + 8;
+  const sEnd = gHtml.lastIndexOf('</script>');
+  const gScript = gHtml.slice(sStart, sEnd);
+  new Function(gScript);
+  assert.match(gHtml, /<html lang="vi">/);
 }
 
 console.log('PASS: Vietnamese localization, parity, syntax, and zero-CJK checks all passed');

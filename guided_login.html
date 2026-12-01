@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>muse2api · Đăng nhập Muse trực tuyến</title>
+<style>
+  :root{
+    --bg:#0a0e17; --bg2:#0e1421; --panel:#121a2b; --line:#20293d; --line2:#2b3550;
+    --text:#e7eaf3; --muted:#8590a8; --accent:#4f8cff; --ok:#34d399; --bad:#f87171; --warn:#fbbf24;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg);color:var(--text);
+    font:13.5px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;
+    display:flex;flex-direction:column;
+  }
+  header{
+    background:rgba(18,26,43,.95);border-bottom:1px solid var(--line);
+    padding:10px 16px;display:flex;flex-direction:column;gap:8px;
+  }
+  .bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;max-width:1360px;width:100%;margin:0 auto}
+  .brand{font-weight:700;font-size:15px;color:#7fb0ff;margin-right:4px;display:flex;align-items:center;gap:6px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+  button{
+    background:#1b253b;color:var(--text);border:1px solid var(--line2);border-radius:7px;
+    padding:5px 11px;font-size:12.5px;cursor:pointer;white-space:nowrap;font-family:inherit;
+  }
+  button:hover{background:#253350}
+  button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  button.primary:hover{background:#3b82f6}
+  button.danger{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.45);color:#fca5a5}
+  button.danger:hover{background:rgba(248,113,113,.22)}
+  input[type=text],select{
+    background:var(--bg2);color:var(--text);border:1px solid var(--line2);
+    border-radius:7px;padding:6px 10px;font-size:12.5px;outline:none;font-family:inherit;
+  }
+  input.url{flex:1;min-width:190px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#cbd5e1}
+  input.paste{flex:1;min-width:240px}
+  input:focus,select:focus{border-color:var(--accent)}
+  .badge{
+    display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;
+    font-size:12px;border:1px solid rgba(79,140,255,.45);background:rgba(79,140,255,.12);color:#93c5fd;
+  }
+  .badge.ok{border-color:rgba(52,211,153,.45);background:rgba(52,211,153,.12);color:var(--ok)}
+  .badge.bad{border-color:rgba(248,113,113,.45);background:rgba(248,113,113,.12);color:var(--bad)}
+  main{flex:1;display:flex;align-items:center;justify-content:center;padding:14px;min-height:0}
+  #viewportWrap{
+    position:relative;width:100%;max-width:1280px;aspect-ratio:16/10;max-height:100%;
+    border:1px solid var(--line2);border-radius:12px;background:#0e1421;
+    overflow:hidden;display:flex;align-items:center;justify-content:center;cursor:pointer;
+    box-shadow:0 20px 50px rgba(0,0,0,.55);
+  }
+  #viewportWrap:focus{outline:2px solid var(--accent);outline-offset:2px}
+  #remoteScreen{width:100%;height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none;display:none}
+  #remoteScreen.show{display:block}
+  .overlay{
+    position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:24px;text-align:center;background:rgba(10,14,23,.88);gap:12px;
+  }
+  .overlay.hidden{display:none}
+  .spin{width:30px;height:30px;border:3px solid rgba(255,255,255,.15);border-top-color:var(--accent);
+    border-radius:50%;animation:sp .8s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .card{
+    max-width:440px;width:100%;background:var(--panel);border:1px solid var(--line2);
+    border-radius:12px;padding:22px;box-shadow:0 16px 40px rgba(0,0,0,.5);
+  }
+  .card h2{margin:0 0 8px;font-size:17px}
+  .card p{margin:0 0 16px;color:var(--muted);font-size:13px;word-break:break-word}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <span class="brand"><span class="dot"></span>muse2api</span>
+    <button type="button" id="btnBack" onclick="sendAction({type:'back'})">← <span data-t="Quay lại">Quay lại</span></button>
+    <button type="button" id="btnReload" onclick="sendAction({type:'reload'})">↻ <span data-t="Tải lại">Tải lại</span></button>
+    <input id="currentUrlInput" class="url" type="text" readonly value="https://muse.ai/">
+    <span id="statusBadge" class="badge" data-t="Đang kết nối trình duyệt từ xa…">Đang kết nối trình duyệt từ xa…</span>
+    <button type="button" class="danger" id="btnCancel" onclick="cancelSession()" data-t="Hủy đăng nhập">Hủy đăng nhập</button>
+    <select id="langSel" onchange="setLang(this.value)" title="Ngôn ngữ / Language / 语言">
+      <option value="vi">Tiếng Việt</option>
+      <option value="en">English</option>
+      <option value="zh">中文</option>
+    </select>
+  </div>
+  <div class="bar">
+    <input id="pasteInput" class="paste" type="text" data-p="Dán email / mật khẩu / mã OTP rồi nhấn Enter để gửi vào ô đang chọn…" placeholder="Dán email / mật khẩu / mã OTP rồi nhấn Enter để gửi vào ô đang chọn…">
+    <button type="button" class="primary" onclick="sendPasteInput()" data-t="Gửi văn bản">Gửi văn bản</button>
+  </div>
+</header>
+
+<main>
+  <div id="viewportWrap" tabindex="0">
+    <img id="remoteScreen" alt="Remote Browser">
+    <div id="loadingOverlay" class="overlay">
+      <div class="spin"></div>
+      <div id="overlayText" style="color:var(--muted)" data-t="Đang kết nối màn hình trình duyệt…">Đang kết nối màn hình trình duyệt…</div>
+    </div>
+    <div id="doneOverlay" class="overlay hidden">
+      <div class="card">
+        <h2 id="doneTitle"></h2>
+        <p id="doneDesc"></p>
+        <button type="button" class="primary" onclick="window.close()" data-t="Đóng trang này">Đóng trang này</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const LANG_STORE = 'muse2api_lang';
+const LANG = (() => {
+  try { const v = localStorage.getItem(LANG_STORE); if (v === 'vi' || v === 'en' || v === 'zh') return v; } catch (e) {}
+  return 'vi';
+})();
+function setLang(v) {
+  try { localStorage.setItem(LANG_STORE, v); } catch (e) {}
+  location.reload();
+}
+
+const DICT = {
+  en: {
+    'muse2api · Đăng nhập Muse trực tuyến': 'muse2api · Guided Muse Login',
+    'Quay lại': 'Back',
+    'Tải lại': 'Reload',
+    'Đang kết nối trình duyệt từ xa…': 'Connecting to remote browser…',
+    'Hủy đăng nhập': 'Cancel login',
+    'Dán email / mật khẩu / mã OTP rồi nhấn Enter để gửi vào ô đang chọn…': 'Paste email / password / OTP and press Enter to send to focused input…',
+    'Gửi văn bản': 'Send text',
+    'Đang kết nối màn hình trình duyệt…': 'Connecting to browser screen…',
+    'Đóng trang này': 'Close this tab',
+    'Đang khởi động trình duyệt tạm…': 'Starting temporary browser…',
+    'Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai': 'Connected — click on the screen and sign in to Muse.ai',
+    'Đang lưu Cookie vào Pool tài khoản…': 'Saving cookies to Account Pool…',
+    'Đăng nhập thành công!': 'Login succeeded!',
+    'Đã hủy đăng nhập': 'Login cancelled',
+    'Đăng nhập thất bại': 'Login failed',
+    'Liên kết đăng nhập đã bị hủy hoặc hết hạn.': 'This login link was cancelled or has expired.',
+    'Mất kết nối, đang thử kết nối lại…': 'Disconnected, reconnecting…',
+    'Đã cập nhật tài khoản: ': 'Account updated: ',
+    'Đã thêm tài khoản mới: ': 'Account added: ',
+  },
+  zh: {
+    'muse2api · Đăng nhập Muse trực tuyến': 'muse2api · 在线引导登录',
+    'Quay lại': '返回',
+    'Tải lại': '刷新',
+    'Đang kết nối trình duyệt từ xa…': '正在连接远程浏览器…',
+    'Hủy đăng nhập': '取消登录',
+    'Dán email / mật khẩu / mã OTP rồi nhấn Enter để gửi vào ô đang chọn…': '粘贴邮箱 / 密码 / 验证码并按回车发送到当前输入框…',
+    'Gửi văn bản': '发送文本',
+    'Đang kết nối màn hình trình duyệt…': '正在连接浏览器画面…',
+    'Đóng trang này': '关闭此页',
+    'Đang khởi động trình duyệt tạm…': '正在启动临时浏览器…',
+    'Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai': '已连接 — 请点击画面完成 Muse.ai 登录',
+    'Đang lưu Cookie vào Pool tài khoản…': '正在保存 Cookie 到账号池…',
+    'Đăng nhập thành công!': '登录成功！',
+    'Đã hủy đăng nhập': '登录已取消',
+    'Đăng nhập thất bại': '登录失败',
+    'Liên kết đăng nhập đã bị hủy hoặc hết hạn.': '此登录链接已取消或已过期。',
+    'Mất kết nối, đang thử kết nối lại…': '连接已断开，正在重连…',
+    'Đã cập nhật tài khoản: ': '已更新账号: ',
+    'Đã thêm tài khoản mới: ': '已添加账号: ',
+  },
+};
+
+function tr(s) {
+  if (LANG === 'vi') return s;
+  return (DICT[LANG] && DICT[LANG][s]) || s;
+}
+
+document.documentElement.lang = LANG;
+document.getElementById('langSel').value = LANG;
+document.title = tr('muse2api · Đăng nhập Muse trực tuyến');
+document.querySelectorAll('[data-t]').forEach(el => { el.textContent = tr(el.dataset.t); });
+document.querySelectorAll('[data-p]').forEach(el => { el.placeholder = tr(el.dataset.p); });
+
+const parts = window.location.pathname.split('/').filter(Boolean);
+const sessionId = parts[parts.length - 1] || '';
+const params = new URLSearchParams(window.location.search);
+const token = params.get('token') || '';
+const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+const wsUrl = `${wsProto}//${window.location.host}/admin/guided-login/ws/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`;
+
+const screen = document.getElementById('remoteScreen');
+const wrap = document.getElementById('viewportWrap');
+const loadingOverlay = document.getElementById('loadingOverlay');
+const doneOverlay = document.getElementById('doneOverlay');
+const doneTitle = document.getElementById('doneTitle');
+const doneDesc = document.getElementById('doneDesc');
+const statusBadge = document.getElementById('statusBadge');
+const currentUrlInput = document.getElementById('currentUrlInput');
+const pasteInput = document.getElementById('pasteInput');
+
+let ws = null;
+let finished = false;
+let frameW = 1280;
+let frameH = 800;
+let lastMoveAt = 0;
+
+function setBadge(text, tone = 'info') {
+  statusBadge.className = 'badge' + (tone === 'ok' ? ' ok' : tone === 'bad' ? ' bad' : '');
+  statusBadge.textContent = text;
+}
+
+function sendAction(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN && !finished) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function mapCoords(clientX, clientY) {
+  const target = screen.classList.contains('show') ? screen : wrap;
+  const rect = target.getBoundingClientRect();
+  const relX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+  const relY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+  return { x: Math.round(relX * frameW), y: Math.round(relY * frameH) };
+}
+
+function modifierMask(e) {
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+function buttonName(btn) {
+  if (btn === 2) return 'right';
+  if (btn === 1) return 'middle';
+  return 'left';
+}
+
+wrap.addEventListener('mousedown', (e) => {
+  wrap.focus();
+  const { x, y } = mapCoords(e.clientX, e.clientY);
+  sendAction({ type: 'mouse', event: 'mousePressed', x, y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
+});
+wrap.addEventListener('mouseup', (e) => {
+  const { x, y } = mapCoords(e.clientX, e.clientY);
+  sendAction({ type: 'mouse', event: 'mouseReleased', x, y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
+});
+wrap.addEventListener('mousemove', (e) => {
+  const now = performance.now();
+  if (now - lastMoveAt < 35) return;
+  lastMoveAt = now;
+  const { x, y } = mapCoords(e.clientX, e.clientY);
+  sendAction({ type: 'mouse', event: 'mouseMoved', x, y, modifiers: modifierMask(e) });
+});
+wrap.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const { x, y } = mapCoords(e.clientX, e.clientY);
+  sendAction({ type: 'mouse', event: 'mouseWheel', x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifierMask(e) });
+}, { passive: false });
+wrap.addEventListener('contextmenu', (e) => e.preventDefault());
+
+wrap.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return;
+  e.preventDefault();
+  sendAction({ type: 'keydown', key: e.key, code: e.code || '', keyCode: e.keyCode || 0, modifiers: modifierMask(e) });
+});
+wrap.addEventListener('keyup', (e) => {
+  e.preventDefault();
+  sendAction({ type: 'keyup', key: e.key, code: e.code || '', keyCode: e.keyCode || 0, modifiers: modifierMask(e) });
+});
+wrap.addEventListener('paste', (e) => {
+  const text = (e.clipboardData || window.clipboardData)?.getData('text');
+  if (text) {
+    e.preventDefault();
+    sendAction({ type: 'text', text });
+  }
+});
+
+pasteInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    sendPasteInput();
+  }
+});
+
+function sendPasteInput() {
+  const text = pasteInput.value;
+  if (!text) return;
+  sendAction({ type: 'text', text });
+  pasteInput.value = '';
+  wrap.focus();
+}
+
+function cancelSession() {
+  sendAction({ type: 'cancel' });
+}
+
+function connect() {
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    setBadge(tr('Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
+  };
+  ws.onmessage = (event) => {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch (_) { return; }
+    if (msg.type === 'frame' && msg.data) {
+      frameW = msg.width || 1280;
+      frameH = msg.height || 800;
+      screen.src = `data:image/jpeg;base64,${msg.data}`;
+      screen.classList.add('show');
+      loadingOverlay.classList.add('hidden');
+      return;
+    }
+    if (msg.type === 'status') {
+      if (msg.url) currentUrlInput.value = msg.url;
+      if (msg.status === 'starting') {
+        setBadge(tr('Đang khởi động trình duyệt tạm…'), 'info');
+      } else if (msg.status === 'waiting_login') {
+        setBadge(tr('Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
+      } else if (msg.status === 'saving') {
+        setBadge(tr('Đang lưu Cookie vào Pool tài khoản…'), 'info');
+      } else if (msg.status === 'succeeded') {
+        finished = true;
+        const prefix = msg.updated ? tr('Đã cập nhật tài khoản: ') : tr('Đã thêm tài khoản mới: ');
+        const desc = `${prefix}${msg.label || ''} (${msg.account_id || ''}) · ${msg.cookie_count || 0} cookies`;
+        setBadge(tr('Đăng nhập thành công!'), 'ok');
+        doneTitle.textContent = tr('Đăng nhập thành công!');
+        doneDesc.textContent = desc;
+        doneOverlay.classList.remove('hidden');
+      } else if (msg.status === 'cancelled') {
+        finished = true;
+        setBadge(tr('Đã hủy đăng nhập'), 'bad');
+        doneTitle.textContent = tr('Đã hủy đăng nhập');
+        doneDesc.textContent = tr('Liên kết đăng nhập đã bị hủy hoặc hết hạn.');
+        doneOverlay.classList.remove('hidden');
+      } else if (msg.status === 'failed') {
+        finished = true;
+        const err = msg.error || msg.message || '';
+        setBadge(tr('Đăng nhập thất bại'), 'bad');
+        doneTitle.textContent = tr('Đăng nhập thất bại');
+        doneDesc.textContent = err;
+        doneOverlay.classList.remove('hidden');
+      }
+    }
+  };
+  ws.onclose = () => {
+    if (!finished) {
+      setBadge(tr('Mất kết nối, đang thử kết nối lại…'), 'bad');
+      setTimeout(connect, 1500);
+    }
+  };
+}
+
+connect();
+</script>
+</body>
+</html>

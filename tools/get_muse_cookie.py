@@ -10,19 +10,15 @@ Tại sao cần script này?
 
 Cách hoạt động:
     1. Mở một cửa sổ Chrome với thư mục hồ sơ tạm tách biệt (không ảnh hưởng trình duyệt hàng ngày)
-    2. Bạn đăng nhập muse.ai trong cửa sổ đó
+    2. Bạn đăng nhập muse.ai trong cửa sổ đó (tự nhập email/mật khẩu/OTP hoặc OAuth)
     3. Script tự động kiểm tra định kỳ và tải cookie lên muse2api ngay khi lấy được
     4. Tự động đóng cửa sổ và hoàn tất
 
 Cách dùng:
-    python get_muse_cookie.py --base http://your-server-ip:18610 --key m2a_xxx
-    python get_muse_cookie.py --base http://your-server-ip:18610 --key m2a_xxx --label acc-01
-
-Có thể đặt trước biến môi trường để đỡ phải gõ lại mỗi lần:
-    set MUSE2API_BASE=http://your-server-ip:18610     (Windows)
-    set MUSE2API_KEY=m2a_xxx
-    export MUSE2API_BASE=...                          (macOS / Linux)
-    export MUSE2API_KEY=...
+    python3 tools/get_muse_cookie.py                       # Tự đọc .env (MUSE2API_KEY / PORT)
+    python3 tools/get_muse_cookie.py --label acc-01        # Đặt nhãn tài khoản
+    python3 tools/get_muse_cookie.py --account-id <id>     # Gia hạn cookie cho tài khoản có sẵn
+    python3 tools/get_muse_cookie.py --loop                # Đăng nhập liên tiếp nhiều tài khoản
 
 Chỉ dùng thư viện chuẩn Python (Python 3.8+), không cần pip install thêm gì.
 """
@@ -47,6 +43,35 @@ SITE = "https://muse.ai/"
 CDP_PORT = 9333
 ESSENTIAL = ("hatch_sess",)
 DOMAIN_HINT = "muse.ai"
+
+
+# ---------------------------------------------------------------- Đọc .env tự động
+def load_local_env() -> dict[str, str]:
+    """Đọc cấu hình từ tệp .env cạnh thư mục dự án (nếu có)."""
+    out: dict[str, str] = {}
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(os.path.dirname(here), ".env"),
+        os.path.join(os.getcwd(), ".env"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip("'\"")
+                    if k and k not in out:
+                        out[k] = v
+            break
+        except OSError:
+            continue
+    return out
 
 
 # ---------------------------------------------------------------- Xuất thông báo
@@ -98,7 +123,6 @@ class WS:
             raise ConnectionError(f"Bắt tay WebSocket thất bại: {status!r}")
         self._id = 0
 
-    # --- Gửi ---
     def _frame(self, opcode: int, payload: bytes):
         head = bytearray([0x80 | opcode])
         n = len(payload)
@@ -118,7 +142,6 @@ class WS:
     def send_text(self, text: str):
         self._frame(0x1, text.encode("utf-8"))
 
-    # --- Nhận ---
     def _read(self, n: int) -> bytes:
         out = b""
         while len(out) < n:
@@ -148,7 +171,6 @@ class WS:
                 self._frame(0xA, data)
             elif opcode == 0x8:
                 raise ConnectionError("Máy chủ đã đóng kết nối")
-            # Bỏ qua các khung khác (pong / binary / phân mảnh)
 
     def call(self, method: str, params: dict | None = None,
              timeout: float = 20.0) -> dict:
@@ -182,11 +204,6 @@ CHROME_EXES = ("chrome.exe", "msedge.exe", "brave.exe", "chromium.exe")
 
 
 def _win_registry_paths() -> list[str]:
-    """Tìm trình duyệt từ App Paths trong Windows Registry.
-
-    Không dựa vào biến %ProgramFiles% vì trong một số shell hoặc môi trường rút gọn
-    biến này không tồn tại.
-    """
     out: list[str] = []
     try:
         import winreg
@@ -261,6 +278,17 @@ def wait_cdp(port: int, timeout: float = 30.0) -> str:
     raise RuntimeError(f"Cổng debug trình duyệt không khởi động được ({port}): {last}")
 
 
+def allocate_port(preferred: int) -> int:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", preferred))
+            return preferred
+    except OSError:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+
 # ---------------------------------------------------------------- Đọc cookie
 def read_cookies(ws: WS) -> dict[str, dict]:
     """Dùng Storage.getCookies cấp trình duyệt để lấy toàn bộ cookie rồi lọc muse.ai.
@@ -274,7 +302,7 @@ def read_cookies(ws: WS) -> dict[str, dict]:
         if DOMAIN_HINT not in domain:
             continue
         name = c.get("name")
-        if not name:
+        if not name or name in out:
             continue
         try:
             exp = int(float(c.get("expires", -1)))
@@ -286,14 +314,19 @@ def read_cookies(ws: WS) -> dict[str, dict]:
 
 
 # ---------------------------------------------------------------- Tải lên
-def upload(base: str, key: str, label: str, cookies: dict[str, dict]) -> dict:
-    payload = {
-        "label": label,
-        "cookies": {k: v["value"] for k, v in cookies.items()},
-        "expires": {k: v["expires"] for k, v in cookies.items() if v["expires"] > 0},
-    }
+def upload(base: str, key: str, label: str, cookies: dict[str, dict],
+           account_id: str = "") -> dict:
+    cookies_map = {k: v["value"] for k, v in cookies.items()}
+    expires_map = {k: v["expires"] for k, v in cookies.items() if v["expires"] > 0}
+    if account_id:
+        endpoint = base.rstrip("/") + f"/admin/accounts/{account_id}/cookies"
+        payload = {"cookies": cookies_map, "expires": expires_map}
+    else:
+        endpoint = base.rstrip("/") + "/admin/accounts"
+        payload = {"label": label, "cookies": cookies_map, "expires": expires_map}
+
     req = urllib.request.Request(
-        base.rstrip("/") + "/admin/accounts",
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": "application/json"},
@@ -314,58 +347,22 @@ def fmt_ts(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
-# ---------------------------------------------------------------- Luồng chính
-def main() -> int:
-    init_console()
-    ap = argparse.ArgumentParser(
-        description="Nhập cookie đăng nhập muse.ai vào pool tài khoản muse2api chỉ với 1 lệnh")
-    ap.add_argument("--base", default=os.environ.get("MUSE2API_BASE", ""),
-                    help="Địa chỉ muse2api, ví dụ http://your-server-ip:18610")
-    ap.add_argument("--key", default=os.environ.get("MUSE2API_KEY", ""),
-                    help="API Key (bắt đầu bằng m2a_)")
-    ap.add_argument("--label", default="", help="Nhãn tài khoản, ví dụ acc-01")
-    ap.add_argument("--timeout", type=int, default=300,
-                    help="Thời gian chờ đăng nhập tối đa (giây), mặc định 300")
-    ap.add_argument("--keep-open", action="store_true",
-                    help="Không đóng cửa sổ trình duyệt sau khi tải lên thành công")
-    ap.add_argument("--port", type=int, default=CDP_PORT,
-                    help=f"Cổng debug, mặc định {CDP_PORT}")
-    ap.add_argument("--chrome", default="", help="Chỉ định thủ công đường dẫn tệp thực thi trình duyệt")
-    args = ap.parse_args()
-
-    say("=" * 66)
-    say("  Trợ lý lấy Cookie muse2api")
-    say("=" * 66)
-    say()
-
-    if not args.base or not args.key:
-        say("✗ Thiếu tham số. Hãy chạy theo mẫu sau:")
-        say("    python get_muse_cookie.py --base https://ten-mien-cua-ban --key m2a_xxx")
-        say()
-        say("  (Có thể sao chép 2 giá trị này trong mục \"Thông tin kết nối\" trên trang quản trị muse2api)")
-        return 2
-    if not args.label:
-        args.label = "muse-" + time.strftime("%m%d-%H%M")
-
-    chrome = args.chrome or find_chrome()
-    if not chrome:
-        say("✗ Không tìm thấy trình duyệt Chrome / Edge.")
-        say("  Hãy cài đặt Chrome trước, hoặc dùng --chrome \"đường-dẫn-đầy-đủ\" để chỉ định.")
-        return 3
-    say(f"Trình duyệt: {chrome}")
-
-    profile = os.path.join(tempfile.gettempdir(), "muse2api-cookie-profile")
-    shutil.rmtree(profile, ignore_errors=True)
-    os.makedirs(profile, exist_ok=True)
-
+def run_once(chrome: str, base: str, key: str, label: str, account_id: str,
+             timeout: int, keep_open: bool, preferred_port: int) -> int:
+    port = allocate_port(preferred_port)
+    profile = tempfile.mkdtemp(prefix="muse2api-cookie-profile-")
     args_cmd = [
         chrome,
-        f"--remote-debugging-port={args.port}",
+        f"--remote-debugging-port={port}",
+        "--remote-allow-origins=*",
         f"--user-data-dir={profile}",
         "--no-first-run", "--no-default-browser-check",
-        "--no-sandbox", "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
         "--new-window", SITE,
     ]
+    if sys.platform.startswith("linux"):
+        args_cmd.extend(["--no-sandbox", "--disable-gpu"])
+
     say("Đang mở một cửa sổ trình duyệt độc lập (không ảnh hưởng trình duyệt hàng ngày)…")
     proc = subprocess.Popen(args_cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -373,11 +370,10 @@ def main() -> int:
     ws = None
     try:
         try:
-            ws_url = wait_cdp(args.port, 30)
+            ws_url = wait_cdp(port, 30)
         except RuntimeError as exc:
             say(f"✗ {exc}")
-            say("  Gợi ý: Nếu trình duyệt đang chạy sẵn, hãy thoát hoàn toàn rồi thử lại.")
-            say("  (Khi Chrome thông thường đang mở, cửa sổ mới có thể bị nó tiếp quản khiến cổng debug không bật được.)")
+            say("  Gợi ý: Nếu vừa đóng cửa sổ Chrome trước đó chưa kịp tắt hẳn, hãy thử lại sau 1–2 giây.")
             return 4
         ws = WS(ws_url)
 
@@ -388,19 +384,28 @@ def main() -> int:
         say("└" + "─" * 64 + "┘")
         say()
 
-        deadline = time.time() + args.timeout
+        deadline = time.time() + timeout
         got: dict[str, dict] = {}
         last_note = 0.0
         while time.time() < deadline:
+            if proc.poll() is not None:
+                say("✗ Cửa sổ trình duyệt đã bị đóng trước khi đăng nhập xong.")
+                return 5
             try:
                 got = read_cookies(ws)
             except Exception as exc:                    # noqa: BLE001
                 say(f"  Lỗi khi đọc cookie, đang thử lại… ({exc})")
-                time.sleep(2)
+                time.sleep(1.5)
                 continue
 
             have = [n for n in ESSENTIAL if n in got]
             if len(have) == len(ESSENTIAL):
+                # Đợi thêm 2 giây để muse.ai ghi nốt cookie đi kèm (hatch_vml...)
+                time.sleep(2.0)
+                try:
+                    got = read_cookies(ws)
+                except Exception:
+                    pass
                 break
 
             now = time.time()
@@ -409,7 +414,7 @@ def main() -> int:
                 left = int(deadline - now)
                 say(f"  Đang chờ đăng nhập… Đã lấy {len(have)}/{len(ESSENTIAL)} cookie cốt lõi"
                     f" ({', '.join(have) or 'chưa có'}) — còn {left}s")
-            time.sleep(2)
+            time.sleep(1.5)
         else:
             say()
             say("✗ Hết thời gian chờ mà vẫn chưa đăng nhập thành công.")
@@ -429,7 +434,7 @@ def main() -> int:
 
         say("Đang tải lên muse2api…")
         try:
-            r = upload(args.base, args.key, args.label, got)
+            r = upload(base, key, label, got, account_id=account_id)
         except RuntimeError as exc:
             say(f"✗ {exc}")
             say()
@@ -441,25 +446,113 @@ def main() -> int:
 
         say()
         say("=" * 66)
-        say(f"✓ Nhập thành công! Nhãn tài khoản: {r['added'][0]['label']}")
-        say(f"  ID tài khoản: {r['added'][0]['id']}")
-        say(f"  Tổng cộng {r['added'][0]['cookie_count']} cookie")
-        if r.get("warning"):
-            say(f"  ⚠ {r['warning']}")
+        if account_id:
+            say(f"✓ Gia hạn cookie thành công cho tài khoản ID: {r.get('id', account_id)}")
+            say(f"  Tổng cộng {r.get('cookie_count', len(got))} cookie")
+        else:
+            acc = (r.get("added") or [{}])[0]
+            say(f"✓ Nhập thành công! Nhãn tài khoản: {acc.get('label', label)}")
+            say(f"  ID tài khoản: {acc.get('id', '?')}")
+            say(f"  Tổng cộng {acc.get('cookie_count', len(got))} cookie")
+            if r.get("warning"):
+                say(f"  ⚠ {r['warning']}")
         say()
-        say(f"  Mở {args.base.rstrip('/')}/ để xem tài khoản trong Pool.")
+        say(f"  Mở {base.rstrip('/')}/admin để xem tài khoản trong Pool.")
         say("=" * 66)
         return 0
 
     finally:
         if ws:
             ws.close()
-        if not args.keep_open:
+        if not keep_open:
             try:
                 proc.terminate()
+                proc.wait(timeout=3)
             except Exception:                           # noqa: BLE001
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         shutil.rmtree(profile, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- Luồng chính
+def main() -> int:
+    init_console()
+    env_file = load_local_env()
+    default_port = os.environ.get("MUSE2API_PORT") or env_file.get("MUSE2API_PORT") or "18610"
+    default_base = (
+        os.environ.get("MUSE2API_BASE")
+        or f"http://127.0.0.1:{default_port}"
+    )
+    default_key = os.environ.get("MUSE2API_KEY") or env_file.get("MUSE2API_KEY") or ""
+
+    ap = argparse.ArgumentParser(
+        description="Nhập cookie đăng nhập muse.ai vào pool tài khoản muse2api chỉ với 1 lệnh")
+    ap.add_argument("--base", default=default_base,
+                    help=f"Địa chỉ muse2api (mặc định {default_base})")
+    ap.add_argument("--key", default=default_key,
+                    help="API Key (tự đọc từ .env nếu có)")
+    ap.add_argument("--label", default="", help="Nhãn tài khoản, ví dụ acc-01")
+    ap.add_argument("--account-id", default="",
+                    help="ID tài khoản có sẵn để cập nhật/gia hạn cookie thay vì tạo mới")
+    ap.add_argument("--loop", action="store_true",
+                    help="Đăng nhập liên tiếp nhiều tài khoản (hỏi tiếp tục sau mỗi lần)")
+    ap.add_argument("--timeout", type=int, default=300,
+                    help="Thời gian chờ đăng nhập tối đa (giây), mặc định 300")
+    ap.add_argument("--keep-open", action="store_true",
+                    help="Không đóng cửa sổ trình duyệt sau khi tải lên thành công")
+    ap.add_argument("--port", type=int, default=CDP_PORT,
+                    help=f"Cổng debug ưu tiên, mặc định {CDP_PORT}")
+    ap.add_argument("--chrome", default="", help="Chỉ định thủ công đường dẫn tệp thực thi trình duyệt")
+    args = ap.parse_args()
+
+    say("=" * 66)
+    say("  Trợ lý lấy Cookie muse2api")
+    say("=" * 66)
+    say()
+
+    if not args.base or not args.key:
+        say("✗ Thiếu MUSE2API_BASE hoặc MUSE2API_KEY (không tìm thấy trong .env).")
+        say("  Hãy chạy: python3 tools/get_muse_cookie.py --base http://127.0.0.1:18610 --key m2a_xxx")
+        return 2
+
+    chrome = args.chrome or find_chrome()
+    if not chrome:
+        say("✗ Không tìm thấy trình duyệt Chrome / Edge.")
+        say("  Hãy cài đặt Chrome trước, hoặc dùng --chrome \"đường-dẫn-đầy-đủ\" để chỉ định.")
+        return 3
+    say(f"Trình duyệt: {chrome}")
+    say(f"Máy chủ:     {args.base}")
+
+    idx = 0
+    while True:
+        idx += 1
+        cur_label = args.label
+        if not args.account_id:
+            if not cur_label:
+                cur_label = "muse-" + time.strftime("%m%d-%H%M") + (f"-{idx}" if args.loop else "")
+            elif args.loop and idx > 1:
+                cur_label = f"{args.label}-{idx}"
+
+        rc = run_once(
+            chrome=chrome,
+            base=args.base,
+            key=args.key,
+            label=cur_label,
+            account_id=args.account_id,
+            timeout=args.timeout,
+            keep_open=args.keep_open,
+            preferred_port=args.port,
+        )
+        if not args.loop or args.account_id:
+            return rc
+        try:
+            ans = input("\nĐăng nhập thêm tài khoản khác? [y/N]: ").strip().lower()
+        except EOFError:
+            return rc
+        if ans not in ("y", "yes", "c", "co", "có"):
+            return rc
 
 
 if __name__ == "__main__":
