@@ -18,7 +18,8 @@ services:
       - MUSE2API_IMAGE_TIMEOUT=240
       - MUSE2API_VIDEO_TIMEOUT=600
       - MUSE2API_CHAT_TIMEOUT=300
+      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-16}
     volumes:
       # Lưu trữ bền vững cấu hình tài khoản, lịch sử tác vụ và tệp media
       - ./data:/app/data
-    shm_size: '2gb' # Đảm bảo Chromium mở nhiều tab không bị sập do tràn /dev/shm
+    shm_size: '4gb' # Đảm bảo Chromium mở nhiều tab không bị sập do tràn /dev/shm
