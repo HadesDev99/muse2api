@@ -78,6 +78,7 @@
     <button type="button" id="btnBack" onclick="sendAction({type:'back'})">← <span data-t="Quay lại">Quay lại</span></button>
     <button type="button" id="btnReload" onclick="sendAction({type:'reload'})">↻ <span data-t="Tải lại">Tải lại</span></button>
     <input id="currentUrlInput" class="url" type="text" readonly value="https://muse.ai/">
+    <span id="proxyBadge" class="badge" style="display:none"></span>
     <span id="statusBadge" class="badge" data-t="Đang kết nối trình duyệt từ xa…">Đang kết nối trình duyệt từ xa…</span>
     <button type="button" class="danger" id="btnCancel" onclick="cancelSession()" data-t="Hủy đăng nhập">Hủy đăng nhập</button>
     <select id="langSel" onchange="setLang(this.value)" title="Ngôn ngữ / Language / 语言">
@@ -190,6 +191,7 @@ const doneOverlay = document.getElementById('doneOverlay');
 const doneTitle = document.getElementById('doneTitle');
 const doneDesc = document.getElementById('doneDesc');
 const statusBadge = document.getElementById('statusBadge');
+const proxyBadge = document.getElementById('proxyBadge');
 const currentUrlInput = document.getElementById('currentUrlInput');
 const pasteInput = document.getElementById('pasteInput');
 
@@ -305,6 +307,12 @@ function connect() {
     }
     if (msg.type === 'status') {
       if (msg.url) currentUrlInput.value = msg.url;
+      if (msg.proxy && msg.proxy.server) {
+        proxyBadge.textContent = 'Proxy: ' + msg.proxy.server;
+        proxyBadge.style.display = '';
+      } else if (proxyBadge) {
+        proxyBadge.style.display = 'none';
+      }
       if (msg.status === 'starting') {
         setBadge(tr('Đang khởi động trình duyệt tạm…'), 'info');
       } else if (msg.status === 'waiting_login') {

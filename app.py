@@ -23,7 +23,7 @@ OpenAI 兼容:
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import asyncio
 import copy
@@ -31,11 +31,13 @@ from contextlib import contextmanager
 import base64
 import collections
 import binascii
+import csv
 import io
 import hashlib
 import json
 import logging
 import os
+import random
 import re
 import queue
 import threading
@@ -702,6 +704,16 @@ class AccountPatch(BaseModel):
 
 class ProxyTestRequest(BaseModel):
     proxy: AccountProxy
+
+
+class GuidedLoginStartRequest(BaseModel):
+    label: str = ""
+    account_id: str = ""
+    timeout: int = 300
+    headless: bool = True
+    proxy_mode: Literal["default", "account", "proxy"] | None = None
+    proxy: AccountProxy | None = None
+    save_proxy: bool = True
 
 
 # ------------------------- 提示词构造 -------------------------
@@ -2451,6 +2463,267 @@ async def query_any_quota(_=Depends(auth)):
     return await query_quota(acc["id"], _)
 
 
+# ------------------------- 管理：邀请好友 (Invite) -------------------------
+INVITE_BATCH_JITTER = (1.0, 2.5)
+
+
+def _flatten_invite_item(acc: dict, ok: bool = True, error: str | None = None,
+                         cached: bool = False) -> dict:
+    inv = acc.get("invite") if isinstance(acc.get("invite"), dict) else {}
+    return {
+        "id": acc.get("id"),
+        "label": acc.get("label") or acc.get("id"),
+        "enabled": acc.get("enabled", True),
+        "ok": ok if error is None else False,
+        "cached": cached,
+        "invite_state": inv.get("invite_state"),
+        "code": inv.get("code"),
+        "uses_remaining": inv.get("uses_remaining"),
+        "use_count": inv.get("use_count"),
+        "max_uses": inv.get("max_uses"),
+        "has_redeemed_invite_code": inv.get("has_redeemed_invite_code"),
+        "invite_link": inv.get("invite_link") or ("https://muse.ai/join" if inv else None),
+        "share_text": inv.get("share_text"),
+        "reward": inv.get("reward"),
+        "checked_at": inv.get("checked_at"),
+        "error": error,
+    }
+
+
+def _has_cached_invite(acc: dict | None) -> bool:
+    inv = acc.get("invite") if isinstance(acc, dict) else None
+    return isinstance(inv, dict) and bool(inv.get("checked_at"))
+
+
+def _is_invite_available(item: dict) -> bool:
+    code = str(item.get("code") or "").strip()
+    if not code:
+        return False
+    if str(item.get("invite_state") or "").upper() == "EXHAUSTED":
+        return False
+    rem = item.get("uses_remaining")
+    if rem is not None and int(rem) <= 0:
+        return False
+    return True
+
+
+def _fetch_account_invite_sync(aid: str, force: bool = False) -> dict:
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    if not force and _has_cached_invite(acc):
+        return {
+            "ok": True,
+            "cached": True,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc["invite"],
+        }
+    if not acc.get("cookies"):
+        return {
+            "ok": False,
+            "cached": False,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": "账号无有效 cookie",
+        }
+    try:
+        with _account_operation(aid) as locked_acc:
+            res = engine.fetch_invite_http(
+                locked_acc["cookies"],
+                locked_acc.get("cookies_exp"),
+                proxy=_account_proxy(locked_acc),
+            )
+            updates: dict[str, Any] = {"invite": res["invite"]}
+            if res.get("rotated"):
+                updates["cookies"] = res["cookies"]
+                updates["cookies_exp"] = res["cookies_exp"]
+            updated = store.update_account(aid, **updates) or locked_acc
+            return {
+                "ok": True,
+                "cached": False,
+                "id": aid,
+                "label": updated.get("label") or aid,
+                "enabled": updated.get("enabled", True),
+                "invite": res["invite"],
+            }
+    except HTTPException as exc:
+        return {
+            "ok": False,
+            "cached": False,
+            "busy": exc.status_code == 409,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": str(exc.detail),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "cached": False,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": str(exc),
+        }
+
+
+def _invite_export_items(
+    only_available: bool = False,
+    refresh: bool = False,
+    force: bool = False,
+    account_id: str = "",
+) -> list[dict]:
+    target_aid = str(account_id or "").strip()
+    if target_aid:
+        one = store.get_account(target_aid)
+        if not one:
+            raise HTTPException(404, "账号不存在")
+        accounts_snapshot = [one]
+    else:
+        accounts_snapshot = list(store.accounts)
+
+    items: list[dict] = []
+    fetched_live = 0
+    for a in accounts_snapshot:
+        aid = a["id"]
+        err = None
+        row_ok = True
+        cached = False
+        if refresh:
+            needs_live = force or not _has_cached_invite(a)
+            if needs_live and fetched_live > 0:
+                lo, hi = INVITE_BATCH_JITTER
+                if hi > 0:
+                    time.sleep(random.uniform(lo, hi))
+            res = _fetch_account_invite_sync(aid, force=force)
+            row_ok = bool(res.get("ok"))
+            cached = bool(res.get("cached"))
+            err = res.get("error")
+            if not cached and not err:
+                fetched_live += 1
+        fresh_acc = store.get_account(aid) or a
+        row = _flatten_invite_item(fresh_acc, ok=row_ok, error=err, cached=cached or not refresh)
+        if only_available and not _is_invite_available(row):
+            continue
+        items.append(row)
+    return items
+
+
+@app.post("/admin/accounts/{aid}/invite")
+async def fetch_account_invite(aid: str, force: bool = False, _=Depends(auth)):
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    if not force and _has_cached_invite(acc):
+        return {
+            "ok": True,
+            "cached": True,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc["invite"],
+        }
+    if not acc.get("cookies"):
+        raise HTTPException(400, "该账号没有 cookie")
+    res = await asyncio.to_thread(_fetch_account_invite_sync, aid, force)
+    if not res.get("ok"):
+        status = 409 if res.get("busy") else 502
+        raise HTTPException(status, res.get("error") or "获取邀请码失败")
+    return res
+
+
+@app.post("/admin/invites/refresh")
+async def refresh_all_invites(force: bool = False, only_available: bool = False, _=Depends(auth)):
+    items = await asyncio.to_thread(
+        _invite_export_items, only_available=only_available, refresh=True, force=force
+    )
+    eligible_count = sum(1 for item in items if _is_invite_available(item))
+    return {"ok": True, "count": len(items), "eligible_count": eligible_count, "items": items}
+
+
+@app.get("/admin/invites/export")
+async def export_invites(
+    format: Literal["json", "csv", "txt", "codes"] = "txt",
+    only_available: bool = False,
+    refresh: bool = False,
+    force: bool = False,
+    account_id: str = "",
+    _=Depends(auth),
+):
+    items = await asyncio.to_thread(
+        _invite_export_items,
+        only_available=only_available,
+        refresh=refresh,
+        force=force,
+        account_id=account_id,
+    )
+    eligible_count = sum(1 for item in items if _is_invite_available(item))
+    if format == "json":
+        return {
+            "exported_at": int(time.time()),
+            "count": len(items),
+            "eligible_count": eligible_count,
+            "items": items,
+        }
+    if format == "codes":
+        lines = [str(item["code"]) for item in items if item.get("code")]
+        body = ("\n".join(lines) + "\n") if lines else ""
+        return Response(
+            content=body,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="muse2api-invite-codes.txt"'},
+        )
+    if format == "txt":
+        lines = []
+        for item in items:
+            code = item.get("code") or "-"
+            rem = item.get("uses_remaining")
+            mx = item.get("max_uses")
+            usage = f"{rem}/{mx}" if rem is not None and mx is not None else "-"
+            state = item.get("invite_state") or ("ERROR" if item.get("error") else "UNKNOWN")
+            link = item.get("invite_link") or "https://muse.ai/join"
+            lines.append(f"{item['label']} | {code} | {usage} | {state} | {link}")
+        body = ("\n".join(lines) + "\n") if lines else ""
+        return Response(
+            content=body,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="muse2api-invites.txt"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "label", "enabled", "invite_state", "code",
+        "uses_remaining", "use_count", "max_uses",
+        "has_redeemed_invite_code", "invite_link", "checked_at",
+    ])
+    for item in items:
+        writer.writerow([
+            item.get("id") or "",
+            item.get("label") or "",
+            item.get("enabled", True),
+            item.get("invite_state") or "",
+            item.get("code") or "",
+            "" if item.get("uses_remaining") is None else item.get("uses_remaining"),
+            "" if item.get("use_count") is None else item.get("use_count"),
+            "" if item.get("max_uses") is None else item.get("max_uses"),
+            "" if item.get("has_redeemed_invite_code") is None else item.get("has_redeemed_invite_code"),
+            item.get("invite_link") or "",
+            "" if item.get("checked_at") is None else item.get("checked_at"),
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="muse2api-invites.csv"'},
+    )
+
+
 # ------------------------- 管理：接入信息 / API Key -------------------------
 def _public_base() -> str:
     return (CFG.public_base or "").rstrip("/")
@@ -2672,19 +2945,47 @@ def guided_login_capabilities(_=Depends(auth)):
 
 
 @app.post("/admin/guided-login/start")
-async def guided_login_start(payload: dict = Body(default={}), _=Depends(auth)):
-    label = str(payload.get("label") or "").strip()
-    account_id = str(payload.get("account_id") or "").strip()
-    timeout = int(payload.get("timeout") or 300)
-    headless = bool(payload.get("headless", True))
+async def guided_login_start(
+    payload: GuidedLoginStartRequest = Body(default_factory=GuidedLoginStartRequest),
+    _=Depends(auth),
+):
+    label = str(payload.label or "").strip()
+    account_id = str(payload.account_id or "").strip()
+    existing = store.get_account(account_id) if account_id else None
+    if account_id and not existing:
+        raise HTTPException(400, f"账号不存在: {account_id}")
+
+    mode = payload.proxy_mode
+    if mode is None:
+        if payload.proxy is not None:
+            mode = "proxy"
+        elif existing and existing.get("proxy"):
+            mode = "account"
+        else:
+            mode = "default"
+
+    effective_proxy: dict | None = None
+    should_save_proxy = False
+    if mode == "account":
+        if not (existing and existing.get("proxy")):
+            raise HTTPException(400, "所选账号尚未配置代理")
+        effective_proxy = dict(existing["proxy"])
+    elif mode == "proxy":
+        if payload.proxy is None:
+            raise HTTPException(400, "请输入代理链接")
+        effective_proxy = payload.proxy.configuration(existing.get("proxy") if existing else None)
+        should_save_proxy = bool(payload.save_proxy)
+
     try:
         return await guided_login_manager.start_session(
             store=store,
             label=label,
             account_id=account_id,
-            timeout=timeout,
-            headless=headless,
+            timeout=payload.timeout,
+            headless=payload.headless,
             configured_chromium=CFG.chromium,
+            proxy=effective_proxy,
+            save_proxy=should_save_proxy,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None

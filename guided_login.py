@@ -20,6 +20,8 @@ import urllib.request
 from urllib.parse import urlparse
 import uuid
 
+from proxy import HTTPProxyRelay, public_proxy
+
 log = logging.getLogger("muse2api.guided_login")
 
 MUSE_LOGIN_URL = "https://muse.ai/"
@@ -600,6 +602,8 @@ class GuidedLoginManager:
         timeout: int = 300,
         headless: bool = True,
         configured_chromium: str = "",
+        proxy: dict[str, Any] | None = None,
+        save_proxy: bool = False,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
@@ -631,6 +635,8 @@ class GuidedLoginManager:
             "url": MUSE_LOGIN_URL,
             "login_url": f"/guided-login/{session_id}?token={access_token}",
             "headless": bool(headless),
+            "proxy": public_proxy(proxy),
+            "save_proxy": bool(save_proxy and proxy),
         }
         task = asyncio.create_task(
             self._run_session(
@@ -641,6 +647,8 @@ class GuidedLoginManager:
                 account_id=target_aid,
                 timeout=max(30, min(900, int(timeout))),
                 headless=bool(headless),
+                proxy=proxy,
+                save_proxy=bool(save_proxy and proxy),
             )
         )
         self._tasks[session_id] = task
@@ -667,8 +675,14 @@ class GuidedLoginManager:
         cookies_exp: dict[str, int],
         label: str = "",
         account_id: str = "",
+        proxy: dict[str, Any] | None = None,
+        save_proxy: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         if account_id:
+            extra: dict[str, Any] = {}
+            if save_proxy and proxy:
+                extra["proxy"] = proxy
+                extra["proxy_status"] = {}
             acc = store.update_account(
                 account_id,
                 cookies=cookies,
@@ -676,12 +690,15 @@ class GuidedLoginManager:
                 expiry_anchor=int(time.time()),
                 ok=True,
                 note="会话有效",
+                **extra,
             )
             if not acc:
                 raise RuntimeError(f"账号不存在: {account_id}")
             return acc, True
         final_label = label or f"muse-{time.strftime('%m%d-%H%M')}"
         acc = store.add_account(cookies, label=final_label, cookies_exp=cookies_exp or None)
+        if save_proxy and proxy:
+            acc = store.update_account(acc["id"], proxy=proxy, proxy_status={}) or acc
         return acc, False
 
     async def _run_session(
@@ -694,6 +711,8 @@ class GuidedLoginManager:
         account_id: str,
         timeout: int,
         headless: bool,
+        proxy: dict[str, Any] | None = None,
+        save_proxy: bool = False,
     ) -> None:
         session = self._sessions[session_id]
         profile_dir = tempfile.mkdtemp(prefix="muse2api-guided-")
@@ -701,6 +720,7 @@ class GuidedLoginManager:
         proc: subprocess.Popen | None = None
         client: SimpleCDPClient | None = None
         bridge: CDPPageBridge | None = None
+        relay: HTTPProxyRelay | None = None
         current_page_ws: str | None = None
 
         async def _push_status() -> None:
@@ -718,6 +738,12 @@ class GuidedLoginManager:
                 "--disable-dev-shm-usage",
                 "--disable-blink-features=AutomationControlled",
             ]
+            if proxy:
+                relay = HTTPProxyRelay(proxy)
+                cmd.extend([
+                    f"--proxy-server={relay.url}",
+                    "--proxy-bypass-list=<-loopback>",
+                ])
             if headless:
                 cmd.extend(["--headless=new", "--disable-gpu"])
                 if is_running_in_docker():
@@ -868,6 +894,8 @@ class GuidedLoginManager:
                 cookies_exp=captured_exp,
                 label=label,
                 account_id=account_id,
+                proxy=proxy,
+                save_proxy=save_proxy,
             )
             session["status"] = "succeeded"
             session["account_id"] = acc.get("id")
@@ -901,6 +929,11 @@ class GuidedLoginManager:
                 client.close()
             if proc is not None:
                 await asyncio.to_thread(_terminate_process, proc)
+            if relay is not None:
+                try:
+                    relay.close()
+                except Exception:
+                    pass
             shutil.rmtree(profile_dir, ignore_errors=True)
             self._tasks.pop(session_id, None)
 

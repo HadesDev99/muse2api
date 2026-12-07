@@ -19,6 +19,7 @@ Cách dùng:
     python3 tools/get_muse_cookie.py --label acc-01        # Đặt nhãn tài khoản
     python3 tools/get_muse_cookie.py --account-id <id>     # Gia hạn cookie cho tài khoản có sẵn
     python3 tools/get_muse_cookie.py --loop                # Đăng nhập liên tiếp nhiều tài khoản
+    python3 tools/get_muse_cookie.py --proxy socks5://user:pass@host:1080  # Dùng proxy khi đăng nhập
 
 Chỉ dùng thư viện chuẩn Python (Python 3.8+), không cần pip install thêm gì.
 """
@@ -39,10 +40,30 @@ import time
 import urllib.error
 import urllib.request
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from proxy import HTTPProxyRelay, normalize_server, split_proxy_url  # noqa: E402
+
 SITE = "https://muse.ai/"
 CDP_PORT = 9333
 ESSENTIAL = ("hatch_sess",)
 DOMAIN_HINT = "muse.ai"
+
+
+def parse_proxy_arg(raw: str) -> dict[str, str] | None:
+    """Parse and validate a proxy URL (http, socks5, socks5h) for guided login."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    norm = split_proxy_url({"server": s})
+    server = normalize_server(norm["server"])
+    return {
+        "server": server,
+        "username": str(norm.get("username") or ""),
+        "password": str(norm.get("password") or ""),
+    }
 
 
 # ---------------------------------------------------------------- Đọc .env tự động
@@ -315,7 +336,8 @@ def read_cookies(ws: WS) -> dict[str, dict]:
 
 # ---------------------------------------------------------------- Tải lên
 def upload(base: str, key: str, label: str, cookies: dict[str, dict],
-           account_id: str = "") -> dict:
+           account_id: str = "", proxy_cfg: dict[str, str] | None = None,
+           save_proxy: bool = True) -> dict:
     cookies_map = {k: v["value"] for k, v in cookies.items()}
     expires_map = {k: v["expires"] for k, v in cookies.items() if v["expires"] > 0}
     if account_id:
@@ -324,6 +346,8 @@ def upload(base: str, key: str, label: str, cookies: dict[str, dict],
     else:
         endpoint = base.rstrip("/") + "/admin/accounts"
         payload = {"label": label, "cookies": cookies_map, "expires": expires_map}
+        if proxy_cfg and save_proxy:
+            payload["proxy"] = proxy_cfg
 
     req = urllib.request.Request(
         endpoint,
@@ -333,12 +357,29 @@ def upload(base: str, key: str, label: str, cookies: dict[str, dict],
         method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
+            res = json.load(r)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:300]
         raise RuntimeError(f"Tải lên thất bại HTTP {e.code}: {detail}") from None
     except urllib.error.URLError as e:
         raise RuntimeError(f"Không kết nối được tới {base}: {e.reason}") from None
+
+    if account_id and proxy_cfg and save_proxy:
+        patch_req = urllib.request.Request(
+            base.rstrip("/") + f"/admin/accounts/{account_id}",
+            data=json.dumps({"proxy": proxy_cfg}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"},
+            method="PATCH")
+        try:
+            with urllib.request.urlopen(patch_req, timeout=30) as pr:
+                json.load(pr)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"Đã lưu cookie nhưng lưu proxy thất bại HTTP {e.code}: {detail}") from None
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"Đã lưu cookie nhưng không kết nối được để lưu proxy: {e.reason}") from None
+    return res
 
 
 def fmt_ts(ts: int) -> str:
@@ -348,9 +389,11 @@ def fmt_ts(ts: int) -> str:
 
 
 def run_once(chrome: str, base: str, key: str, label: str, account_id: str,
-             timeout: int, keep_open: bool, preferred_port: int) -> int:
+             timeout: int, keep_open: bool, preferred_port: int,
+             proxy_cfg: dict[str, str] | None = None, save_proxy: bool = True) -> int:
     port = allocate_port(preferred_port)
     profile = tempfile.mkdtemp(prefix="muse2api-cookie-profile-")
+    relay = HTTPProxyRelay(proxy_cfg) if proxy_cfg else None
     args_cmd = [
         chrome,
         f"--remote-debugging-port={port}",
@@ -358,11 +401,19 @@ def run_once(chrome: str, base: str, key: str, label: str, account_id: str,
         f"--user-data-dir={profile}",
         "--no-first-run", "--no-default-browser-check",
         "--disable-blink-features=AutomationControlled",
-        "--new-window", SITE,
     ]
+    if relay is not None:
+        args_cmd.extend([
+            f"--proxy-server={relay.url}",
+            "--proxy-bypass-list=<-loopback>",
+        ])
+    args_cmd.extend(["--new-window", SITE])
     if sys.platform.startswith("linux"):
         args_cmd.extend(["--no-sandbox", "--disable-gpu"])
 
+    if proxy_cfg:
+        user_note = f" (user={proxy_cfg['username']})" if proxy_cfg.get("username") else ""
+        say(f"Proxy: {proxy_cfg['server']}{user_note}")
     say("Đang mở một cửa sổ trình duyệt độc lập (không ảnh hưởng trình duyệt hàng ngày)…")
     proc = subprocess.Popen(args_cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -434,7 +485,8 @@ def run_once(chrome: str, base: str, key: str, label: str, account_id: str,
 
         say("Đang tải lên muse2api…")
         try:
-            r = upload(base, key, label, got, account_id=account_id)
+            r = upload(base, key, label, got, account_id=account_id,
+                       proxy_cfg=proxy_cfg, save_proxy=save_proxy)
         except RuntimeError as exc:
             say(f"✗ {exc}")
             say()
@@ -474,6 +526,11 @@ def run_once(chrome: str, base: str, key: str, label: str, account_id: str,
                 except Exception:
                     pass
         shutil.rmtree(profile, ignore_errors=True)
+        if relay is not None:
+            try:
+                relay.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- Luồng chính
@@ -505,7 +562,18 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=CDP_PORT,
                     help=f"Cổng debug ưu tiên, mặc định {CDP_PORT}")
     ap.add_argument("--chrome", default="", help="Chỉ định thủ công đường dẫn tệp thực thi trình duyệt")
+    ap.add_argument("--proxy", default=os.environ.get("MUSE2API_LOGIN_PROXY", ""),
+                    help="Proxy khi đăng nhập (http://[user:pass@]host:port hoặc socks5://...)")
+    ap.add_argument("--no-save-proxy", action="store_true",
+                    help="Chỉ dùng proxy lúc đăng nhập, không lưu proxy vào tài khoản trên muse2api")
     args = ap.parse_args()
+
+    try:
+        proxy_cfg = parse_proxy_arg(args.proxy)
+    except ValueError as exc:
+        say(f"✗ Proxy không hợp lệ: {exc}")
+        return 2
+    save_proxy = not args.no_save_proxy
 
     say("=" * 66)
     say("  Trợ lý lấy Cookie muse2api")
@@ -544,6 +612,8 @@ def main() -> int:
             timeout=args.timeout,
             keep_open=args.keep_open,
             preferred_port=args.port,
+            proxy_cfg=proxy_cfg,
+            save_proxy=save_proxy,
         )
         if not args.loop or args.account_id:
             return rc

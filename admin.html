@@ -379,6 +379,7 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="primary mini" id="btnGuidedLoginTop" onclick="openGuidedLogin()" style="font-size:12px;padding:6px 14px">🚀 登录 Muse</button>
+          <button class="ghost" id="btnInvitesTop" onclick="openInviteDialog()" style="font-size:12px;padding:6px 14px">🎁 导出邀请码</button>
           <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ 一键保活所有账号</button>
         </div>
       </div>
@@ -833,6 +834,28 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
       <label for="guidedLabel">账号标签（可留空）</label>
       <input id="guidedLabel" type="text" placeholder="例如 muse-01" autocomplete="off">
     </div>
+    <label for="guidedProxyMode">登录代理</label>
+    <select id="guidedProxyMode" onchange="onGuidedProxyModeChange()">
+      <option value="default">默认网络（不使用代理）</option>
+      <option value="account" id="guidedProxyAccountOpt" hidden>使用该账号已保存的代理</option>
+      <option value="proxy">指定代理</option>
+    </select>
+    <div id="guidedProxyAccountHint" class="hint" data-no-i18n style="display:none;margin-top:6px"></div>
+    <div id="guidedProxyFields" style="display:none">
+      <label for="guidedProxyServer">代理地址或完整链接</label>
+      <input id="guidedProxyServer" type="text" placeholder="socks5://user:password@proxy.example.com:1080" autocomplete="off" spellcheck="false">
+      <p class="hint">支持 HTTP、SOCKS5 或 SOCKS5h，可直接粘贴含用户名密码的完整链接。</p>
+      <details class="proxy-auth"><summary>手动填写认证信息（可选）</summary>
+      <label for="guidedProxyUsername">代理用户名（可选）</label>
+      <input id="guidedProxyUsername" type="text" autocomplete="off" spellcheck="false">
+      <label for="guidedProxyPassword">代理密码</label>
+      <input id="guidedProxyPassword" type="password" autocomplete="new-password">
+      </details>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;color:var(--text)">
+        <input id="guidedSaveProxy" type="checkbox" checked style="width:auto;margin:0">
+        <span>登录成功后将该代理保存到账号</span>
+      </label>
+    </div>
     <div id="guidedSessionBox" style="display:none;margin-top:14px;padding:12px;background:var(--bg2);border:1px solid var(--line);border-radius:9px">
       <label style="margin-top:0">登录页面链接（可复制发到任意浏览器打开）</label>
       <div class="copyline">
@@ -848,6 +871,34 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
       <button type="submit" id="guidedStartBtn">🚀 开始引导登录</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="inviteDialog" class="proxy-dialog" style="width:min(780px,calc(100% - 32px))" aria-labelledby="inviteTitle">
+  <h2 id="inviteTitle">邀请好友（Invite）导出</h2>
+  <p class="hint" id="inviteHelp">点击单个账号即可按需获取并保存邀请码，已获取的账号会自动缓存，导出或复制不会重复请求 muse.ai。</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0">
+    <button type="button" class="primary mini" id="btnInviteFetchMissing" onclick="refreshMissingInvites()">🔄 补齐未获取账号</button>
+    <button type="button" class="ghost mini" id="btnInviteForceAll" onclick="forceRefreshAllInvites()">↻ 强制刷新全部</button>
+    <button type="button" class="ghost mini" onclick="copyAvailableInviteCodes()">📋 复制可用邀请码</button>
+    <button type="button" class="ghost mini" onclick="downloadInvites('txt')">⬇ 导出 TXT</button>
+    <button type="button" class="ghost mini" onclick="downloadInvites('csv')">⬇ 导出 CSV</button>
+    <label style="display:inline-flex;align-items:center;gap:6px;margin:0 0 0 auto;cursor:pointer;color:var(--text)">
+      <input id="inviteOnlyAvail" type="checkbox" onchange="renderInviteTable()" style="width:auto;margin:0">
+      <span>仅显示可用邀请码</span>
+    </label>
+  </div>
+  <div id="inviteSummary" class="hint" style="margin-bottom:10px"></div>
+  <div class="tblwrap" style="max-height:50dvh;overflow:auto">
+    <table>
+      <thead><tr>
+        <th>账号</th><th>邀请码</th><th>剩余次数</th><th>状态</th><th>已兑换他人码</th><th>操作</th>
+      </tr></thead>
+      <tbody id="inviteBody"><tr><td colspan="6" class="empty">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+  <div class="proxy-actions">
+    <button type="button" class="ghost" onclick="$('inviteDialog').close()">关闭</button>
+  </div>
 </dialog>
 
 <script>
@@ -1301,6 +1352,37 @@ const I18N_EN = {
   "✓ 引导登录成功！": "✓ Guided login succeeded!",
   "已取消引导登录": "Guided login cancelled",
   "引导登录会话已启动，请打开登录画面完成登录": "Guided login started; open the login screen to sign in",
+  "登录代理": "Login proxy",
+  "默认网络（不使用代理）": "Default network (no proxy)",
+  "使用该账号已保存的代理": "Use saved proxy for this account",
+  "支持 HTTP、SOCKS5 或 SOCKS5h，可直接粘贴含用户名密码的完整链接。": "Supports HTTP, SOCKS5, or SOCKS5h. You can paste a full URL with username and password.",
+  "登录成功后将该代理保存到账号": "Save this proxy to the account after login succeeds",
+  "所选账号尚未配置代理": "Selected account has no saved proxy",
+  "🎁 导出邀请码": "🎁 Export Invites",
+  "邀请好友（Invite）导出": "Invite Friends Export",
+  "点击单个账号即可按需获取并保存邀请码，已获取的账号会自动缓存，导出或复制不会重复请求 muse.ai。": "Fetch and save each account's invite code on demand; saved accounts are cached so copying or exporting never re-requests muse.ai.",
+  "🔄 补齐未获取账号": "🔄 Fetch missing only",
+  "↻ 强制刷新全部": "↻ Force refresh all",
+  "获取邀请码": "Fetch code",
+  "确定要强制向 muse.ai 重新请求全部账号的邀请码吗？已有缓存的账号也会重新请求。": "Re-fetch invite codes from muse.ai for all accounts, including cached ones?",
+  "✓ 已获取邀请码": "✓ Invite code saved",
+  "正在补齐未获取账号的邀请码…": "Fetching invite codes for uncached accounts…",
+  "仅显示可用邀请码": "Only show available codes",
+  "📋 复制可用邀请码": "📋 Copy available codes",
+  "⬇ 导出 TXT": "⬇ Export TXT",
+  "⬇ 导出 CSV": "⬇ Export CSV",
+  "邀请码": "Invite Code",
+  "剩余次数": "Uses Left",
+  "已兑换他人码": "Redeemed",
+  "可邀请": "Eligible",
+  "已用完": "Exhausted",
+  "未读取": "Not fetched",
+  "否": "No",
+  "正在读取全部账号邀请码…": "Fetching invite codes for all accounts…",
+  "✓ 已刷新邀请码": "✓ Invites refreshed",
+  "当前没有可用的邀请码": "No available invite codes found",
+  "✓ 已复制邀请码": "✓ Invite codes copied",
+  "正在导出文件…": "Exporting file…",
 };
 /* 含富文本的块：data-i18n="key" → 英文 innerHTML（须保留原有子元素的 id/class/属性） */
 const I18N_EN_HTML = {
@@ -1445,6 +1527,11 @@ const I18N_EN_PATTERNS = ([
   ["正在保存账号凭证到账号池…", "Saving credentials to Account Pool…"],
   ["已更新账号: (.*)", "Account updated: $1"],
   ["已添加账号: (.*)", "Account added: $1"],
+  ["共 (\\d+) 个账号 · (\\d+) 个可用 · 合计剩余 (\\d+) 次", "$1 accounts · $2 available · $3 total uses remaining"],
+  ["✓ 已复制 (\\d+) 个可用邀请码", "✓ Copied $1 available invite code(s)"],
+  ["/api/hatch/invite 网络请求失败 \\((\\w+)\\)；请检查服务器网络/代理后重试", "/api/hatch/invite network request failed ($1); check the server network/proxy and retry"],
+  ["/api/hatch/invite HTTP (\\d+)：访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效", "/api/hatch/invite HTTP $1: Access denied; check the server egress IP/region/access restrictions"],
+  ["/api/hatch/invite HTTP (\\d+)：上游请求未成功，请稍后重试并检查服务器网络", "/api/hatch/invite HTTP $1: Upstream request failed; retry later and check the server network"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
 
@@ -1899,6 +1986,37 @@ const I18N_VI = {
   "✓ 引导登录成功！": "✓ Đăng nhập thành công!",
   "已取消引导登录": "Đã hủy phiên đăng nhập",
   "引导登录会话已启动，请打开登录画面完成登录": "Đã tạo phiên đăng nhập, hãy mở màn hình để đăng nhập",
+  "登录代理": "Proxy đăng nhập",
+  "默认网络（不使用代理）": "Mạng mặc định (không dùng proxy)",
+  "使用该账号已保存的代理": "Dùng proxy đã lưu của tài khoản này",
+  "支持 HTTP、SOCKS5 或 SOCKS5h，可直接粘贴含用户名密码的完整链接。": "Hỗ trợ HTTP, SOCKS5 hoặc SOCKS5h; có thể dán trực tiếp URL đầy đủ gồm tên người dùng và mật khẩu.",
+  "登录成功后将该代理保存到账号": "Lưu proxy này vào tài khoản sau khi đăng nhập thành công",
+  "所选账号尚未配置代理": "Tài khoản đã chọn chưa cấu hình proxy",
+  "🎁 导出邀请码": "🎁 Xuất Invite",
+  "邀请好友（Invite）导出": "Xuất mã mời bạn bè (Invite)",
+  "点击单个账号即可按需获取并保存邀请码，已获取的账号会自动缓存，导出或复制不会重复请求 muse.ai。": "Nhấn lấy theo từng tài khoản khi cần; mã đã lấy được lưu lại nên xem, sao chép hoặc xuất sẽ không gọi lại muse.ai.",
+  "🔄 补齐未获取账号": "🔄 Lấy các acc chưa có",
+  "↻ 强制刷新全部": "↻ Làm mới lại toàn bộ",
+  "获取邀请码": "Lấy mã mời",
+  "确定要强制向 muse.ai 重新请求全部账号的邀请码吗？已有缓存的账号也会重新请求。": "Xác nhận gọi lại muse.ai để làm mới mã mời cho toàn bộ tài khoản (kể cả acc đã lưu cache)?",
+  "✓ 已获取邀请码": "✓ Đã lấy và lưu mã mời",
+  "正在补齐未获取账号的邀请码…": "Đang lấy mã mời cho các tài khoản chưa có cache…",
+  "仅显示可用邀请码": "Chỉ hiện mã còn lượt dùng",
+  "📋 复制可用邀请码": "📋 Sao chép mã còn lượt",
+  "⬇ 导出 TXT": "⬇ Xuất TXT",
+  "⬇ 导出 CSV": "⬇ Xuất CSV",
+  "邀请码": "Mã mời",
+  "剩余次数": "Lượt còn lại",
+  "已兑换他人码": "Đã nhập mã",
+  "可邀请": "Dùng được",
+  "已用完": "Hết lượt",
+  "未读取": "Chưa lấy",
+  "否": "Chưa",
+  "正在读取全部账号邀请码…": "Đang tải mã mời cho tất cả tài khoản…",
+  "✓ 已刷新邀请码": "✓ Đã làm mới mã mời",
+  "当前没有可用的邀请码": "Hiện không có mã mời nào còn lượt",
+  "✓ 已复制邀请码": "✓ Đã sao chép mã mời",
+  "正在导出文件…": "Đang xuất tệp…",
 };
 /* 含富文本的块：data-i18n="key" → 越南语 innerHTML（须保留原有子元素的 id/class/属性） */
 const I18N_VI_HTML = {
@@ -2048,6 +2166,11 @@ const I18N_VI_PATTERNS = ([
   ["正在保存账号凭证到账号池…", "Đang lưu Cookie vào Pool tài khoản…"],
   ["已更新账号: (.*)", "Đã cập nhật tài khoản: $1"],
   ["已添加账号: (.*)", "Đã thêm tài khoản: $1"],
+  ["共 (\\d+) 个账号 · (\\d+) 个可用 · 合计剩余 (\\d+) 次", "$1 tài khoản · $2 mã còn lượt · tổng cộng còn $3 lượt mời"],
+  ["✓ 已复制 (\\d+) 个可用邀请码", "✓ Đã sao chép $1 mã mời còn lượt"],
+  ["/api/hatch/invite 网络请求失败 \\((\\w+)\\)；请检查服务器网络/代理后重试", "Yêu cầu mạng /api/hatch/invite thất bại ($1); hãy kiểm tra mạng/proxy máy chủ rồi thử lại"],
+  ["/api/hatch/invite HTTP (\\d+)：访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效", "/api/hatch/invite HTTP $1: Bị từ chối truy cập; hãy kiểm tra IP đầu ra/khu vực/giới hạn mạng của máy chủ"],
+  ["/api/hatch/invite HTTP (\\d+)：上游请求未成功，请稍后重试并检查服务器网络", "/api/hatch/invite HTTP $1: Yêu cầu upstream không thành công; hãy thử lại sau và kiểm tra mạng máy chủ"],
   ["✗ (.+)", "✗ $1"],
 ]).map(([re, rep]) => [new RegExp('^' + re + '$', 's'), rep]);
 
@@ -3142,9 +3265,29 @@ async function loadStatus(){
 let _guidedSessionId = null;
 let _guidedPollTimer = null;
 
+function onGuidedProxyModeChange(){
+  const mode = $('guidedProxyMode').value;
+  $('guidedProxyFields').style.display = mode === 'proxy' ? '' : 'none';
+  const aid = $('guidedAccount').value;
+  const acc = accounts.find(a => a.id === aid);
+  if (mode === 'account' && acc?.proxy?.server) {
+    const u = acc.proxy.username ? `${acc.proxy.username}@` : '';
+    $('guidedProxyAccountHint').textContent = `Proxy: ${u}${acc.proxy.server}`;
+    $('guidedProxyAccountHint').style.display = '';
+  } else {
+    $('guidedProxyAccountHint').textContent = '';
+    $('guidedProxyAccountHint').style.display = 'none';
+  }
+}
+
 function onGuidedAccountChange(){
   const aid = $('guidedAccount').value;
   $('guidedLabelWrap').style.display = aid ? 'none' : '';
+  const acc = accounts.find(a => a.id === aid);
+  const hasSavedProxy = !!(acc?.proxy?.server);
+  $('guidedProxyAccountOpt').hidden = !hasSavedProxy;
+  $('guidedProxyMode').value = hasSavedProxy ? 'account' : 'default';
+  onGuidedProxyModeChange();
 }
 
 function openGuidedLogin(preselectAid = ''){
@@ -3161,8 +3304,12 @@ function openGuidedLogin(preselectAid = ''){
     sel.appendChild(opt);
   }
   sel.value = preselectAid || '';
-  onGuidedAccountChange();
   $('guidedLabel').value = '';
+  $('guidedProxyServer').value = '';
+  $('guidedProxyUsername').value = '';
+  $('guidedProxyPassword').value = '';
+  $('guidedSaveProxy').checked = true;
+  onGuidedAccountChange();
   $('guidedSessionBox').style.display = 'none';
   $('guidedCancelBtn').style.display = 'none';
   $('guidedStartBtn').disabled = false;
@@ -3171,15 +3318,29 @@ function openGuidedLogin(preselectAid = ''){
 }
 
 async function startGuidedLogin(){
+  const account_id = $('guidedAccount').value || '';
+  const label = account_id ? '' : $('guidedLabel').value.trim();
+  const proxy_mode = $('guidedProxyMode').value || 'default';
+  const payload = { label, account_id, timeout: 300, headless: true, proxy_mode };
+  if (proxy_mode === 'proxy') {
+    const server = $('guidedProxyServer').value.trim();
+    if (!server) {
+      toast(t('请输入代理链接'), 'bad');
+      $('guidedProxyServer').focus();
+      return;
+    }
+    const proxy = { server, username: $('guidedProxyUsername').value };
+    if ($('guidedProxyPassword').value) proxy.password = $('guidedProxyPassword').value;
+    payload.proxy = proxy;
+    payload.save_proxy = $('guidedSaveProxy').checked;
+  }
   const btn = $('guidedStartBtn');
   btn.disabled = true;
   btn.textContent = t('正在启动浏览器…');
   try{
-    const account_id = $('guidedAccount').value || '';
-    const label = account_id ? '' : $('guidedLabel').value.trim();
     const r = await api('/admin/guided-login/start', {
       method: 'POST',
-      body: JSON.stringify({ label, account_id, timeout: 300, headless: true }),
+      body: JSON.stringify(payload),
     });
     _guidedSessionId = r.session_id;
     const fullUrl = location.origin + r.login_url;
@@ -3238,6 +3399,214 @@ async function cancelGuidedLogin(){
 $('guidedLoginDialog').addEventListener('close', () => {
   if (_guidedPollTimer) { clearInterval(_guidedPollTimer); _guidedPollTimer = null; }
 });
+
+/* ================= 邀请好友 (Invite) 导出 ================= */
+let _inviteRows = [];
+
+function _syncInviteRowsFromAccounts(){
+  _inviteRows = accounts.map(a => {
+    const inv = (a.invite && typeof a.invite === 'object') ? a.invite : {};
+    return {
+      id: a.id,
+      label: a.label || a.id,
+      enabled: a.enabled !== false,
+      invite_state: inv.invite_state || null,
+      code: inv.code || null,
+      uses_remaining: inv.uses_remaining ?? null,
+      max_uses: inv.max_uses ?? null,
+      has_redeemed_invite_code: inv.has_redeemed_invite_code ?? null,
+      invite_link: inv.invite_link || 'https://muse.ai/join',
+      checked_at: inv.checked_at || null,
+      error: null,
+    };
+  });
+}
+
+function _isInviteRowAvail(row){
+  if (!row || !row.code) return false;
+  if (String(row.invite_state || '').toUpperCase() === 'EXHAUSTED') return false;
+  if (row.uses_remaining !== null && row.uses_remaining !== undefined && Number(row.uses_remaining) <= 0) return false;
+  return true;
+}
+
+function _copyRawText(text){
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    });
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  return Promise.resolve();
+}
+
+function renderInviteTable(){
+  const total = _inviteRows.length;
+  const availRows = _inviteRows.filter(_isInviteRowAvail);
+  const totalRem = availRows.reduce((acc, r) => acc + Math.max(0, Number(r.uses_remaining || 0)), 0);
+  $('inviteSummary').textContent = t(`共 ${total} 个账号 · ${availRows.length} 个可用 · 合计剩余 ${totalRem} 次`);
+  const onlyAvail = $('inviteOnlyAvail').checked;
+  const list = onlyAvail ? availRows : _inviteRows;
+  const tb = $('inviteBody');
+  if (!list.length) {
+    tb.innerHTML = `<tr><td colspan="6" class="empty">${t('暂无数据')}</td></tr>`;
+    return;
+  }
+  tb.innerHTML = list.map(r => {
+    const avail = _isInviteRowAvail(r);
+    const codeHtml = r.code
+      ? `<code>${esc(r.code)}</code>`
+      : '<span style="color:var(--muted)">-</span>';
+    const remHtml = (r.uses_remaining !== null && r.uses_remaining !== undefined && r.max_uses !== null && r.max_uses !== undefined)
+      ? `${r.uses_remaining}/${r.max_uses}`
+      : '<span style="color:var(--muted)">-</span>';
+    let badge = `<span class="badge warn">${t('未读取')}</span>`;
+    if (r.error) {
+      badge = `<span class="badge bad" title="${esc(t(r.error))}">✗</span>`;
+    } else if (avail) {
+      badge = `<span class="badge ok">${t('可邀请')}</span>`;
+    } else if (String(r.invite_state || '').toUpperCase() === 'EXHAUSTED') {
+      badge = `<span class="badge bad">${t('已用完')}</span>`;
+    }
+    const redeemedHtml = r.has_redeemed_invite_code === true
+      ? t('是')
+      : (r.has_redeemed_invite_code === false ? t('否') : '<span style="color:var(--muted)">-</span>');
+    const hasCached = !!(r.checked_at || r.invite_state || r.code);
+    const copyBtn = r.code
+      ? `<button type="button" class="ghost mini" onclick="copySingleInviteCode('${esc(r.code)}')">${t('复制')}</button>`
+      : '';
+    const actionBtn = hasCached
+      ? `<button type="button" class="ghost mini" onclick="fetchOneInvite('${esc(r.id)}', true, this)">${t('刷新')}</button>`
+      : `<button type="button" class="primary mini" onclick="fetchOneInvite('${esc(r.id)}', false, this)">${t('获取邀请码')}</button>`;
+    return `<tr>
+      <td><b>${esc(r.label)}</b><div class="mono" style="font-size:11px;color:var(--muted)">${esc(r.id)}</div></td>
+      <td>${codeHtml}</td>
+      <td class="mono">${remHtml}</td>
+      <td>${badge}</td>
+      <td>${redeemedHtml}</td>
+      <td><div style="display:flex;gap:6px">
+        ${copyBtn}
+        ${actionBtn}
+      </div></td>
+    </tr>`;
+  }).join('');
+}
+
+function openInviteDialog(){
+  _syncInviteRowsFromAccounts();
+  renderInviteTable();
+  $('inviteDialog').showModal();
+}
+
+async function _runBatchInviteRefresh(force){
+  const b1 = $('btnInviteFetchMissing');
+  const b2 = $('btnInviteForceAll');
+  if (b1) b1.disabled = true;
+  if (b2) b2.disabled = true;
+  $('inviteSummary').textContent = t(force ? '正在读取全部账号邀请码…' : '正在补齐未获取账号的邀请码…');
+  try {
+    const r = await api('/admin/invites/refresh?force=' + (force ? 'true' : 'false'), { method: 'POST' });
+    _inviteRows = r.items || [];
+    renderInviteTable();
+    toast(t('✓ 已刷新邀请码'), 'ok');
+    loadPool();
+  } catch (e) {
+    toast('✗ ' + t(e.message), 'bad');
+    renderInviteTable();
+  } finally {
+    if (b1) b1.disabled = false;
+    if (b2) b2.disabled = false;
+  }
+}
+
+function refreshMissingInvites(){
+  return _runBatchInviteRefresh(false);
+}
+
+function forceRefreshAllInvites(){
+  if (!confirm(t('确定要强制向 muse.ai 重新请求全部账号的邀请码吗？已有缓存的账号也会重新请求。'))) return;
+  return _runBatchInviteRefresh(true);
+}
+
+async function fetchOneInvite(aid, force = false, btn = null){
+  if (btn) btn.disabled = true;
+  try {
+    const url = '/admin/accounts/' + encodeURIComponent(aid) + '/invite?force=' + (force ? 'true' : 'false');
+    const r = await api(url, { method: 'POST' });
+    const inv = r.invite || {};
+    const idx = _inviteRows.findIndex(x => x.id === aid);
+    const updated = {
+      id: aid,
+      label: r.label || aid,
+      enabled: r.enabled !== false,
+      invite_state: inv.invite_state || null,
+      code: inv.code || null,
+      uses_remaining: inv.uses_remaining ?? null,
+      max_uses: inv.max_uses ?? null,
+      has_redeemed_invite_code: inv.has_redeemed_invite_code ?? null,
+      invite_link: inv.invite_link || 'https://muse.ai/join',
+      checked_at: inv.checked_at || null,
+      error: null,
+    };
+    if (idx >= 0) _inviteRows[idx] = updated; else _inviteRows.push(updated);
+    renderInviteTable();
+    toast(t(r.cached ? '✓ 已刷新邀请码' : '✓ 已获取邀请码'), 'ok');
+    if (!r.cached) loadPool();
+  } catch (e) {
+    const idx = _inviteRows.findIndex(x => x.id === aid);
+    if (idx >= 0) _inviteRows[idx].error = e.message;
+    renderInviteTable();
+    toast('✗ ' + t(e.message), 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function copySingleInviteCode(code){
+  _copyRawText(code).then(() => toast(t('✓ 已复制邀请码'), 'ok'));
+}
+
+function copyAvailableInviteCodes(){
+  const codes = _inviteRows.filter(_isInviteRowAvail).map(r => r.code);
+  if (!codes.length) {
+    toast(t('当前没有可用的邀请码'), 'warn');
+    return;
+  }
+  _copyRawText(codes.join('\n')).then(() => toast(t(`✓ 已复制 ${codes.length} 个可用邀请码`), 'ok'));
+}
+
+async function downloadInvites(fmt){
+  const onlyAvail = $('inviteOnlyAvail').checked ? 'true' : 'false';
+  const url = `/admin/invites/export?format=${encodeURIComponent(fmt)}&only_available=${onlyAvail}`;
+  try {
+    toast(t('正在导出文件…'), 'ok');
+    const resp = await fetch(url, { headers: KEY ? { Authorization: 'Bearer ' + KEY } : {} });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const blob = await resp.blob();
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fmt === 'csv' ? 'muse2api-invites.csv' : 'muse2api-invites.txt';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+  } catch (e) {
+    toast('✗ ' + t(e.message), 'bad');
+  }
+}
 
 function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
 

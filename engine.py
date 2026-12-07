@@ -318,6 +318,102 @@ def _open_public_ref_image(url: str):
     raise urllib.error.URLError("参考图重定向次数过多")
 
 
+def _iter_response_cookies(resp) -> list[tuple[str, str, int | None]]:
+    """Extract (name, value, expires) tuples from requests or curl_cffi responses."""
+    raw_cookies = getattr(resp, "cookies", None)
+    if raw_cookies is None:
+        return []
+    jar = getattr(raw_cookies, "jar", None)
+    seq = jar if jar is not None else raw_cookies
+    out: list[tuple[str, str, int | None]] = []
+    for item in seq:
+        if isinstance(item, str):
+            val = raw_cookies.get(item) if hasattr(raw_cookies, "get") else None
+            if val:
+                out.append((item, str(val), None))
+            continue
+        name = getattr(item, "name", None)
+        value = getattr(item, "value", None)
+        if not name or not value:
+            continue
+        exp = getattr(item, "expires", None)
+        try:
+            exp_int = int(float(exp)) if exp is not None else None
+        except (TypeError, ValueError):
+            exp_int = None
+        out.append((str(name), str(value), exp_int))
+    return out
+
+
+_CHROME_FALLBACK_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+)
+
+
+def _http_request_errors() -> tuple[type[BaseException], ...]:
+    import requests
+    errs: list[type[BaseException]] = [requests.RequestException]
+    try:
+        from curl_cffi.requests import exceptions as cffi_exc
+        req_exc = getattr(cffi_exc, "RequestException", None)
+        if isinstance(req_exc, type) and issubclass(req_exc, BaseException):
+            errs.append(req_exc)
+    except ImportError:
+        pass
+    return tuple(errs)
+
+
+def _muse_http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: int,
+    allow_redirects: bool = False,
+    json: dict | None = None,
+    proxies: dict | None = None,
+):
+    """Send direct HTTP request with Chrome TLS/HTTP2 impersonation via curl_cffi.
+
+    Falls back to requests when requests.<method> is monkeypatched in offline tests
+    or if curl_cffi is not installed.
+    """
+    import requests
+    m_lower = method.lower()
+    req_fn = getattr(requests, m_lower)
+    patched = getattr(req_fn, "__module__", "") != "requests.api"
+    if not patched:
+        try:
+            from curl_cffi import requests as cffi_requests
+            kwargs: dict = {
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+                "impersonate": "chrome",
+            }
+            if json is not None:
+                kwargs["json"] = json
+            if proxies:
+                kwargs["proxies"] = proxies
+            return cffi_requests.request(method.upper(), url, **kwargs)
+        except ImportError:
+            pass
+
+    req_headers = dict(headers)
+    req_headers.setdefault("User-Agent", _CHROME_FALLBACK_UA)
+    kwargs = {
+        "headers": req_headers,
+        "timeout": timeout,
+        "allow_redirects": allow_redirects,
+    }
+    if json is not None:
+        kwargs["json"] = json
+    if proxies:
+        kwargs["proxies"] = proxies
+    return req_fn(url, **kwargs)
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -581,12 +677,13 @@ class MuseEngine:
                            wake_vm: bool = True, proxy: dict | None = None) -> dict:
         """直接调用 muse.ai/api/session 续签 hatch_vml (+48h) / hatch_sess (+30d) / hatch_gw (+1y)，
         并按需调用 /api/hatch/vm/wake 唤醒云端工作区 VM。"""
-        import requests
         with request_proxy_context(proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
             cur_cookies = dict(cookies or {})
             cur_exp = dict(expires or {})
             headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
                 "Origin": "https://muse.ai",
                 "Referer": "https://muse.ai/thread/new",
                 "Sec-Fetch-Site": "same-origin",
@@ -595,9 +692,15 @@ class MuseEngine:
                 "Cookie": "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v),
             }
             try:
-                r = requests.get("https://muse.ai/api/session", headers=headers,
-                                 timeout=12, allow_redirects=False, **proxy_options)
-            except requests.RequestException as exc:
+                r = _muse_http_request(
+                    "GET",
+                    "https://muse.ai/api/session",
+                    headers=headers,
+                    timeout=12,
+                    allow_redirects=False,
+                    proxies=proxies,
+                )
+            except _http_request_errors() as exc:
                 # 不回显请求内容：异常可能包含带凭据的代理 URL。
                 if proxy:
                     raise MuseProxyError(
@@ -621,13 +724,12 @@ class MuseEngine:
             # A genuine session answer may rotate credentials even when no workspace is
             # assigned. Harvest Set-Cookie before evaluating the workspace status.
             rotated = False
-            for c in r.cookies:
-                if c.value:
-                    if cur_cookies.get(c.name) != c.value:
-                        rotated = True
-                    cur_cookies[c.name] = c.value
-                if c.expires:
-                    cur_exp[c.name] = int(float(c.expires))
+            for cname, cval, cexp in _iter_response_cookies(r):
+                if cur_cookies.get(cname) != cval:
+                    rotated = True
+                cur_cookies[cname] = cval
+                if cexp is not None:
+                    cur_exp[cname] = cexp
             if sj.get("status") != "assigned":
                 status = sj.get("status")
                 raise MuseSessionUnavailable(
@@ -641,31 +743,43 @@ class MuseEngine:
             if wake_vm and vm_id and vm_state != "DISABLED":
                 try:
                     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
-                    rw = requests.post("https://muse.ai/api/hatch/vm/wake", headers=headers, json={
-                        "vm_id": vm_id,
-                        "retry_count": 0,
-                        "connect_attempt_id": str(uuid.uuid4()),
-                    }, timeout=8, allow_redirects=False, **proxy_options)
+                    rw = _muse_http_request(
+                        "POST",
+                        "https://muse.ai/api/hatch/vm/wake",
+                        headers=headers,
+                        json={
+                            "vm_id": vm_id,
+                            "retry_count": 0,
+                            "connect_attempt_id": str(uuid.uuid4()),
+                        },
+                        timeout=8,
+                        allow_redirects=False,
+                        proxies=proxies,
+                    )
                     if proxy and rw.status_code == 407:
                         raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 唤醒")
                     wake_requested = rw.status_code == 200
-                    for c in rw.cookies:
-                        if c.value:
-                            cur_cookies[c.name] = c.value
-                        if c.expires:
-                            cur_exp[c.name] = int(float(c.expires))
+                    for cname, cval, cexp in _iter_response_cookies(rw):
+                        cur_cookies[cname] = cval
+                        if cexp is not None:
+                            cur_exp[cname] = cexp
                     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
                     if wake_requested:
                         # HTTP 200 acknowledges the request; only session state confirms the VM woke.
-                        verify = requests.get("https://muse.ai/api/session", headers=headers,
-                                              timeout=12, allow_redirects=False, **proxy_options)
+                        verify = _muse_http_request(
+                            "GET",
+                            "https://muse.ai/api/session",
+                            headers=headers,
+                            timeout=12,
+                            allow_redirects=False,
+                            proxies=proxies,
+                        )
                         if proxy and verify.status_code == 407:
                             raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 状态确认")
-                        for c in verify.cookies:
-                            if c.value:
-                                cur_cookies[c.name] = c.value
-                            if c.expires:
-                                cur_exp[c.name] = int(float(c.expires))
+                        for cname, cval, cexp in _iter_response_cookies(verify):
+                            cur_cookies[cname] = cval
+                            if cexp is not None:
+                                cur_exp[cname] = cexp
                         if verify.status_code == 200:
                             verified_session = verify.json()
                             if isinstance(verified_session, dict) and verified_session.get("status") == "assigned":
@@ -673,7 +787,7 @@ class MuseEngine:
                                 wake_ok = vm_state == "RUNNING"
                 except MuseProxyError:
                     raise
-                except requests.RequestException as exc:
+                except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
                             f"经账号代理唤醒或确认 VM 失败 ({type(exc).__name__})；未回退直连") from None
@@ -688,6 +802,83 @@ class MuseEngine:
                 "wake_requested": wake_requested,
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
+            }
+
+    @staticmethod
+    def fetch_invite_http(cookies: dict, expires: dict | None = None,
+                          proxy: dict | None = None) -> dict:
+        """Fetch referral invite code and remaining uses from muse.ai/api/hatch/invite."""
+        with request_proxy_context(proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
+            cur_cookies = dict(cookies or {})
+            cur_exp = dict(expires or {})
+            headers = {
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://muse.ai/",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+                "Cookie": "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v),
+            }
+            try:
+                r = _muse_http_request(
+                    "GET",
+                    "https://muse.ai/api/hatch/invite",
+                    headers=headers,
+                    timeout=15,
+                    allow_redirects=False,
+                    proxies=proxies,
+                )
+            except _http_request_errors() as exc:
+                if proxy:
+                    raise MuseProxyError(
+                        f"账号代理请求失败 ({type(exc).__name__})；请检查代理连接或认证，未回退直连") from None
+                raise MuseGenerationError(
+                    f"/api/hatch/invite 网络请求失败 ({type(exc).__name__})；请检查服务器网络/代理后重试") from None
+            if proxy and r.status_code == 407:
+                raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+            if r.status_code == 401:
+                raise MuseAuthError("会话认证失败 (/api/hatch/invite HTTP 401)，请在官网确认登录后重新导入 cookie")
+            if r.status_code != 200:
+                hint = ("访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效"
+                        if r.status_code == 403 else "上游请求未成功，请稍后重试并检查服务器网络")
+                raise MuseGenerationError(f"/api/hatch/invite HTTP {r.status_code}：{hint}")
+            try:
+                data = r.json()
+            except ValueError:
+                raise MuseGenerationError("/api/hatch/invite HTTP 200 返回非 JSON") from None
+            if not isinstance(data, dict):
+                raise MuseGenerationError("/api/hatch/invite HTTP 200 返回格式异常")
+
+            rotated = False
+            for cname, cval, cexp in _iter_response_cookies(r):
+                if cur_cookies.get(cname) != cval:
+                    rotated = True
+                cur_cookies[cname] = cval
+                if cexp is not None:
+                    cur_exp[cname] = cexp
+
+            invite = {
+                "invite_state": data.get("invite_state"),
+                "code": data.get("code"),
+                "invite_link": data.get("invite_link") or "https://muse.ai/join",
+                "max_uses": data.get("max_uses"),
+                "use_count": data.get("use_count"),
+                "uses_remaining": data.get("uses_remaining"),
+                "has_redeemed_invite_code": bool(data.get("has_redeemed_invite_code")),
+                "title": data.get("title"),
+                "subtitle": data.get("subtitle"),
+                "share_text": data.get("share_text"),
+                "reward": data.get("reward"),
+                "checked_at": int(time.time()),
+            }
+            return {
+                "ok": True,
+                "invite": invite,
+                "cookies": cur_cookies,
+                "cookies_exp": cur_exp,
+                "rotated": rotated,
             }
 
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
