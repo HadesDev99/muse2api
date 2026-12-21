@@ -60,8 +60,7 @@ class Client:
         pass
 
 
-def build_cmd(base_url):
-    """admin.html:886"""
+def normalize_root(base_url):
     return re.sub(r"/v1/?$", "", base_url or "http://host:18610").rstrip("/")
 
 
@@ -97,9 +96,9 @@ async def check(source, home, public_base):
         expect(served["config"]["public_base"] == public_base.rstrip("/"),
                "config.public_base must echo the configured value")
 
-        base_arg = build_cmd(served["base_url"])
+        base_arg = normalize_root(served["base_url"])
         expect(bool(base_arg),
-               f"buildCmd() gets an empty --base from {served['base_url']!r}")
+               f"normalize_root() gets an empty root from {served['base_url']!r}")
         print(f"public_base={public_base or '<unset>'} base_url={served['base_url']!r} "
               f"cmd_base={base_arg} cmd_ok=PASS")
     return checks

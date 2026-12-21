@@ -1,0 +1,385 @@
+"""Unit tests for zero-Chromium Noise transport, 7-day quota detection, task pruning, and wireproxy limits."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+HOME = tempfile.TemporaryDirectory(prefix="m2a-noise-test-")
+os.environ.update(
+    MUSE2API_HOME=HOME.name,
+    MUSE2API_PROFILE_ROOT=HOME.name,
+    MUSE2API_KEY="noise-test-key",
+    MUSE2API_AUTO_UPDATE="0",
+)
+
+from config import Config  # noqa: E402
+from engine import (  # noqa: E402
+    MuseAuthError,
+    MuseEngine,
+    MuseGenerationError,
+    MuseModelRefusalError,
+    MuseProxyError,
+    MuseQuotaExhaustedError,
+    MuseServiceBusyError,
+)
+import noise_client as nc  # noqa: E402
+from proxy_pool import ProxyPoolManager  # noqa: E402
+from store import Store  # noqa: E402
+
+
+class _MockNoiseResponder:
+    """Reference Noise_XX_25519_AESGCM_SHA256 responder to verify initiator crypto."""
+
+    def __init__(self):
+        proto = b"Noise_XX_25519_AESGCM_SHA256"
+        h = proto + b"\x00" * (32 - len(proto))
+        self.ck = h
+        self.h = hashlib.sha256(h).digest()
+        self.cs = nc.CipherState(None)
+        self.s_priv, self.s_pub = nc.x25519_keypair()
+        self.e_priv = self.e_pub = None
+        self.re = self.rs = None
+
+    def _mix_hash(self, data: bytes):
+        self.h = hashlib.sha256(self.h + data).digest()
+
+    def _mix_key(self, ikm: bytes):
+        self.ck, k = nc._hkdf(self.ck, ikm)
+        self.cs = nc.CipherState(k)
+
+    def _enc(self, pt: bytes) -> bytes:
+        ct = self.cs.encrypt_with_ad(self.h, pt)
+        self._mix_hash(ct)
+        return ct
+
+    def _dec(self, ct: bytes) -> bytes:
+        pt = self.cs.decrypt_with_ad(self.h, ct)
+        self._mix_hash(ct)
+        return pt
+
+    def read_msg1(self, msg: bytes) -> bytes:
+        self.re = msg[:32]
+        self._mix_hash(self.re)
+        return self._dec(msg[32:])
+
+    def write_msg2(self, payload: bytes = b"") -> bytes:
+        self.e_priv, self.e_pub = nc.x25519_keypair()
+        self._mix_hash(self.e_pub)
+        self._mix_key(nc.x25519_dh(self.e_priv, self.re))
+        enc_s = self._enc(self.s_pub)
+        self._mix_key(nc.x25519_dh(self.s_priv, self.re))
+        return self.e_pub + enc_s + self._enc(payload)
+
+    def read_msg3(self, msg: bytes) -> bytes:
+        self.rs = self._dec(msg[:48])
+        self._mix_key(nc.x25519_dh(self.e_priv, self.rs))
+        return self._dec(msg[48:])
+
+    def split(self):
+        k1, k2 = nc._hkdf(self.ck, b"")
+        # Responder receives on k1 and sends on k2.
+        return nc.CipherState(k2), nc.CipherState(k1)
+
+
+class NoiseCryptoAndCodecTests(unittest.TestCase):
+    def test_x25519_and_aes_gcm_roundtrip_and_tamper_rejection(self):
+        if not nc.NOISE_AVAILABLE:
+            self.skipTest("OpenSSL libcrypto unavailable")
+        a_priv, a_pub = nc.x25519_keypair()
+        b_priv, b_pub = nc.x25519_keypair()
+        self.assertEqual(len(a_pub), 32)
+        self.assertEqual(nc.x25519_dh(a_priv, b_pub), nc.x25519_dh(b_priv, a_pub))
+
+        key = os.urandom(32)
+        nonce = b"\x00\x00\x00\x00" + (7).to_bytes(8, "big")
+        ct = nc.aes_gcm_encrypt(key, nonce, b"ad-header", b"hello noise")
+        self.assertEqual(nc.aes_gcm_decrypt(key, nonce, b"ad-header", ct), b"hello noise")
+        with self.assertRaises(ValueError):
+            nc.aes_gcm_decrypt(key, nonce, b"wrong-ad", ct)
+        tampered = bytearray(ct)
+        tampered[-1] ^= 0x01
+        with self.assertRaises(ValueError):
+            nc.aes_gcm_decrypt(key, nonce, b"ad-header", bytes(tampered))
+
+    def test_noise_xx_full_handshake_and_transport_ciphers(self):
+        if not nc.NOISE_AVAILABLE:
+            self.skipTest("OpenSSL libcrypto unavailable")
+        client = nc.NoiseXX()
+        server = _MockNoiseResponder()
+
+        m1 = client.write_msg1(nc._pb_bytes(1, b"x" * 32))
+        self.assertEqual(server.read_msg1(m1), nc._pb_bytes(1, b"x" * 32))
+
+        m2 = server.write_msg2(b"server-meta")
+        self.assertEqual(client.read_msg2(m2), b"server-meta")
+        self.assertEqual(client.rs, server.s_pub)
+
+        m3 = client.write_msg3(b"")
+        self.assertEqual(server.read_msg3(m3), b"")
+        self.assertEqual(server.rs, client.s_pub)
+
+        c_send, c_recv = client.split()
+        s_send, s_recv = server.split()
+        for i in range(5):
+            msg = f"ping-{i}".encode()
+            self.assertEqual(s_recv.decrypt_with_ad(b"", c_send.encrypt_with_ad(b"", msg)), msg)
+            reply = f"pong-{i}".encode()
+            self.assertEqual(c_recv.decrypt_with_ad(b"", s_send.encrypt_with_ad(b"", reply)), reply)
+
+    def test_protobuf_chunking_and_response_decoding(self):
+        big_body = b"A" * 140_000
+        req = nc.encode_http_request(9, "POST", "/fs/write", [("Content-Type", "application/json")], body=big_body)
+        frames = nc.encode_transport_frames(req)
+        self.assertEqual(len(frames), 3)
+
+        app_resp = (
+            nc._pb_varint(1, 200)
+            + nc._pb_bytes(2, nc._pb_bytes(1, b"Content-Type") + nc._pb_bytes(2, b"image/webp"))
+            + nc._pb_bytes(3, b"WEBPBYTES")
+            + nc._pb_varint(4, 1)
+        )
+        svc_resp = nc._pb_bytes(1, nc._pb_varint(1, 42) + nc._pb_bytes(3, app_resp))
+        dec = nc.decode_service_response(svc_resp)
+        self.assertEqual(dec["stream_id"], 42)
+        self.assertEqual(dec["kind"], "response")
+        self.assertEqual(dec["response"]["status"], 200)
+        self.assertEqual(dec["response"]["headers"], [("Content-Type", "image/webp")])
+        self.assertEqual(dec["response"]["body"], b"WEBPBYTES")
+        self.assertTrue(dec["response"]["end_body"])
+
+        bc_resp = nc._pb_bytes(1, nc._pb_varint(1, 42) + nc._pb_bytes(4, nc._pb_bytes(1, b"PART2") + nc._pb_varint(2, 1)))
+        dec_bc = nc.decode_service_response(bc_resp)
+        self.assertEqual(dec_bc["kind"], "body_chunk")
+        self.assertEqual(dec_bc["body_chunk"]["data"], b"PART2")
+        self.assertTrue(dec_bc["body_chunk"]["end_body"])
+
+    def test_extract_presentation_candidates_strict_types_and_full_res(self):
+        events = [
+            {
+                "event_name": "delta.presentation",
+                "payload": {
+                    "data": {
+                        "images": [
+                            {
+                                "path": "sandbox://workspace/imagine_media/out_2k.webp",
+                                "mime": "image/webp",
+                                "width": 2048,
+                                "height": 1152,
+                                "variants": {"thumbnail": "sandbox://workspace/imagine_media/out_thumb.webp"},
+                            },
+                            {
+                                "path": "sandbox://workspace/user/media_library/uploaded_ref.png",
+                                "mime": "image/png",
+                            },
+                        ],
+                        "videos": [
+                            {
+                                "path": "sandbox://workspace/imagine_media/clip.mp4",
+                                "poster": "sandbox://workspace/imagine_media/clip_poster.jpg",
+                                "mime": "video/mp4",
+                                "width": 1280,
+                                "height": 720,
+                            }
+                        ],
+                    }
+                },
+            }
+        ]
+        imgs = nc._extract_presentation_candidates(events, "image")
+        self.assertEqual([c["path"] for c in imgs], ["workspace/imagine_media/out_2k.webp"])
+        self.assertEqual((imgs[0]["w"], imgs[0]["h"]), (2048, 1152))
+
+        vids = nc._extract_presentation_candidates(events, "video")
+        self.assertEqual([c["path"] for c in vids], ["workspace/imagine_media/clip.mp4"])
+
+        poster_only = [
+            {
+                "event_name": "delta.presentation",
+                "payload": {"data": {"images": [{"path": "sandbox://workspace/imagine_media/only_img.webp"}]}},
+            }
+        ]
+        self.assertEqual(nc._extract_presentation_candidates(poster_only, "video"), [])
+
+
+class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="m2a-eng-test-")
+        self.cfg = Config(base_dir=self.tmp.name, profile_root=self.tmp.name)
+        self.cfg.transport = "auto"
+        self.engine = MuseEngine(self.cfg)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_should_use_noise_gates(self):
+        if not nc.NOISE_AVAILABLE:
+            self.skipTest("OpenSSL libcrypto unavailable")
+        self.assertTrue(self.engine._should_use_noise({"hatch_sess": "abc"}))
+        self.assertFalse(self.engine._should_use_noise({}))
+        self.cfg.transport = "browser"
+        self.assertFalse(self.engine._should_use_noise({"hatch_sess": "abc"}))
+        self.cfg.transport = "auto"
+        with patch.object(self.engine, "ensure_page"):
+            self.assertFalse(self.engine._should_use_noise({"hatch_sess": "abc"}))
+
+    def test_generate_auto_fallback_only_on_protocol_error(self):
+        if not nc.NOISE_AVAILABLE:
+            self.skipTest("OpenSSL libcrypto unavailable")
+        # Protocol fallback error triggers browser path in auto mode.
+        with patch("engine.NoiseClient") as mock_nc, \
+                patch.object(self.engine, "_should_use_noise", return_value=True), \
+                patch.object(self.engine, "start") as mock_start, \
+                patch.object(self.engine, "ensure_page") as mock_ep, \
+                patch.object(self.engine, "reset_thread"), \
+                patch.object(self.engine, "_scroll_bottom"), \
+                patch.object(self.engine, "_clear_attachments"), \
+                patch.object(self.engine, "_generate_attached", return_value={"filename": "fb.png", "via": "blob"}):
+            mock_nc.return_value.generate.side_effect = nc.NoiseFallbackError("ws handshake failed")
+            res = self.engine.generate({"hatch_sess": "tok"}, "a cat", expect="image", timeout=60)
+            self.assertEqual(res["filename"], "fb.png")
+            mock_start.assert_called_once()
+            mock_ep.assert_called_once()
+
+        # Domain errors must NEVER trigger Chromium fallback.
+        for domain_err in (
+            MuseAuthError("401"),
+            MuseProxyError("407"),
+            MuseQuotaExhaustedError("quota"),
+            MuseModelRefusalError("refused"),
+            MuseServiceBusyError("503"),
+        ):
+            with patch("engine.NoiseClient") as mock_nc, \
+                    patch.object(self.engine, "start") as mock_start:
+                mock_nc.return_value.generate.side_effect = domain_err
+                with self.assertRaises(type(domain_err)):
+                    self.engine.generate({"hatch_sess": "tok"}, "a cat", expect="image", timeout=60)
+                mock_start.assert_not_called()
+
+        # transport="noise" never falls back to Chromium.
+        self.cfg.transport = "noise"
+        with patch("engine.NoiseClient") as mock_nc, patch.object(self.engine, "start") as mock_start:
+            mock_nc.return_value.generate.side_effect = nc.NoiseFallbackError("ws down")
+            with self.assertRaises(MuseGenerationError):
+                self.engine.generate({"hatch_sess": "tok"}, "a cat", expect="image", timeout=60)
+            mock_start.assert_not_called()
+
+    def test_7_day_rolling_video_quota_regex(self):
+        for txt in (
+            "这条仍未生成成功：近 7 天的视频额度已达上限，暂无可播放文件，整条 5 秒镜头缺失。",
+            "Your video limit for the last 7 days has been reached.",
+            "7-day video quota exhausted.",
+            "本周视频额度已用完，请等待恢复。",
+        ):
+            self.assertTrue(MuseEngine._media_quota_exhausted(txt), f"missed: {txt}")
+            self.assertFalse(MuseEngine._media_status_pending(txt), f"pending false positive: {txt}")
+        self.assertFalse(MuseEngine._media_quota_exhausted("近 7 天内已成功生成 3 条视频。"))
+        self.assertTrue(MuseEngine._media_status_pending(
+            "已按你刚上传的这张图作为第一帧，开始生成了：16:9 横屏、5 秒。生成完成后我会直接把成品视频发到这里。"
+        ))
+
+
+class StorePruneAndWireproxyEnvTests(unittest.TestCase):
+    def test_store_prunes_old_finished_tasks_keeps_active_and_writes_compact(self):
+        with tempfile.TemporaryDirectory(prefix="m2a-store-prune-") as td:
+            cfg = Config(base_dir=td, profile_root=td)
+            cfg.max_tasks = 50
+            seed = {}
+            for i in range(70):
+                seed[f"done_{i}"] = {
+                    "id": f"done_{i}", "kind": "image", "prompt": "p",
+                    "status": "completed", "created_at": 1000 + i, "updated_at": 1000 + i,
+                }
+            seed["active_q"] = {
+                "id": "active_q", "kind": "video", "prompt": "q",
+                "status": "queued", "created_at": 10, "updated_at": 10,
+            }
+            seed["active_p"] = {
+                "id": "active_p", "kind": "video", "prompt": "p",
+                "status": "processing", "created_at": 11, "updated_at": 11,
+            }
+            os.makedirs(cfg.data_dir, exist_ok=True)
+            with open(cfg.tasks_file, "w", encoding="utf-8") as f:
+                json.dump(seed, f, indent=1)
+
+            st = Store(cfg)
+            self.assertEqual(len(st.tasks), 52)
+            self.assertIn("active_q", st.tasks)
+            self.assertIn("active_p", st.tasks)
+            self.assertIn("done_69", st.tasks)
+            self.assertNotIn("done_0", st.tasks)
+            self.assertTrue(Path(st._db_path).is_file())
+            # Reload from SQLite WAL without touching tasks.json
+            os.unlink(cfg.tasks_file)
+            st2 = Store(cfg)
+            self.assertEqual(len(st2.tasks), 52)
+            self.assertIn("active_q", st2.tasks)
+            self.assertIn("done_69", st2.tasks)
+
+    def test_wireproxy_spawns_with_gomemlimit(self):
+        with tempfile.TemporaryDirectory(prefix="m2a-wp-env-") as td:
+            cfg = Config(base_dir=td, profile_root=td)
+            cfg.ensure_dirs()
+            mgr = ProxyPoolManager(cfg)
+            entry = {
+                "id": "wg_envtest", "kind": "wireguard", "name": "t",
+                "server": "http://127.0.0.1:18819", "local_port": 18819, "enabled": True,
+            }
+            mgr.entries = [entry]
+            Path(mgr._wg_file("wg_envtest")).write_text("[Interface]\n", encoding="utf-8")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 99999
+            fake_proc.poll.return_value = None
+            with patch.object(mgr, "wireproxy_available", return_value=True), \
+                    patch("proxy_pool.subprocess.Popen", return_value=fake_proc) as popen_mock, \
+                    patch("proxy_pool.socket.create_connection") as sock_mock:
+                sock_mock.return_value.__enter__.return_value = MagicMock()
+                mgr.start_entry("wg_envtest")
+                env_passed = popen_mock.call_args.kwargs["env"]
+                self.assertEqual(env_passed["GOMAXPROCS"], "1")
+                self.assertEqual(env_passed["GOMEMLIMIT"], "10MiB")
+                self.assertEqual(env_passed["GOGC"], "20")
+            mgr.stop_all()
+
+    def test_warm_connection_pool_and_session_seed(self):
+        nc.invalidate_token_cache()
+        nc.seed_session_vm("acc_seed", {"server": "http://127.0.0.1:18801"}, "vm-123")
+        with nc._TOKEN_CACHE_LOCK:
+            cached = nc._TOKEN_CACHE.get(("acc_seed", "http://127.0.0.1:18801"))
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["vm_id"], "vm-123")
+
+        fake_ws = MagicMock()
+        nc._checkin_warm_conn(("acc_seed", "http://127.0.0.1:18801"), {
+            "ws": fake_ws, "relay": None, "send_cs": object(), "recv_cs": object(), "stream_id": 5, "vm_id": "vm-123",
+        })
+        self.assertEqual(nc.warm_pool_count(), 1)
+        got = nc._checkout_warm_conn(("acc_seed", "http://127.0.0.1:18801"))
+        self.assertIsNotNone(got)
+        self.assertIs(got["ws"], fake_ws)
+        self.assertEqual(nc.warm_pool_count(), 0)
+        nc.invalidate_token_cache("acc_seed")
+
+    def test_extract_done_text_from_transcript(self):
+        pl = {
+            "transcript": {
+                "messages": [{
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "HELLO "}, {"type": "text", "text": "PUSH"}],
+                }]
+            }
+        }
+        self.assertEqual(nc.NoiseClient._extract_done_text(pl), "HELLO PUSH")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

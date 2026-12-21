@@ -1,17 +1,17 @@
 {
-  "version": "1.6.14",
-  "updated_at": "2026-11-24",
+  "version": "2.0.0",
+  "updated_at": "2026-12-21",
   "repo": "https://github.com/HadesDev99/muse2api",
   "highlights": [
-    "1.6.14：muse.ai 过载时视频更快出结果。muse.ai 过载时，一次失败的视频要等 6~7 分钟才会说“503”，再换号重试又是一轮。现在只要最近 20 分钟内出现过过载回复，新的视频任务会同时在 2 个空闲账号上生成，先出片者为准，另一路立即取消（不记为账号异常、不再重试）。",
-    "muse.ai 正常时行为不变（单账号）；图片任务、指定账号的任务不并行。代价：过载期间每个视频消耗 2 个账号的额度。可用 MUSE2API_VIDEO_HEDGE=0 关闭，MUSE2API_VIDEO_HEDGE_WINDOW 调整时长。服务重启后会从最近的任务记录恢复并行状态。无需升级浏览器插件。"
+    "2.0.0：新增 Rust Tokio Noise 异步工作进程（muse-noise-worker）与零 Chromium 直连 Noise 协议通道，内存占用降低约 88%，支持 1000+ 并发；账号池与任务存储升级 SQLite WAL 及 O(1)/O(log N) 索引调度（支持十万级账号）；内置 WireGuard（wireproxy）与 HTTP/SOCKS5 代理池及 1:1 自动分配；新增 Anthropic /v1/messages 接口、网页引导登录、批量自动导入、新版侧边栏多语言后台并移除冗余的旧版取 Cookie 扩展与脚本；完成多项安全加固（恒定时间鉴权、安全媒体响应头、127.0.0.1 默认监听、Rust 进程崩溃自动拉起）。",
+    "1.6.17：适配 Muse Video 2 与 Muse Image 2，单段视频支持 4 到 30 秒（720P / 24fps / 原生音画同步），新增 muse-video-2.0 / muse-image-2.0，补全 6 种画幅、@Image1/@Video1/@Audio1 标签、video_mode（edit / extend）以及 24h 滚动视频冷却调度与 One-Tap 静默续签。"
   ],
   "highlights_en": [
-    "1.6.14: faster videos while muse.ai is overloaded. A failed video turn takes 6-7 minutes before muse.ai reports the 503, and the retry is another full round. For 20 minutes after any overload reply, new video tasks now run on two idle accounts at once; the first finished video wins and the other attempt is cancelled at once (not booked as an account fault, not retried).",
-    "Nothing changes while muse.ai is healthy (one account); image tasks and tasks pinned to an account never run in parallel. Cost: during an overload each video uses two accounts' allowance. MUSE2API_VIDEO_HEDGE=0 turns it off, MUSE2API_VIDEO_HEDGE_WINDOW sets the duration. After a restart the state is restored from recent task records. No extension upgrade is needed."
+    "2.0.0: introduces the Rust Tokio Noise worker sidecar (muse-noise-worker) and direct zero-Chromium Noise transport, cutting container RAM by ~88% and scaling to 1000+ concurrent requests; upgrades persistence to SQLite WAL with O(1)/O(log N) indexed account scheduling (100k+ scale); adds a built-in WireGuard (wireproxy) and HTTP/SOCKS5 proxy pool with 1:1 auto-assign; adds Anthropic /v1/messages, guided web login, batch auto-import, modular VI/EN/ZH sidebar admin UI (removing redundant legacy cookie extension and CLI helper scripts), and security hardening (constant-time auth, safe inline media CSP headers, loopback Docker default, Rust worker auto-restart).",
+    "1.6.17: supports Muse Video 2 and Muse Image 2 (4 to 30s clips, 720p, 24fps, native audio) with muse-video-2.0 and muse-image-2.0, all six video aspect ratios, @Image1/@Video1/@Audio1 tags, video_mode (edit and extend), 24h rolling video quota cooldown, and One-Tap silent renewal."
   ],
   "highlights_vi": [
-    "1.6.14: tạo video nhanh hơn khi muse.ai quá tải. Khi muse.ai quá tải, một lượt video lỗi phải chờ 6-7 phút mới báo 503 rồi mới đổi tài khoản thử lại. Hiện tại trong vòng 20 phút sau khi gặp phản hồi quá tải, tác vụ video mới sẽ chạy song song trên 2 tài khoản rảnh; bên nào xong trước sẽ lấy kết quả và hủy ngay luồng còn lại (không tính lỗi tài khoản, không thử lại).",
-    "Khi muse.ai hoạt động bình thường thì không có gì thay đổi (chạy 1 tài khoản); tác vụ ảnh và tác vụ chỉ định tài khoản không chạy song song. Lưu ý: trong lúc quá tải mỗi video sẽ tiêu tốn hạn mức của 2 tài khoản. Có thể tắt bằng MUSE2API_VIDEO_HEDGE=0 hoặc chỉnh thời lượng bằng MUSE2API_VIDEO_HEDGE_WINDOW. Sau khi khởi động lại dịch vụ, trạng thái sẽ được khôi phục từ lịch sử tác vụ gần nhất. Không cần nâng cấp tiện ích trình duyệt."
+    "2.0.0: ra mắt Rust Tokio Noise Worker (muse-noise-worker) và kênh giao thức Noise trực tiếp không cần Chromium cho luồng chạy chính, giảm ~88% RAM container và chịu tải 1000+ kết nối đồng thời; nâng cấp lưu trữ sang SQLite WAL kèm bộ lập lịch chỉ mục O(1)/O(log N) cho hàng trăm nghìn tài khoản; tích hợp sẵn kho proxy WireGuard (wireproxy) và HTTP/SOCKS5 có gán tự động 1:1; hỗ trợ Anthropic /v1/messages, đăng nhập trực tiếp trên web, nhập tự động hàng loạt, giao diện quản trị mới (Việt / Anh / Trung, gỡ bỏ tab và công cụ lấy cookie cũ dư thừa) cùng loạt vá bảo mật (so khớp key thời gian hằng số, header CSP an toàn cho media, mặc định nghe 127.0.0.1 trong Docker, tự khởi động lại Rust worker khi lỗi).",
+    "1.6.17: hỗ trợ Muse Video 2 và Muse Image 2 (clip 4 đến 30 giây, 720p, 24fps, âm thanh đồng bộ), thêm model muse-video-2.0 và muse-image-2.0, đủ 6 tỉ lệ khung hình, thẻ @Image1/@Video1/@Audio1, chế độ video_mode (edit và extend), cơ chế tạm nghỉ 24 giờ cho video và tự gia hạn ngầm One-Tap."
   ]
 }

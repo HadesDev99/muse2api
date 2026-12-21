@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   muse2api:
     build: .
@@ -8,18 +6,31 @@ services:
     init: true
     restart: always
     ports:
-      - "18610:18610"
+      # Mặc định chỉ nghe trên 127.0.0.1 để bảo mật trên VPS (đứng sau Nginx/Caddy).
+      # Đổi thành "18610:18610" nếu muốn truy cập trực tiếp từ mạng ngoài / LAN.
+      - "127.0.0.1:18610:18610"
+      # Cổng local cho WireGuard proxy pool tích hợp (wireproxy)
+      - "127.0.0.1:18801-18820:18801-18820"
     environment:
       # Khóa xác thực trang quản trị & API (đọc từ .env hoặc môi trường host, để trống sẽ tự sinh)
       - MUSE2API_KEY=${MUSE2API_KEY:-}
       # URL gốc công khai của dịch vụ, ví dụ https://your-domain.com (để trống trang quản trị tự nhận diện)
-      - MUSE2API_PUBLIC_BASE=
+      - MUSE2API_PUBLIC_BASE=${MUSE2API_PUBLIC_BASE:-}
       # Giới hạn thời gian xử lý (giây)
-      - MUSE2API_IMAGE_TIMEOUT=240
-      - MUSE2API_VIDEO_TIMEOUT=600
-      - MUSE2API_CHAT_TIMEOUT=300
-      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-16}
+      - MUSE2API_IMAGE_TIMEOUT=${MUSE2API_IMAGE_TIMEOUT:-240}
+      - MUSE2API_VIDEO_TIMEOUT=${MUSE2API_VIDEO_TIMEOUT:-600}
+      - MUSE2API_CHAT_TIMEOUT=${MUSE2API_CHAT_TIMEOUT:-300}
+      - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-1000}
+      - MUSE2API_TRANSPORT=${MUSE2API_TRANSPORT:-auto}
+      - MUSE2API_VIDEO_HEDGE=${MUSE2API_VIDEO_HEDGE:-0}
+      - MUSE2API_MAX_TASKS=${MUSE2API_MAX_TASKS:-2000}
+      - MUSE2API_MEDIA_RETENTION_DAYS=${MUSE2API_MEDIA_RETENTION_DAYS:-3}
+      - MUSE2API_DB_PATH=${MUSE2API_DB_PATH:-}
+      - MUSE2API_MANAGED_DEPLOYMENT=1
+      - MALLOC_ARENA_MAX=2
+      - MUSE2API_WG_PORT_START=${MUSE2API_WG_PORT_START:-18801}
+      - MUSE2API_WG_PORT_END=${MUSE2API_WG_PORT_END:-18820}
     volumes:
-      # Lưu trữ bền vững cấu hình tài khoản, lịch sử tác vụ và tệp media
+      # Lưu trữ bền vững SQLite DB, cấu hình proxy, lịch sử tác vụ và tệp media
       - ./data:/app/data
-    shm_size: '4gb' # Đảm bảo Chromium mở nhiều tab không bị sập do tràn /dev/shm
+    shm_size: '4gb' # Đảm bảo Chromium (khi dùng dự phòng / đăng nhập) không tràn /dev/shm

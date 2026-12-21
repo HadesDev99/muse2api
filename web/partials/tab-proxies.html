@@ -1,0 +1,129 @@
+  <!-- ==================== 代理池 ==================== -->
+  <section class="tab" id="tab-proxies">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+      </div>
+      <div>
+        <h1>代理池</h1>
+        <p class="page-sub">内置 WireGuard 隧道与 HTTP/SOCKS5 代理池，支持测速、宿主机共用及 1:1 绑定账号。</p>
+      </div>
+    </div>
+
+    <div class="stats stats-4">
+      <div class="stat b">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">代理总数</div><div class="v" id="pxTotal">0</div></div>
+      </div>
+      <div class="stat g">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">可用代理</div><div class="v" id="pxHealthy">0</div></div>
+      </div>
+      <div class="stat p">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">WireGuard 隧道</div><div class="v" id="pxWg">0</div></div>
+      </div>
+      <div class="stat y">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">已绑定账号</div><div class="v" id="pxBound">0</div></div>
+      </div>
+    </div>
+
+    <div class="card cookie-shell collapsible-card is-collapsed" id="addProxyCard">
+      <div class="subtabs-bar">
+        <div class="subtabs" role="tablist" aria-label="添加代理方式">
+          <button type="button" class="subtab active" role="tab" aria-selected="true" data-pxopt="wg" onclick="setProxyAddTab('wg')">
+            <span>🛡️ WireGuard (.conf)</span>
+          </button>
+          <button type="button" class="subtab" role="tab" aria-selected="false" data-pxopt="url" onclick="setProxyAddTab('url')">
+            <span>🌐 HTTP / SOCKS5</span>
+          </button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="badge ok" id="wgEngineBadge" style="font-size:11px">● wireproxy 就绪</span>
+          <button type="button" class="ghost mini" onclick="toggleAddProxyCard(false)">收起</button>
+        </div>
+      </div>
+
+      <!-- WireGuard Panel -->
+      <div class="copt-panel active" data-pxpanel="wg" role="tabpanel">
+        <div class="hint" data-i18n="wg-add-hint">
+          上传或粘贴 Proton VPN 等 WireGuard <code>.conf</code> 配置（自动转为纯 IPv4 + <code>1.1.1.1</code> DNS，禁止多隧道共用同一 PrivateKey），
+          启动后同时暴露给容器内账号及宿主机（<code>http://127.0.0.1:18801-18820</code>）。
+        </div>
+        <div class="file-pick-row">
+          <input type="file" id="wgFileInput" class="sr-only" multiple accept=".conf,.txt" onchange="onWgFilesSelected()">
+          <label for="wgFileInput" class="btnlike ghostlike file-pick-btn">📁 选择 .conf 文件</label>
+          <span class="hint" id="wgFileNote" style="margin:0">可一次多选多个 .conf 文件批量导入</span>
+        </div>
+        <div class="add-acc-grid">
+          <div class="add-acc-cookie">
+            <label for="wgConfigText">粘贴 WireGuard .conf 内容（单条导入用）</label>
+            <textarea id="wgConfigText" rows="5" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 1.2.3.4:51820"></textarea>
+          </div>
+          <div class="add-acc-side">
+            <div>
+              <label for="wgConfigName">节点名称（可留空自动识别）</label>
+              <input type="text" id="wgConfigName" placeholder="例如 us-wg-1">
+            </div>
+            <div class="add-acc-actions">
+              <button type="button" class="primary-lg" id="btnAddWg" onclick="addWgProxies()">🚀 导入并启动隧道</button>
+              <button type="button" class="ghost" onclick="$('wgConfigText').value='';$('wgConfigName').value='';">清空</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- HTTP / SOCKS5 Panel -->
+      <div class="copt-panel" data-pxpanel="url" role="tabpanel">
+        <div class="hint" data-i18n="url-add-hint">
+          支持单条或批量导入 HTTP / SOCKS5 / SOCKS5h 代理，每行一条：<code>名称 | http://user:pass@host:port</code>（名称可省略）。
+        </div>
+        <div class="add-acc-grid">
+          <div class="add-acc-cookie">
+            <label for="pxBatchUrl">代理链接列表</label>
+            <textarea id="pxBatchUrl" rows="4" placeholder="http://127.0.0.1:7890&#10;us-home | socks5://user:pass@1.2.3.4:1080"></textarea>
+          </div>
+          <div class="add-acc-side">
+            <div>
+              <label for="pxSingleName">代理名称（单条未带名称时使用）</label>
+              <input type="text" id="pxSingleName" placeholder="例如 proxy-us-1">
+            </div>
+            <div class="add-acc-actions">
+              <button type="button" class="primary-lg" onclick="addHttpProxies()">导入代理</button>
+              <button type="button" class="ghost" onclick="$('pxBatchUrl').value='';$('pxSingleName').value='';">清空</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">代理列表 <span class="tag" id="pxPoolCount">0</span></h3>
+          <span class="hint" id="pxPortRangeHint" data-no-i18n style="margin:0"></span>
+        </div>
+        <div class="card-bar-right">
+          <button type="button" class="secondary mini" id="btnToggleAddProxy" onclick="toggleAddProxyCard()">＋ 添加代理</button>
+          <button type="button" class="ghost mini" id="btnTestAllProxies" onclick="testAllPoolProxies()">🔍 全部测速</button>
+          <button type="button" class="primary mini" id="btnAutoAssignProxies" onclick="autoAssignProxies()">🔗 一键 1:1 自动分配</button>
+          <button type="button" class="ghost mini" onclick="loadProxies()"><span aria-hidden="true">↻</span> <span>刷新</span></button>
+        </div>
+      </div>
+      <div class="tblwrap"><table>
+        <thead><tr>
+          <th>名称</th><th>类型</th><th>代理地址</th><th>出口 IP / 节点 / 延迟</th><th>状态</th><th>绑定账号</th><th data-i18n="col-enabled">启用</th><th>操作</th>
+        </tr></thead>
+        <tbody id="proxyPoolBody"><tr><td colspan="8" class="empty">暂无代理</td></tr></tbody>
+      </table></div>
+    </div>
+  </section>

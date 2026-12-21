@@ -20,7 +20,7 @@ import urllib.request
 from urllib.parse import urlparse
 import uuid
 
-from proxy import HTTPProxyRelay, public_proxy
+from proxy import HTTPProxyRelay, proxy_capacity_error, public_proxy
 
 log = logging.getLogger("muse2api.guided_login")
 
@@ -86,24 +86,28 @@ def allocate_ephemeral_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def is_muse_page_url(url: str) -> bool:
-    """Return True when a page URL belongs to muse.ai."""
+def is_muse_page_url(url: str, host: str = "muse.ai") -> bool:
+    """Return True when a page URL belongs to the target host (default muse.ai)."""
+    target = str(host or "muse.ai").strip().lstrip(".").lower()
     try:
-        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+        parsed_host = (urlparse(str(url or "").strip()).hostname or "").lower()
     except Exception:
         return False
-    return host == "muse.ai" or host.endswith(".muse.ai")
+    return parsed_host == target or parsed_host.endswith("." + target)
 
 
-def extract_muse_cookies(cdp_cookies: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, int], bool]:
-    """Filter CDP Storage.getCookies output down to muse.ai cookies and expiry times."""
+def extract_muse_cookies(
+    cdp_cookies: list[dict[str, Any]], host: str = "muse.ai"
+) -> tuple[dict[str, str], dict[str, int], bool]:
+    """Filter CDP Storage.getCookies output down to target host cookies and expiry times."""
+    target = str(host or "muse.ai").strip().lstrip(".").lower()
     cookies: dict[str, str] = {}
     cookies_exp: dict[str, int] = {}
     for item in cdp_cookies or []:
         if not isinstance(item, dict):
             continue
         domain = str(item.get("domain") or "").strip().lstrip(".").lower()
-        if domain != "muse.ai" and not domain.endswith(".muse.ai"):
+        if domain != target and not domain.endswith("." + target):
             continue
         name = str(item.get("name") or "").strip()
         if not name:
@@ -594,6 +598,15 @@ class GuidedLoginManager:
         if bridge is not None:
             await bridge.handle_client_action(msg)
 
+    async def wait_session(self, session_id: str) -> dict[str, Any] | None:
+        task = self._tasks.get(session_id)
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return self.get_status(session_id)
+
     async def start_session(
         self,
         store: Any,
@@ -604,6 +617,9 @@ class GuidedLoginManager:
         configured_chromium: str = "",
         proxy: dict[str, Any] | None = None,
         save_proxy: bool = False,
+        start_url: str = MUSE_LOGIN_URL,
+        site_host: str = "muse.ai",
+        on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
@@ -632,7 +648,7 @@ class GuidedLoginManager:
             "updated": False,
             "error": None,
             "cancelled": False,
-            "url": MUSE_LOGIN_URL,
+            "url": str(start_url or MUSE_LOGIN_URL),
             "login_url": f"/guided-login/{session_id}?token={access_token}",
             "headless": bool(headless),
             "proxy": public_proxy(proxy),
@@ -649,6 +665,9 @@ class GuidedLoginManager:
                 headless=bool(headless),
                 proxy=proxy,
                 save_proxy=bool(save_proxy and proxy),
+                start_url=str(start_url or MUSE_LOGIN_URL),
+                site_host=str(site_host or "muse.ai"),
+                on_tick=on_tick,
             )
         )
         self._tasks[session_id] = task
@@ -678,6 +697,17 @@ class GuidedLoginManager:
         proxy: dict[str, Any] | None = None,
         save_proxy: bool = False,
     ) -> tuple[dict[str, Any], bool]:
+        if save_proxy and proxy:
+            existing_acc = store.get_account(account_id) if account_id else None
+            prev_server = (existing_acc.get("proxy") or {}).get("server") if existing_acc else None
+            if prev_server != proxy.get("server"):
+                err = proxy_capacity_error(
+                    list(store.accounts),
+                    proxy,
+                    exclude_account_id=account_id or None,
+                )
+                if err:
+                    raise ValueError(err)
         if account_id:
             extra: dict[str, Any] = {}
             if save_proxy and proxy:
@@ -713,6 +743,9 @@ class GuidedLoginManager:
         headless: bool,
         proxy: dict[str, Any] | None = None,
         save_proxy: bool = False,
+        start_url: str = MUSE_LOGIN_URL,
+        site_host: str = "muse.ai",
+        on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         session = self._sessions[session_id]
         profile_dir = tempfile.mkdtemp(prefix="muse2api-guided-")
@@ -748,7 +781,7 @@ class GuidedLoginManager:
                 cmd.extend(["--headless=new", "--disable-gpu"])
                 if is_running_in_docker():
                     cmd.append("--no-sandbox")
-            cmd.append(MUSE_LOGIN_URL)
+            cmd.append(start_url)
 
             proc = subprocess.Popen(
                 cmd,
@@ -842,13 +875,13 @@ class GuidedLoginManager:
                     if len(pages) > 1:
                         non_muse = [
                             p for p in pages
-                            if p.get("url") and not is_muse_page_url(str(p.get("url")))
+                            if p.get("url") and not is_muse_page_url(str(p.get("url")), site_host)
                             and not str(p.get("url")).startswith("about:")
                         ]
                         if non_muse:
                             preferred = non_muse[-1]
                     if preferred is None:
-                        muse_pages = [p for p in pages if is_muse_page_url(str(p.get("url") or ""))]
+                        muse_pages = [p for p in pages if is_muse_page_url(str(p.get("url") or ""), site_host)]
                         preferred = muse_pages[0] if muse_pages else pages[0]
 
                     target_ws = str(preferred["webSocketDebuggerUrl"])
@@ -863,20 +896,25 @@ class GuidedLoginManager:
                         session["url"] = target_url
                         await _push_status()
 
-                on_muse = any(is_muse_page_url(str(p.get("url") or "")) for p in pages)
+                on_muse = any(is_muse_page_url(str(p.get("url") or ""), site_host) for p in pages)
                 if on_muse:
                     res = await asyncio.to_thread(client.call, "Storage.getCookies")
-                    cookies, cookies_exp, ok = extract_muse_cookies(res.get("cookies") or [])
+                    cookies, cookies_exp, ok = extract_muse_cookies(res.get("cookies") or [], site_host)
                     if ok:
                         # Give muse.ai ~2.5s to finish writing companion cookies (hatch_vml, etc.)
                         await asyncio.sleep(2.5)
                         res2 = await asyncio.to_thread(client.call, "Storage.getCookies")
-                        cookies2, cookies_exp2, ok2 = extract_muse_cookies(res2.get("cookies") or [])
+                        cookies2, cookies_exp2, ok2 = extract_muse_cookies(res2.get("cookies") or [], site_host)
                         if ok2:
                             captured_cookies, captured_exp = cookies2, cookies_exp2
                         else:
                             captured_cookies, captured_exp = cookies, cookies_exp
                         break
+                if on_tick is not None and bridge is not None and not session["cancelled"]:
+                    try:
+                        await on_tick(bridge, session)
+                    except Exception as exc:
+                        log.debug("Guided login on_tick ignored transient error: %s", exc)
                 await asyncio.sleep(1.5)
 
             if session["cancelled"]:

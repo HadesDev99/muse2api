@@ -39,10 +39,10 @@ with tempfile.TemporaryDirectory(prefix='muse-proxy-status-') as home:
  assert result['tested_saved_proxy'] is True
  assert stored['proxy']==before['proxy'] and stored['ok']==before['ok']
  if args.probe_only:raise SystemExit(0)
- aid=account();before=copy.deepcopy(app.store.get_account(aid));before_bytes=Path(app.CFG.accounts_file).read_bytes()
+ aid=account();before=copy.deepcopy(app.store.get_account(aid));before_rows=app.store._db.execute("SELECT id, payload FROM accounts ORDER BY seq").fetchall()
  result=test(aid,candidate)
  assert not result['tested_saved_proxy'] and app.store.get_account(aid)==before
- assert Path(app.CFG.accounts_file).read_bytes()==before_bytes
+ assert app.store._db.execute("SELECT id, payload FROM accounts ORDER BY seq").fetchall()==before_rows
  record=save(aid,candidate)
  assert record['proxy_status']['proxy_reachable'] and record['proxy_status']['checked_at']
  assert app.store.get_account(aid)['ok'] is None  # transport proof never marks browser health good
@@ -69,8 +69,9 @@ with tempfile.TemporaryDirectory(prefix='muse-proxy-status-') as home:
  assert aid not in app._PROXY_TEST_RECEIPTS
  print('PASS: retesting same route and repeated saves retain status; remove/delete clear receipts')
  aid=account()
+ failed_candidate={'server':'socks5://127.0.0.1:1083','username':'draft','password':'draft-secret'}
  response.status_code=502
- result=test(aid,candidate);record=save(aid,candidate)
+ result=test(aid,failed_candidate);record=save(aid,failed_candidate)
  assert result['proxy_reachable'] is False and record['proxy_status']['proxy_reachable'] is False
  response.status_code=200
  print('PASS: failed tests remain failed after saving; never manufacture a green result')

@@ -1,0 +1,664 @@
+//! Async Noise_XX_25519_AESGCM_SHA256 WebSocket client over direct, HTTP CONNECT, or SOCKS5 proxy.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use rustls::pki_types::ServerName;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use tokio_socks::tcp::Socks5Stream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{client_async, WebSocketStream};
+use url::Url;
+use uuid::Uuid;
+
+use crate::proto::{
+    decode_service_response, encode_http_request, encode_reset, encode_transport_frames, pb_bytes,
+    pb_parse, ServiceEvent, ServiceEventKind, WireVal,
+};
+
+const NOISE_PARAMS: &str = "Noise_XX_25519_AESGCM_SHA256";
+const CONN_IDLE_TTL: Duration = Duration::from_secs(180);
+const CONN_POOL_MAX: usize = 1024;
+const MAX_NOISE_BUF: usize = 65535;
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProxyConfig {
+    pub server: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct NoiseCreds {
+    pub vm_id: String,
+    pub token: String,
+    #[serde(default)]
+    pub notary_token: String,
+}
+
+pub struct NoiseConn {
+    ws: WebSocketStream<TlsStream<TcpStream>>,
+    noise: snow::TransportState,
+    stream_id: u64,
+    assemblies: HashMap<u64, (usize, HashMap<usize, Vec<u8>>)>,
+    pub reused: bool,
+    last_used: Instant,
+}
+
+pub struct NoisePool {
+    inner: Mutex<HashMap<(String, String), NoiseConn>>,
+    tls: Arc<TlsConnector>,
+}
+
+fn pool_key(account_id: &str, proxy: Option<&ProxyConfig>) -> (String, String) {
+    let proxy_id = match proxy {
+        Some(p) => {
+            let mut hasher = Sha256::new();
+            hasher.update(p.server.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(p.username.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(p.password.as_bytes());
+            format!("{:x}", hasher.finalize())
+        }
+        None => String::new(),
+    };
+    (account_id.to_string(), proxy_id)
+}
+
+impl NoisePool {
+    pub fn new() -> Self {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            tls: Arc::new(TlsConnector::from(Arc::new(cfg))),
+        }
+    }
+
+    pub async fn warm_count(&self) -> usize {
+        let mut g = self.inner.lock().await;
+        let now = Instant::now();
+        g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
+        g.len()
+    }
+
+    pub async fn evict(&self, account_id: &str) {
+        let mut g = self.inner.lock().await;
+        g.retain(|(aid, _), _| aid != account_id);
+    }
+
+    pub async fn checkout(
+        &self,
+        account_id: &str,
+        proxy: Option<&ProxyConfig>,
+        creds: &NoiseCreds,
+        allow_pool: bool,
+    ) -> Result<NoiseConn, String> {
+        let key = pool_key(account_id, proxy);
+        if allow_pool {
+            let mut g = self.inner.lock().await;
+            let now = Instant::now();
+            g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
+            if let Some(mut conn) = g.remove(&key) {
+                conn.reused = true;
+                conn.assemblies.clear();
+                return Ok(conn);
+            }
+        }
+        self.open_fresh(creds, proxy).await
+    }
+
+    pub async fn checkin(&self, account_id: &str, proxy: Option<&ProxyConfig>, mut conn: NoiseConn) {
+        if !conn.assemblies.is_empty() {
+            let _ = conn.ws.close(None).await;
+            return;
+        }
+        conn.last_used = Instant::now();
+        let key = pool_key(account_id, proxy);
+        let mut g = self.inner.lock().await;
+        let now = Instant::now();
+        g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
+        if g.len() >= CONN_POOL_MAX {
+            if let Some(oldest_key) = g
+                .iter()
+                .min_by_key(|(_, c)| c.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest_key);
+            }
+        }
+        g.insert(key, conn);
+    }
+
+    async fn connect_tcp_through_proxy(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<TcpStream, String> {
+        let Some(px) = proxy else {
+            return timeout(Duration::from_secs(20), TcpStream::connect((target_host, target_port)))
+                .await
+                .map_err(|_| "proxy_err: direct TCP connect timed out".to_string())?
+                .map_err(|e| format!("connect failed: {e}"));
+        };
+        let parsed = Url::parse(&px.server).map_err(|e| format!("proxy_err: invalid proxy url: {e}"))?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let phost = parsed
+            .host_str()
+            .ok_or_else(|| "proxy_err: missing proxy host".to_string())?;
+        let pport = parsed.port().unwrap_or(if scheme.starts_with("socks") { 1080 } else { 80 });
+
+        if scheme == "socks5" || scheme == "socks5h" {
+            let stream = if !px.username.is_empty() || !px.password.is_empty() {
+                timeout(
+                    Duration::from_secs(20),
+                    Socks5Stream::connect_with_password(
+                        (phost, pport),
+                        (target_host, target_port),
+                        &px.username,
+                        &px.password,
+                    ),
+                )
+                .await
+                .map_err(|_| "proxy_err: SOCKS5 connect timed out".to_string())?
+                .map_err(|e| format!("proxy_err: SOCKS5 connect failed: {e}"))?
+            } else {
+                timeout(
+                    Duration::from_secs(20),
+                    Socks5Stream::connect((phost, pport), (target_host, target_port)),
+                )
+                .await
+                .map_err(|_| "proxy_err: SOCKS5 connect timed out".to_string())?
+                .map_err(|e| format!("proxy_err: SOCKS5 connect failed: {e}"))?
+            };
+            return Ok(stream.into_inner());
+        }
+
+        // HTTP CONNECT tunnel
+        let mut tcp = timeout(Duration::from_secs(15), TcpStream::connect((phost, pport)))
+            .await
+            .map_err(|_| "proxy_err: HTTP proxy TCP connect timed out".to_string())?
+            .map_err(|e| format!("proxy_err: HTTP proxy connect failed: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+
+        let mut req = format!(
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
+        );
+        if !px.username.is_empty() || !px.password.is_empty() {
+            let cred = format!("{}:{}", px.username, px.password);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+            req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+        }
+        req.push_str("\r\n");
+        timeout(Duration::from_secs(15), tcp.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| "proxy_err: HTTP CONNECT write timed out".to_string())?
+            .map_err(|e| format!("proxy_err: HTTP CONNECT write failed: {e}"))?;
+
+        let mut hdr = Vec::with_capacity(512);
+        let mut b = [0u8; 1];
+        timeout(Duration::from_secs(15), async {
+            while !hdr.ends_with(b"\r\n\r\n") {
+                if hdr.len() > 8192 {
+                    return Err("proxy_err: HTTP CONNECT header too large".to_string());
+                }
+                let n = tcp
+                    .read(&mut b)
+                    .await
+                    .map_err(|e| format!("proxy_err: HTTP CONNECT read failed: {e}"))?;
+                if n == 0 {
+                    return Err("proxy_err: HTTP proxy closed connection".to_string());
+                }
+                hdr.push(b[0]);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "proxy_err: HTTP CONNECT response timed out".to_string())??;
+
+        let first_line = String::from_utf8_lossy(&hdr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !first_line.contains(" 200") {
+            return Err(format!("proxy_err: HTTP CONNECT rejected ({first_line})"));
+        }
+        Ok(tcp)
+    }
+
+    async fn open_fresh(
+        &self,
+        creds: &NoiseCreds,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<NoiseConn, String> {
+        let target_host = "hatch.metaaivm.com";
+        let tcp = self
+            .connect_tcp_through_proxy(target_host, 443, proxy)
+            .await?;
+        let _ = tcp.set_nodelay(true);
+
+        let server_name = ServerName::try_from(target_host)
+            .map_err(|e| format!("tls server name invalid: {e}"))?;
+        let tls_stream = timeout(Duration::from_secs(20), self.tls.connect(server_name, tcp))
+            .await
+            .map_err(|_| "proxy_err: TLS handshake timed out".to_string())?
+            .map_err(|e| format!("tls handshake failed: {e}"))?;
+
+        let mut url = Url::parse("wss://hatch.metaaivm.com/v1/noise").unwrap();
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("vm_id", &creds.vm_id);
+            qp.append_pair("auth_token", &creds.token);
+            if !creds.notary_token.is_empty() {
+                qp.append_pair("notary_token", &creds.notary_token);
+            }
+            qp.append_pair("app_id", "hatch-web");
+            qp.append_pair("app_version", "2");
+            qp.append_pair("request_id", &Uuid::new_v4().to_string());
+        }
+
+        let mut req = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("ws request build failed: {e}"))?;
+        let hdrs = req.headers_mut();
+        hdrs.insert("Origin", "https://muse.ai".parse().unwrap());
+        hdrs.insert(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+                .parse()
+                .unwrap(),
+        );
+        hdrs.insert("Accept-Language", "en-US,en;q=0.9".parse().unwrap());
+
+        let (mut ws, _) = timeout(Duration::from_secs(20), client_async(req, tls_stream))
+            .await
+            .map_err(|_| "ws handshake timed out".to_string())?
+            .map_err(|e| format!("ws handshake failed: {e}"))?;
+
+        // 3-message Noise_XX_25519_AESGCM_SHA256 handshake via snow
+        let builder = snow::Builder::new(NOISE_PARAMS.parse().unwrap());
+        let kp = builder
+            .generate_keypair()
+            .map_err(|e| format!("noise keypair failed: {e}"))?;
+        let mut hs = builder
+            .local_private_key(&kp.private)
+            .build_initiator()
+            .map_err(|e| format!("noise initiator init failed: {e}"))?;
+
+        let mut nonce32 = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut nonce32);
+        let mut msg1_payload = Vec::with_capacity(34);
+        pb_bytes(1, &nonce32, &mut msg1_payload);
+
+        let mut buf = vec![0u8; MAX_NOISE_BUF];
+        let n1 = hs
+            .write_message(&msg1_payload, &mut buf)
+            .map_err(|e| format!("noise msg1 failed: {e}"))?;
+        ws.send(Message::Binary(buf[..n1].to_vec()))
+            .await
+            .map_err(|e| format!("noise send msg1 failed: {e}"))?;
+
+        let msg2 = timeout(Duration::from_secs(20), async {
+            while let Some(item) = ws.next().await {
+                match item {
+                    Ok(Message::Binary(b)) => return Ok(b),
+                    Ok(Message::Text(t)) => return Ok(t.into_bytes()),
+                    Ok(Message::Ping(p)) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Ok(Message::Close(_)) => return Err("ws closed during noise msg2".to_string()),
+                    Err(e) => return Err(format!("ws recv msg2 failed: {e}")),
+                    _ => {}
+                }
+            }
+            Err("ws ended before noise msg2".to_string())
+        })
+        .await
+        .map_err(|_| "noise msg2 timed out".to_string())??;
+
+        let mut p2 = vec![0u8; MAX_NOISE_BUF];
+        hs.read_message(&msg2, &mut p2)
+            .map_err(|e| format!("noise read msg2 failed: {e}"))?;
+
+        let n3 = hs
+            .write_message(&[], &mut buf)
+            .map_err(|e| format!("noise msg3 failed: {e}"))?;
+        ws.send(Message::Binary(buf[..n3].to_vec()))
+            .await
+            .map_err(|e| format!("noise send msg3 failed: {e}"))?;
+
+        let noise = hs
+            .into_transport_mode()
+            .map_err(|e| format!("noise transport transition failed: {e}"))?;
+
+        Ok(NoiseConn {
+            ws,
+            noise,
+            stream_id: 0,
+            assemblies: HashMap::new(),
+            reused: false,
+            last_used: Instant::now(),
+        })
+    }
+}
+
+impl NoiseConn {
+    async fn send_encrypted_frames(&mut self, svc_req: &[u8]) -> Result<(), String> {
+        let frames = encode_transport_frames(svc_req)?;
+        let mut enc_buf = vec![0u8; MAX_NOISE_BUF];
+        for frame in frames {
+            let n = self
+                .noise
+                .write_message(&frame, &mut enc_buf)
+                .map_err(|e| format!("noise encrypt failed: {e}"))?;
+            self.ws
+                .send(Message::Binary(enc_buf[..n].to_vec()))
+                .await
+                .map_err(|e| format!("ws send failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_req(&mut self, verb: &str, path: &str, body: &[u8]) -> Result<u64, String> {
+        self.stream_id += 1;
+        let sid = self.stream_id;
+        let req_id = Uuid::new_v4().to_string();
+        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(4);
+        if verb != "GET" {
+            hdrs.push(("Content-Type", "application/json"));
+        }
+        hdrs.push(("x-request-id", &req_id));
+        hdrs.push(("x-app-id", "hatch-web"));
+        hdrs.push(("Accept-Language", "en-US"));
+        let svc_req = encode_http_request(sid, verb, path, &hdrs, body, true, 0);
+        self.send_encrypted_frames(&svc_req).await?;
+        Ok(sid)
+    }
+
+    pub async fn send_reset(&mut self, stream_id: u64) {
+        let svc_req = encode_reset(stream_id, 0, "done");
+        let _ = self.send_encrypted_frames(&svc_req).await;
+    }
+
+    pub async fn recv_frame(&mut self, wait: Duration) -> Result<ServiceEvent, String> {
+        let mut dec_buf = vec![0u8; MAX_NOISE_BUF];
+        timeout(wait, async {
+            loop {
+                let raw = match self.ws.next().await {
+                    Some(Ok(Message::Binary(b))) => b,
+                    Some(Ok(Message::Text(t))) => t.into_bytes(),
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = self.ws.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err("ws_closed: Noise WebSocket closed".to_string());
+                    }
+                    Some(Err(e)) => return Err(format!("ws_err: {e}")),
+                    _ => continue,
+                };
+                let n = self
+                    .noise
+                    .read_message(&raw, &mut dec_buf)
+                    .map_err(|e| format!("noise decrypt failed: {e}"))?;
+                let pt = &dec_buf[..n];
+                let mut chunk_id = 0u64;
+                let mut chunk_idx = 0usize;
+                let mut total_chunks = 1usize;
+                let mut payload: &[u8] = &[];
+                for (fn_num, val) in pb_parse(pt)? {
+                    match (fn_num, val) {
+                        (1, WireVal::Varint(v)) => chunk_id = v,
+                        (2, WireVal::Varint(v)) => chunk_idx = v as usize,
+                        (3, WireVal::Varint(v)) => total_chunks = v as usize,
+                        (4, WireVal::Bytes(b)) => payload = b,
+                        _ => {}
+                    }
+                }
+                if total_chunks <= 1 {
+                    return decode_service_response(payload);
+                }
+                if chunk_idx >= total_chunks {
+                    continue;
+                }
+                let entry = self
+                    .assemblies
+                    .entry(chunk_id)
+                    .or_insert_with(|| (total_chunks, HashMap::with_capacity(total_chunks)));
+                entry.1.insert(chunk_idx, payload.to_vec());
+                if entry.1.len() == total_chunks {
+                    let (_, parts) = self.assemblies.remove(&chunk_id).unwrap();
+                    let mut full = Vec::new();
+                    for i in 0..total_chunks {
+                        if let Some(p) = parts.get(&i) {
+                            full.extend_from_slice(p);
+                        }
+                    }
+                    return decode_service_response(&full);
+                }
+            }
+        })
+        .await
+        .map_err(|_| "timeout".to_string())?
+    }
+
+    pub async fn request(
+        &mut self,
+        verb: &str,
+        path: &str,
+        body: &[u8],
+        wait: Duration,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let sid = self.send_req(verb, path, body).await?;
+        let deadline = Instant::now() + wait;
+        let mut status = 0u16;
+        let mut headers = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("timeout waiting for {verb} {path}"));
+            }
+            let ev = self.recv_frame(rem).await?;
+            if ev.stream_id != sid {
+                continue;
+            }
+            match ev.kind {
+                ServiceEventKind::Response(r) => {
+                    status = r.status;
+                    headers = r.headers;
+                    if !r.body.is_empty() {
+                        out.extend_from_slice(&r.body);
+                    }
+                    if r.end_body {
+                        return Ok((status, headers, out));
+                    }
+                }
+                ServiceEventKind::BodyChunk(bc) => {
+                    if !bc.data.is_empty() {
+                        out.extend_from_slice(&bc.data);
+                    }
+                    if bc.end_body {
+                        return Ok((status, headers, out));
+                    }
+                }
+                ServiceEventKind::Reset(rst) => {
+                    return Err(format!("stream reset ({}): {}", rst.code, rst.reason));
+                }
+                ServiceEventKind::Unknown => {}
+            }
+        }
+    }
+
+    pub async fn download_to_file(
+        &mut self,
+        path: &str,
+        dest: &Path,
+        wait: Duration,
+    ) -> Result<(u16, HashMap<String, String>, usize, String), String> {
+        let sid = self.send_req("GET", path, &[]).await?;
+        let deadline = Instant::now() + wait;
+        let mut status = 0u16;
+        let mut hdr_map = HashMap::new();
+        let mut hasher = Sha256::new();
+        let mut total = 0usize;
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| format!("create file failed: {e}"))?;
+
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("timeout downloading {path}"));
+            }
+            let ev = self
+                .recv_frame(rem.min(Duration::from_secs(45)))
+                .await?;
+            if ev.stream_id != sid {
+                continue;
+            }
+            match ev.kind {
+                ServiceEventKind::Response(r) => {
+                    status = r.status;
+                    for (k, v) in r.headers {
+                        hdr_map.insert(k.to_ascii_lowercase(), v);
+                    }
+                    if !r.body.is_empty() {
+                        file.write_all(&r.body)
+                            .await
+                            .map_err(|e| format!("write failed: {e}"))?;
+                        hasher.update(&r.body);
+                        total += r.body.len();
+                    }
+                    if r.end_body {
+                        file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                        let hex = format!("{:x}", hasher.finalize());
+                        return Ok((status, hdr_map, total, hex));
+                    }
+                }
+                ServiceEventKind::BodyChunk(bc) => {
+                    if !bc.data.is_empty() {
+                        file.write_all(&bc.data)
+                            .await
+                            .map_err(|e| format!("write failed: {e}"))?;
+                        hasher.update(&bc.data);
+                        total += bc.data.len();
+                    }
+                    if bc.end_body {
+                        file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                        let hex = format!("{:x}", hasher.finalize());
+                        return Ok((status, hdr_map, total, hex));
+                    }
+                }
+                ServiceEventKind::Reset(rst) => {
+                    return Err(format!("download stream reset ({}): {}", rst.code, rst.reason));
+                }
+                ServiceEventKind::Unknown => {}
+            }
+        }
+    }
+
+    pub async fn open_subscribe(
+        &mut self,
+        session_id: &str,
+        wait: Duration,
+    ) -> Result<Option<(u64, String)>, String> {
+        let body = serde_json::json!({ "session_id": session_id }).to_string();
+        let sid = self.send_req("POST", "/chat/subscribe", body.as_bytes()).await?;
+        let deadline = Instant::now() + wait;
+        let mut buf = String::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(None);
+            }
+            let ev = self.recv_frame(rem).await?;
+            if ev.stream_id != sid {
+                continue;
+            }
+            match ev.kind {
+                ServiceEventKind::Response(r) => {
+                    if r.status != 200 {
+                        if !r.end_body {
+                            let d_end = Instant::now() + Duration::from_secs(2);
+                            while Instant::now() < d_end {
+                                if let Ok(dev) = self.recv_frame(Duration::from_secs(1)).await {
+                                    if dev.stream_id == sid {
+                                        match dev.kind {
+                                            ServiceEventKind::BodyChunk(bc) if bc.end_body => break,
+                                            ServiceEventKind::Reset(_) => break,
+                                            _ => {}
+                                        }
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    if !r.body.is_empty() {
+                        buf.push_str(&String::from_utf8_lossy(&r.body));
+                    }
+                    return Ok(Some((sid, buf)));
+                }
+                ServiceEventKind::Reset(_) => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_key_includes_proxy_credentials() {
+        let p1 = ProxyConfig {
+            server: "http://gw.example.com:8080".into(),
+            username: "sess-a".into(),
+            password: "pw1".into(),
+        };
+        let p2 = ProxyConfig {
+            server: "http://gw.example.com:8080".into(),
+            username: "sess-b".into(),
+            password: "pw1".into(),
+        };
+        let p3 = ProxyConfig {
+            server: "http://gw.example.com:8080".into(),
+            username: "sess-a".into(),
+            password: "pw2".into(),
+        };
+        assert_ne!(pool_key("acc1", Some(&p1)), pool_key("acc1", Some(&p2)));
+        assert_ne!(pool_key("acc1", Some(&p1)), pool_key("acc1", Some(&p3)));
+        assert_eq!(pool_key("acc1", Some(&p1)), pool_key("acc1", Some(&p1)));
+        assert_ne!(pool_key("acc1", Some(&p1)), pool_key("acc1", None));
+    }
+}

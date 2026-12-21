@@ -72,52 +72,7 @@ const CJK_RE = /[\u4e00-\u9fff]/;
   }
 }
 
-// 2. Check extension/popup.js syntax, default lang, dictionary parity, and zero CJK in VI translations
-{
-  const popupJs = fs.readFileSync(path.join(ROOT, 'extension/popup.js'), 'utf8');
-  new Function(popupJs);
-
-  const endMarker = popupJs.indexOf('function log(');
-  const ctx = {
-    $: () => ({ addEventListener() {}, value: '' }),
-    localStorage: { getItem: () => null },
-    navigator: { language: 'en-US' },
-  };
-  vm.createContext(ctx);
-  vm.runInContext(
-    popupJs.slice(0, endMarker) +
-      '; this._out = {LANG, I18N_EN, I18N_VI, I18N_EN_HTML, I18N_VI_HTML, I18N_VI_PATTERNS};',
-    ctx,
-  );
-  const { LANG, I18N_EN, I18N_VI, I18N_EN_HTML, I18N_VI_HTML, I18N_VI_PATTERNS } = ctx._out;
-  assert.equal(LANG, 'vi', 'extension/popup.js default LANG must be vi');
-
-  for (const k of Object.keys(I18N_EN)) {
-    assert.ok(Object.prototype.hasOwnProperty.call(I18N_VI, k), `Missing extension I18N_VI key: ${k}`);
-  }
-  for (const k of Object.keys(I18N_EN_HTML)) {
-    assert.ok(Object.prototype.hasOwnProperty.call(I18N_VI_HTML, k), `Missing extension I18N_VI_HTML key: ${k}`);
-  }
-  for (const [k, v] of Object.entries(I18N_VI)) {
-    assert.ok(!CJK_RE.test(v), `CJK leaked into extension I18N_VI[${k}]: ${v}`);
-  }
-  for (const [k, v] of Object.entries(I18N_VI_HTML)) {
-    assert.ok(!CJK_RE.test(v), `CJK leaked into extension I18N_VI_HTML[${k}]`);
-  }
-  for (const [, rep] of I18N_VI_PATTERNS) {
-    assert.ok(!CJK_RE.test(rep), `CJK leaked into extension I18N_VI_PATTERNS: ${rep}`);
-  }
-}
-
-// 3. Check userscript syntax & zero CJK
-{
-  const userJs = fs.readFileSync(path.join(ROOT, 'tools/muse2api_cookie_importer.user.js'), 'utf8');
-  new Function(userJs);
-  assert.ok(!CJK_RE.test(userJs), 'CJK found in tools/muse2api_cookie_importer.user.js');
-  assert.match(userJs, /HadesDev99\/muse2api/);
-}
-
-// 4. Check docs, config, tools, and VI locale files have zero CJK characters (except upstream selector test line in verify_engine_selectors.py)
+// 2. Check docs, config, and tools have zero CJK characters (except upstream selector test line in verify_engine_selectors.py)
 const zeroCjkFiles = [
   '.env.example',
   '.gitignore',
@@ -128,12 +83,7 @@ const zeroCjkFiles = [
   'data/accounts.example.json',
   'deploy/nginx.example.conf',
   'docker-compose.yml',
-  'extension/README.md',
-  'extension/HUONG_DAN_CAI_DAT.txt',
-  'extension/_locales/vi/messages.json',
-  'tools/get_muse_cookie.py',
   'tools/mailtm_otp.py',
-  'login_muse.sh',
 ];
 
 for (const rel of zeroCjkFiles) {

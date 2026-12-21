@@ -29,8 +29,10 @@ class Handler(BaseHTTPRequestHandler):
   elif path=='/admin/accounts':data={'accounts':accounts,'stats':{'total':8,'healthy':8}};kind='application/json'
   elif path=='/admin/apikey':data={'api_key':'fixture-only'};kind='application/json'
   elif path in ['/admin/update/check','/admin/repo/status']:
-   known=server_state['mode']=='update'
-   data={'repo_url':'https://github.com/czg86389-hub/muse2api','repo_ref':'main','local_version':'1.6.10','remote_version':VERSION if known else '', 'local_sha':'aaaaaaa','remote_sha':'bbbbbbb' if known else '', 'up_to_date':False if known else None,'has_update':known,'check_error':'' if known else 'fixture remote unavailable','managed_deployment':False,'highlights':['fixture update'],'highlights_en':['fixture update'],'recent_commits':[]};kind='application/json'
+   known=server_state['mode']!='unknown'
+   data={'repo_url':'https://github.com/HadesDev99/muse2api','repo_ref':'main','local_version':'1.6.10','remote_version':VERSION if known else '', 'local_sha':'aaaaaaa','remote_sha':'bbbbbbb' if known else '', 'up_to_date':False if known else None,'has_update':known,'check_error':'' if known else 'fixture remote unavailable','managed_deployment':False,'highlights':['fixture update'],'highlights_en':['fixture update'],'recent_commits':[]};kind='application/json'
+   if server_state['mode']=='managed-commit':
+    data.update(managed_deployment=True,remote_version=data['local_version'])
   elif path=='/admin/media':
    data={'count':2,'media':[{'name':name,'kind':'video','url':'/v1/media/'+name,'thumbnail_url':'/v1/media/'+name+'/thumbnail','bytes':4000,'mtime':now}for name in ['clip-one.mp4','clip-two.mp4']]};kind='application/json'
   elif path=='/admin/tasks':
@@ -68,8 +70,8 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
    except (requests.RequestException,StopIteration):time.sleep(.1)
   assert page
   page.send('Page.enable');page.send('Runtime.enable')
-  page.send('Page.addScriptToEvaluateOnNewDocument',{'source':"localStorage.setItem('muse2api_lang',localStorage.getItem('muse2api_lang')||'zh');window.__confirms=[];window.confirm=(m)=>{window.__confirms.push(m);return false};window.__errors=[];window.addEventListener('error',e=>__errors.push(e.message));"})
-  page.send('Page.navigate',{'url':f'http://127.0.0.1:{server.server_port}/?key=fixture-only'})
+  page.send('Page.addScriptToEvaluateOnNewDocument',{'source':"localStorage.setItem('muse2api_key','fixture-only');window.__confirms=[];window.confirm=(m)=>{window.__confirms.push(m);return false};window.__errors=[];window.addEventListener('error',e=>__errors.push(e.message));"})
+  page.send('Page.navigate',{'url':f'http://127.0.0.1:{server.server_port}/'})
   def wait(expr):
    end=time.monotonic()+15
    while time.monotonic()<end:
@@ -77,10 +79,10 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
     time.sleep(.1)
    raise AssertionError('Condition failed: '+expr)
   wait("document.querySelectorAll('#poolBody tr').length===8")
-  measure="""(()=>{const m=document.querySelector('main'),w=document.querySelector('#poolBody').closest('.tblwrap'),n=document.querySelector('#poolBody td.ellip');return {viewport:innerWidth,mainWidth:m.getBoundingClientRect().width,bodyWidth:document.documentElement.scrollWidth,tableWidth:w.clientWidth,tableScroll:w.scrollWidth,noteDisplay:getComputedStyle(n).display,noteWhiteSpace:getComputedStyle(n).whiteSpace,buttons:document.querySelectorAll('#poolBody tr:first-child button').length}})()"""
-  for lang in (['zh'] if args.probe_only else ['zh','en']):
-   if lang=='en':
-    page.js("localStorage.setItem('muse2api_lang','en');location.reload()");wait("document.querySelectorAll('#poolBody tr').length===8")
+  measure="""(()=>{const s=document.querySelector('aside.sidebar'),m=document.querySelector('main'),w=document.querySelector('#poolBody').closest('.tblwrap'),n=document.querySelector('#poolBody td.ellip'),r=document.querySelector('#poolBody tr:first-child');return {viewport:innerWidth,sidebarWidth:s?s.getBoundingClientRect().width:0,mainWidth:m.getBoundingClientRect().width,bodyWidth:document.documentElement.scrollWidth,tableWidth:w.clientWidth,tableScroll:w.scrollWidth,noteDisplay:getComputedStyle(n).display,noteWhiteSpace:getComputedStyle(n).whiteSpace,buttons:r.querySelectorAll('button').length,visibleActs:r.querySelectorAll('.acts > button, .more-trigger').length,menuItems:r.querySelectorAll('.more-menu [role="menuitem"]').length,hasToggle:!!r.querySelector('input[type="checkbox"]')}})()"""
+  for lang in (['vi'] if args.probe_only else ['vi','zh','en']):
+   if lang!='vi':
+    page.js(f"localStorage.setItem('muse2api_lang','{lang}');location.reload()");wait("document.querySelectorAll('#poolBody tr').length===8")
    network.clear()
    server_state['mode']='update'
    page.js("loadRepoStatus(true)",await_promise=True)
@@ -90,6 +92,7 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
    page.js("window.__confirms=[];upgradeNow()")
    wait("window.__confirms.length===1")
    if lang=='en':check('Update and restart' in page.js("window.__confirms[0]"),'en: manual confirmation is not localized')
+   elif lang=='vi':check('Cập nhật và khởi động lại' in page.js("window.__confirms[0]"),'vi: manual confirmation is not localized')
    check(not any(x['path']=='/admin/update/upgrade' for x in events),lang+': cancelled confirmation still upgraded')
    page.js("goTab('media')")
    wait("document.querySelectorAll('#mediaGrid .tile').length===2")
@@ -111,29 +114,44 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
    wait("document.querySelector('#taskBody').textContent.includes('fixture-task')")
    text=page.js("document.querySelector('#tab-tasks tbody').innerText")
    check('Fixture-0' in text,lang+': task account is not visible')
-   for word in (['Queue','Generate','Total']if lang=='en'else['排队','生成','总计']):check(word in text,lang+': task duration missing '+word)
+   words=['Queue','Generate','Total'] if lang=='en' else (['Chờ','Tạo','Tổng'] if lang=='vi' else ['排队','生成','总计'])
+   for word in words:check(word in text,lang+': task duration missing '+word)
+   server_state['mode']='managed-commit'
+   page.js("loadRepoStatus(true)",await_promise=True)
+   check(not page.js("$('updateBanner').classList.contains('show')"),lang+': same release shows an update banner')
+   check(not page.js("$('btnRepoTop').classList.contains('updpill-alert')"),lang+': same release highlights update button')
+   check('bbbbbbb' in page.js("$('repoStatusDesc').textContent"),lang+': remote commit is hidden')
    server_state['mode']='unknown'
    page.js("loadRepoStatus(true)",await_promise=True)
    badge=page.js("$('repoBadge').textContent")
-   check('已是最新'not in badge and'Up to date'not in badge,lang+': unknown remote was reported current')
+   check('已是最新'not in badge and'Up to date'not in badge and'Mới nhất'not in badge,lang+': unknown remote was reported current')
    if lang=='en':check('unconfirmed'in badge.lower(),'en: unknown state is not localized')
+   elif lang=='vi':check('Chưa xác nhận'in badge,'vi: unknown state is not localized')
    server_state['mode']='update'
    page.js("loadRepoStatus(true);goTab('pool')")
    print('UI_FEATURE_PROBE',lang,json.dumps({'errors':feature_errors,'original_video_requests':[x['path']for x in network if x['path'].endswith('.mp4')]}),flush=True)
    for width in ([1920] if args.probe_only else [2560,1920,1536,1440,1366,1280,768,390,320]):
     page.send('Emulation.setDeviceMetricsOverride',{'width':width,'height':1080,'deviceScaleFactor':1,'mobile':False})
     time.sleep(.15);m=page.js(measure);print(json.dumps({'lang':lang,**m}),flush=True)
-    assert m['mainWidth']>=width-24,'Page does not fill the viewport'
+    effective=m['mainWidth']+(m['sidebarWidth'] if width>960 else 0)
+    assert effective>=width-24,f'Page does not fill the viewport: {m}'
     assert m['bodyWidth']<=width+1,'Page overflows the viewport'
     if width>=1280:assert m['tableScroll']<=m['tableWidth']+1,'Desktop account controls need horizontal scrolling'
     assert m['noteDisplay']=='table-cell' and m['noteWhiteSpace']=='normal','Notes must retain table-cell layout and wrap'
-    assert m['buttons']==8
+    assert m['hasToggle'] and m['visibleActs']==4 and m['menuItems']==4 and m['buttons']==8,m
     if width==1920 and not args.probe_only and args.screenshots:
      page.js("document.querySelector('#poolBody').scrollIntoView({block:'end'})")
      image=page.send('Page.captureScreenshot',{'format':'png'})
      args.screenshots.mkdir(parents=True,exist_ok=True)
      (args.screenshots/('layout-'+lang+'.png')).write_bytes(base64.b64decode(image['result']['data']))
    if not args.probe_only:
+    page.send('Emulation.setDeviceMetricsOverride',{'width':1280,'height':844,'deviceScaleFactor':1,'mobile':False})
+    time.sleep(.1)
+    page.js("document.querySelector('#poolBody tr:first-child .more-trigger').click()")
+    menu_rect=page.js("(()=>{const m=document.querySelector('#poolBody tr:first-child .more-menu.open');if(!m)return null;const r=m.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,w:innerWidth,h:innerHeight}})()")
+    assert menu_rect and menu_rect['left']>=0 and menu_rect['right']<=menu_rect['w']+1 and menu_rect['bottom']<=menu_rect['h']+1,menu_rect
+    page.js("closeRowMenus()")
+    assert not page.js("document.querySelector('.more-menu.open')")
     page.send('Emulation.setDeviceMetricsOverride',{'width':390,'height':844,'deviceScaleFactor':1,'mobile':False})
     page.js("openProxy('fixture00000');$('proxyMode').value='proxy';updateProxyMode();$('proxyServer').value='socks5://draft:draft-secret@127.0.0.1:1081';$('proxyServer').dispatchEvent(new Event('input',{bubbles:true}))")
     assert page.js("!$('proxyTest').disabled && !document.querySelector('.proxy-auth').open")
@@ -143,9 +161,11 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
     assert all(e['path'].endswith('/proxy/test') for e in events)
     page.js("$('proxyDialog').close()")
     wait("$('proxyServer').value==='' && $('proxyPassword').value===''")
+    page.js("openGuidedLogin()");assert page.js("$('guidedLoginDialog').open");page.js("$('guidedLoginDialog').close()")
+    page.js("openInviteDialog()");assert page.js("$('inviteDialog').open && $('inviteBody').innerText.includes('Fixture-0')");page.js("$('inviteDialog').close()")
   if not args.probe_only:
    assert not page.js('window.__errors')
-   print('PASS: full-width layout, desktop controls, contained mobile scrolling, Chinese/English and test-without-saving')
+   print('PASS: full-width layout, desktop controls, contained mobile scrolling, VI/ZH/EN, dialogs, and test-without-saving')
    print('FEATURE_ERRORS',json.dumps(feature_errors),flush=True)
    assert not feature_errors,feature_errors
  finally:

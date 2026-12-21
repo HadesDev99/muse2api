@@ -103,6 +103,11 @@ class Config:
     video_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_VIDEO_TIMEOUT", "600")))
     chat_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_CHAT_TIMEOUT", "300")))
     max_concurrency: int = field(default_factory=lambda: max(1, int(_env("MUSE2API_CONCURRENCY", "8"))))
+    # 传输通道: auto (优先零 Chromium Noise 协议，异常时回退浏览器), noise (仅 Noise), browser (旧浏览器模式)
+    transport: str = field(default_factory=lambda: (_env("MUSE2API_TRANSPORT", "auto").strip().lower() or "auto"))
+    max_tasks: int = field(default_factory=lambda: max(50, int(_env("MUSE2API_MAX_TASKS", "500"))))
+    rust_worker_port: int = field(default_factory=lambda: int(_env("MUSE2API_RUST_WORKER_PORT", "18619")))
+    rust_worker_bin: str = field(default_factory=lambda: _env("MUSE2API_RUST_WORKER_BIN", "/usr/local/bin/muse-noise-worker"))
 
     # 参考图输入默认只允许调用方直接提供数据和公网 URL。
     # 仅可信单用户部署可显式设为 1 恢复服务器本地文件或私网抓取。
@@ -120,7 +125,7 @@ class Config:
         default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
 
     # 用量估算（默认关闭）。muse.ai 网页不返回 token 数，所以 usage 默认全是 0。
-    # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses）
+    # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses、/v1/messages）
     # 按字符粗估 token：CJK 字符每字算 1，其余每 4 个字符算 1；响应头带
     # X-Muse2api-Usage: estimated，提醒下游这是估算值，不是上游计量。
     estimate_usage: bool = field(
@@ -132,9 +137,29 @@ class Config:
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
 
+    # 并发与代理池端口范围
+    wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
+    wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18820")))
+    wireproxy_bin: str = field(
+        default_factory=lambda: _env("MUSE2API_WIREPROXY_BIN", "") or (shutil.which("wireproxy") or "/usr/local/bin/wireproxy")
+    )
+
+    # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
+    download_temp_ttl: int = field(
+        default_factory=lambda: max(600, int(_env("MUSE2API_DOWNLOAD_TEMP_TTL", "7200"))))
+    media_retention_days: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
+
+    # 保持代理池与 WireGuard 配置持久化
+    db_path: str = field(default_factory=lambda: _env("MUSE2API_DB_PATH", "").strip())
+
     @property
     def data_dir(self) -> str:
         return os.path.join(self.base_dir, "data")
+
+    @property
+    def sqlite_path(self) -> str:
+        return self.db_path or os.path.join(self.data_dir, "muse2api.db")
 
     @property
     def media_dir(self) -> str:
@@ -157,10 +182,22 @@ class Config:
     def tasks_file(self) -> str:
         return os.path.join(self.data_dir, "tasks.json")
 
+    @property
+    def proxies_file(self) -> str:
+        return os.path.join(self.data_dir, "proxies.json")
+
+    @property
+    def wireguard_dir(self) -> str:
+        return os.path.join(self.data_dir, "wireguard")
+
     def ensure_dirs(self):
         for d in (self.base_dir, self.data_dir, self.media_dir, self.download_dir,
-                  self.profile_dir):
+                  self.profile_dir, self.wireguard_dir):
             os.makedirs(d, exist_ok=True)
+        try:
+            os.chmod(self.wireguard_dir, 0o700)
+        except OSError:
+            pass
 
 
 CFG = Config()

@@ -1,0 +1,1174 @@
+//! High-concurrency Rust Noise worker sidecar for muse2api (1000+ concurrent tokio tasks).
+//! Listens on loopback (default 127.0.0.1:18619) and executes Noise_XX_25519_AESGCM_SHA256
+//! chat, image, and video sessions without Python threads or GIL contention.
+
+mod media;
+mod noise;
+mod proto;
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use bytes::Bytes;
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tokio_util_stream::ReceiverStream;
+use uuid::Uuid;
+
+use crate::media::{
+    builtin_prompt_re, clean_text, extract_candidates, extract_done_text, is_media_status_pending,
+    is_quota_exhausted, is_service_busy, media_refusal_text, pick_ext, Candidate, VIDEO_EXTS,
+};
+use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
+use crate::proto::ServiceEventKind;
+
+const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+const INLINE_IMAGE_MAX: usize = 8 * 1024 * 1024;
+const FS_WRITE_CHUNK: usize = 512 * 1024;
+
+mod tokio_util_stream {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use futures_util::Stream;
+    use tokio::sync::mpsc::Receiver;
+
+    pub struct ReceiverStream<T>(pub Receiver<T>);
+
+    impl<T> Stream for ReceiverStream<T> {
+        type Item = T;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+}
+
+struct AppState {
+    pool: NoisePool,
+    active_tasks: AtomicUsize,
+}
+
+#[derive(Deserialize)]
+struct RefInput {
+    mime: String,
+    data_base64: String,
+    #[serde(default)]
+    ext: String,
+}
+
+#[derive(Deserialize)]
+struct GenerateReq {
+    account_id: String,
+    creds: NoiseCreds,
+    proxy: Option<ProxyConfig>,
+    prompt: String,
+    #[serde(default = "default_expect")]
+    expect: String,
+    #[serde(default = "default_timeout")]
+    timeout: f64,
+    media_dir: String,
+    #[serde(default)]
+    refs: Vec<RefInput>,
+}
+
+#[derive(Deserialize)]
+struct ChatReq {
+    account_id: String,
+    creds: NoiseCreds,
+    proxy: Option<ProxyConfig>,
+    prompt: String,
+    #[serde(default = "default_timeout")]
+    timeout: f64,
+    #[serde(default)]
+    refs: Vec<RefInput>,
+}
+
+#[derive(Deserialize)]
+struct EvictReq {
+    account_id: String,
+}
+
+#[derive(Serialize)]
+struct ErrorResp {
+    ok: bool,
+    error_kind: String,
+    message: String,
+}
+
+fn default_expect() -> String {
+    "image".to_string()
+}
+
+fn default_timeout() -> f64 {
+    240.0
+}
+
+fn classify_conn_err(msg: &str, has_proxy: bool) -> (&'static str, String) {
+    let low = msg.to_ascii_lowercase();
+    if has_proxy
+        && (low.starts_with("proxy_err:")
+            || low.contains("proxy")
+            || low.contains("socks")
+            || low.contains("407")
+            || low.contains("timed out")
+            || low.contains("connection refused")
+            || low.contains("reset"))
+    {
+        return ("proxy", msg.to_string());
+    }
+    ("fallback", msg.to_string())
+}
+
+async fn upload_chunked(conn: &mut NoiseConn, rel_path: &str, raw: &[u8]) -> Result<(), String> {
+    if raw.is_empty() {
+        let body = json!({
+            "path": rel_path, "data_base64": "", "overwrite": true, "append": false, "create_parent": true
+        })
+        .to_string();
+        let (code, _, rb) = conn.request("POST", "/fs/write", body.as_bytes(), Duration::from_secs(60)).await?;
+        if code != 200 {
+            return Err(format!("upload failed HTTP {code}: {}", String::from_utf8_lossy(&rb)));
+        }
+        return Ok(());
+    }
+    for (idx, chunk) in raw.chunks(FS_WRITE_CHUNK).enumerate() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+        let body = json!({
+            "path": rel_path,
+            "data_base64": b64,
+            "overwrite": idx == 0,
+            "append": idx > 0,
+            "create_parent": true
+        })
+        .to_string();
+        let (code, _, rb) = conn.request("POST", "/fs/write", body.as_bytes(), Duration::from_secs(60)).await?;
+        if code != 200 {
+            return Err(format!("upload failed HTTP {code}: {}", String::from_utf8_lossy(&rb)));
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_items(
+    conn: &mut NoiseConn,
+    prompt: &str,
+    refs: &[RefInput],
+) -> Result<(Vec<Value>, HashSet<String>, Vec<String>), String> {
+    let mut items = Vec::with_capacity(refs.len() + 1);
+    let mut hashes = HashSet::new();
+    let mut uploaded = Vec::new();
+    for (i, r) in refs.iter().enumerate() {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(r.data_base64.trim())
+            .map_err(|e| format!("invalid base64 ref {}: {e}", i + 1))?;
+        let mut h = Sha256::new();
+        h.update(&raw);
+        hashes.insert(format!("{:x}", h.finalize()));
+        let ext = if r.ext.is_empty() { ".bin" } else { &r.ext };
+        let fname = format!("reference_{}{}", i + 1, ext);
+        if r.mime.starts_with("image/") && raw.len() <= INLINE_IMAGE_MAX {
+            items.push(json!({
+                "type": "image",
+                "mime_type": r.mime,
+                "data_base64": r.data_base64,
+                "filename": fname,
+            }));
+        } else {
+            let rel = format!("user/files/ref_{}_{}{}", &Uuid::new_v4().simple().to_string()[..12], i + 1, ext);
+            upload_chunked(conn, &rel, &raw).await?;
+            uploaded.push(rel.clone());
+            items.push(json!({
+                "type": "file_ref",
+                "mime_type": r.mime,
+                "path": rel,
+                "filename": fname,
+            }));
+        }
+    }
+    if !prompt.is_empty() {
+        items.push(json!({"type": "text", "text": prompt}));
+    }
+    Ok((items, hashes, uploaded))
+}
+
+async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
+    let Ok((200, _, body)) = conn.request("GET", "/health", &[], Duration::from_secs(8)).await else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    if v.get("video_publication_in_flight").and_then(|x| x.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    if v.get("root_turn_active").and_then(|x| x.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    for k in [
+        "active_turn_count",
+        "active_subagent_count",
+        "active_runtime_work_count",
+        "active_delivery_count",
+        "active_suspend_blocking_runtime_work",
+    ] {
+        if v.get(k).and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+            return false;
+        }
+    }
+    v.get("active_turn_count").and_then(|x| x.as_i64()) == Some(0)
+}
+
+async fn download_candidate(
+    state: &AppState,
+    conn: &mut NoiseConn,
+    account_id: &str,
+    creds: &NoiseCreds,
+    proxy: Option<&ProxyConfig>,
+    cand: &Candidate,
+    expect: &str,
+    upload_hashes: &HashSet<String>,
+    media_dir: &Path,
+    deadline: Instant,
+) -> Result<Option<Value>, String> {
+    let tmp_name = format!(".rust_dl_{}", Uuid::new_v4().simple());
+    let tmp_path = media_dir.join(&tmp_name);
+    let encoded_path = utf8_percent_encode(&cand.path, PATH_ENCODE_SET).to_string();
+    let dl_url = format!("/fs/raw/{encoded_path}");
+
+    let mut dl_res = None;
+    for attempt in 0..2 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err("download timed out".into());
+        }
+        match conn
+            .download_to_file(&dl_url, &tmp_path, rem.min(Duration::from_secs(180)))
+            .await
+        {
+            Ok(r) => {
+                dl_res = Some(r);
+                break;
+            }
+            Err(e) => {
+                if attempt >= 1 || Instant::now() >= deadline {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("download failed: {e}"));
+                }
+                let fresh = state.pool.checkout(account_id, proxy, creds, false).await?;
+                let old = std::mem::replace(conn, fresh);
+                old.close().await;
+            }
+        }
+    }
+    let (code, hdrs, byte_len, digest) = dl_res.unwrap();
+    if code != 200 || byte_len == 0 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Ok(None);
+    }
+    if upload_hashes.contains(&digest) {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Ok(None);
+    }
+    let mime = if !cand.mime.is_empty() {
+        cand.mime.clone()
+    } else {
+        hdrs.get("content-type")
+            .map(|s| s.split(';').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default()
+    };
+    let ext = pick_ext(&mime, &cand.path, expect);
+    let kind = if VIDEO_EXTS.contains(&ext) { "video" } else { "image" };
+    if expect == "video" && kind != "video" {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("期望生成视频，但提取成品类型为图片 ({ext})"));
+    }
+    let filename = format!("{}{}", Uuid::new_v4().simple(), ext);
+    let dst = media_dir.join(&filename);
+    tokio::fs::rename(&tmp_path, &dst)
+        .await
+        .map_err(|e| format!("rename media failed: {e}"))?;
+    Ok(Some(json!({
+        "path": dst.to_string_lossy(),
+        "filename": filename,
+        "size": byte_len,
+        "ext": ext,
+        "mime": mime,
+        "kind": kind,
+        "via": "rust-noise",
+        "w": cand.w,
+        "h": cand.h,
+    })))
+}
+
+async fn post_chat_stream(
+    state: &AppState,
+    conn: &mut NoiseConn,
+    account_id: &str,
+    creds: &NoiseCreds,
+    proxy: Option<&ProxyConfig>,
+    items: &[Value],
+    session_id: &str,
+) -> Result<String, (&'static str, String)> {
+    let payload = json!({ "items": items, "session_id": session_id }).to_string();
+    for attempt in 0..2 {
+        match conn
+            .request("POST", "/chat/stream", payload.as_bytes(), Duration::from_secs(30))
+            .await
+        {
+            Ok((code, _, body)) => {
+                if !matches!(code, 200 | 201 | 202) {
+                    return Err((
+                        "fallback",
+                        format!("Noise /chat/stream HTTP {code}: {}", String::from_utf8_lossy(&body)),
+                    ));
+                }
+                let first_line = String::from_utf8_lossy(&body)
+                    .lines()
+                    .next()
+                    .unwrap_or("{}")
+                    .to_string();
+                if let Ok(v) = serde_json::from_str::<Value>(&first_line) {
+                    if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
+                        return Ok(sid.to_string());
+                    }
+                }
+                return Ok(session_id.to_string());
+            }
+            Err(e) => {
+                if attempt == 0 && conn.reused {
+                    match state.pool.checkout(account_id, proxy, creds, false).await {
+                        Ok(fresh) => {
+                            let old = std::mem::replace(conn, fresh);
+                            old.close().await;
+                            continue;
+                        }
+                        Err(ce) => return Err(classify_conn_err(&ce, proxy.is_some())),
+                    }
+                }
+                return Err(classify_conn_err(&e, proxy.is_some()));
+            }
+        }
+    }
+    Err(("fallback", "chat/stream retries exhausted".into()))
+}
+
+async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "engine": "rust-noise-tokio",
+        "active_tasks": st.active_tasks.load(Ordering::Relaxed),
+        "warm_noise_conns": st.pool.warm_count().await,
+    }))
+}
+
+async fn evict_account(State(st): State<Arc<AppState>>, Json(req): Json<EvictReq>) -> Json<Value> {
+    st.pool.evict(&req.account_id).await;
+    Json(json!({"ok": true}))
+}
+
+async fn handle_generate(State(st): State<Arc<AppState>>, Json(req): Json<GenerateReq>) -> Response {
+    st.active_tasks.fetch_add(1, Ordering::Relaxed);
+    let _guard = ActiveGuard(st.clone());
+    match run_generate(st.clone(), req).await {
+        Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "result": val}))).into_response(),
+        Err((kind, msg)) => (
+            StatusCode::OK,
+            Json(ErrorResp {
+                ok: false,
+                error_kind: kind.to_string(),
+                message: msg,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+struct ActiveGuard(Arc<AppState>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active_tasks.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'static str, String)> {
+    let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let media_dir = PathBuf::from(&req.media_dir);
+    tokio::fs::create_dir_all(&media_dir)
+        .await
+        .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}")))?;
+
+    let mut conn = st
+        .pool
+        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .await
+        .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
+
+    let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
+        Ok(v) => v,
+        Err(e) => {
+            conn.close().await;
+            return Err(("generation", e));
+        }
+    };
+
+    let init_sid = Uuid::new_v4().to_string();
+    let session_id = match post_chat_stream(
+        &st,
+        &mut conn,
+        &req.account_id,
+        &req.creds,
+        req.proxy.as_ref(),
+        &items,
+        &init_sid,
+    )
+    .await
+    {
+        Ok(sid) => sid,
+        Err(e) => {
+            cleanup_uploads(&mut conn, &uploaded_paths).await;
+            conn.close().await;
+            return Err(e);
+        }
+    };
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let t_sent = Instant::now();
+    let mut builtin_sent = 0u8;
+    let mut sub_sid: Option<u64> = None;
+    let mut result: Option<Result<Value, (&'static str, String)>> = None;
+    let mut can_reuse = false;
+
+    // 1. Push-first NDJSON subscription (/chat/subscribe)
+    let sub_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(15));
+    if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
+        sub_sid = Some(sid);
+        let mut last_asst_txt = String::new();
+        let mut msg_texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut task_done_at: Option<Instant> = None;
+        let mut pending_media_seen = false;
+
+        'push: while Instant::now() < deadline {
+            while let Some(nl) = nd_buf.find('\n') {
+                let line = nd_buf[..nl].trim().to_string();
+                nd_buf.drain(..=nl);
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                let pl = obj.get("payload").unwrap_or(&Value::Null);
+
+                if evn == "delta.presentation" {
+                    let ev_wrap = json!({"event_name": "delta.presentation", "payload": pl});
+                    for cand in extract_candidates(&[ev_wrap], &req.expect) {
+                        if !seen_paths.insert(cand.path.clone()) {
+                            continue;
+                        }
+                        if let Some(s) = sub_sid.take() {
+                            conn.send_reset(s).await;
+                        }
+                        match download_candidate(
+                            &st,
+                            &mut conn,
+                            &req.account_id,
+                            &req.creds,
+                            req.proxy.as_ref(),
+                            &cand,
+                            &req.expect,
+                            &upload_hashes,
+                            &media_dir,
+                            deadline,
+                        )
+                        .await
+                        {
+                            Ok(Some(v)) => {
+                                can_reuse = true;
+                                result = Some(Ok(v));
+                                break 'push;
+                            }
+                            Ok(None) => {
+                                if let Ok(Some((s2, b2))) =
+                                    conn.open_subscribe(&session_id, Duration::from_secs(8)).await
+                                {
+                                    sub_sid = Some(s2);
+                                    nd_buf = b2;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                result = Some(Err(("generation", e)));
+                                break 'push;
+                            }
+                        }
+                    }
+                    if sub_sid.is_none() {
+                        break 'push;
+                    }
+                } else if evn == "delta.text_append" {
+                    let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(t) = pl.get("text").and_then(|v| v.as_str()) {
+                        if !mid.is_empty() {
+                            msg_texts.entry(mid.to_string()).or_default().push_str(t);
+                        }
+                    }
+                } else if evn == "delta.message_done" {
+                    let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut full_txt = extract_done_text(pl);
+                    if full_txt.is_empty() {
+                        if let Some(acc) = msg_texts.get(mid) {
+                            full_txt = acc.trim().to_string();
+                        }
+                    }
+                    if !full_txt.is_empty() {
+                        last_asst_txt = full_txt.clone();
+                        if is_media_status_pending(&full_txt) {
+                            pending_media_seen = true;
+                        }
+                        let ev_wrap = json!({"event_name": "message.assistant", "display_text": full_txt, "payload": pl});
+                        for cand in extract_candidates(&[ev_wrap], &req.expect) {
+                            if !seen_paths.insert(cand.path.clone()) {
+                                continue;
+                            }
+                            if let Some(s) = sub_sid.take() {
+                                conn.send_reset(s).await;
+                            }
+                            match download_candidate(
+                                &st,
+                                &mut conn,
+                                &req.account_id,
+                                &req.creds,
+                                req.proxy.as_ref(),
+                                &cand,
+                                &req.expect,
+                                &upload_hashes,
+                                &media_dir,
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(Some(v)) => {
+                                    can_reuse = true;
+                                    result = Some(Ok(v));
+                                    break 'push;
+                                }
+                                Ok(None) => {
+                                    if let Ok(Some((s2, b2))) =
+                                        conn.open_subscribe(&session_id, Duration::from_secs(8)).await
+                                    {
+                                        sub_sid = Some(s2);
+                                        nd_buf = b2;
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    result = Some(Err(("generation", e)));
+                                    break 'push;
+                                }
+                            }
+                        }
+                        if sub_sid.is_none() {
+                            break 'push;
+                        }
+                        if is_quota_exhausted(&full_txt) {
+                            result = Some(Err((
+                                "quota",
+                                format!("账号视频/媒体额度已耗尽: {}", clean_text(&full_txt, 240)),
+                            )));
+                            break 'push;
+                        }
+                        if let Some(refusal) = media_refusal_text(&full_txt, &req.expect) {
+                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                            break 'push;
+                        }
+                        if req.expect == "video"
+                            && builtin_sent < 2
+                            && builtin_prompt_re().is_match(&full_txt)
+                            && !is_quota_exhausted(&full_txt)
+                        {
+                            builtin_sent += 1;
+                            let reply = json!({
+                                "session_id": session_id,
+                                "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                            })
+                            .to_string();
+                            let _ = conn.send_req("POST", "/chat/stream", reply.as_bytes()).await;
+                            task_done_at = None;
+                            last_asst_txt.clear();
+                        }
+                    }
+                } else if evn == "task.status" {
+                    let st_val = pl.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let sub_cnt = pl.get("active_subagent_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
+                        task_done_at = Some(Instant::now());
+                    } else if st_val == "running" {
+                        task_done_at = None;
+                    }
+                }
+            }
+
+            if let Some(done_at) = task_done_at {
+                if !pending_media_seen && !last_asst_txt.is_empty() && done_at.elapsed() >= Duration::from_millis(2500)
+                {
+                    if let Some(s) = sub_sid.take() {
+                        conn.send_reset(s).await;
+                    }
+                    let hist_path = format!(
+                        "/chat/history?limit=25&session_id={}",
+                        utf8_percent_encode(&session_id, PATH_ENCODE_SET)
+                    );
+                    if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
+                        if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
+                            if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                                for cand in extract_candidates(evs, &req.expect) {
+                                    if seen_paths.insert(cand.path.clone()) {
+                                        if let Ok(Some(v)) = download_candidate(
+                                            &st,
+                                            &mut conn,
+                                            &req.account_id,
+                                            &req.creds,
+                                            req.proxy.as_ref(),
+                                            &cand,
+                                            &req.expect,
+                                            &upload_hashes,
+                                            &media_dir,
+                                            deadline,
+                                        )
+                                        .await
+                                        {
+                                            can_reuse = true;
+                                            result = Some(Ok(v));
+                                            break 'push;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_daemon_idle(&mut conn).await {
+                        let clean = clean_text(&last_asst_txt, 240);
+                        if is_quota_exhausted(&last_asst_txt) {
+                            result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
+                        } else if is_service_busy(&last_asst_txt) {
+                            result = Some(Err((
+                                "busy",
+                                format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
+                            )));
+                        } else {
+                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                        }
+                        break 'push;
+                    }
+                    break 'push;
+                }
+            }
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break 'push;
+            }
+            let slice = if task_done_at.is_some() {
+                rem.min(Duration::from_secs(2))
+            } else {
+                rem.min(Duration::from_secs(15))
+            };
+            match conn.recv_frame(slice).await {
+                Ok(ev) => {
+                    if Some(ev.stream_id) != sub_sid {
+                        continue;
+                    }
+                    match ev.kind {
+                        ServiceEventKind::BodyChunk(bc) => {
+                            if !bc.data.is_empty() {
+                                nd_buf.push_str(&String::from_utf8_lossy(&bc.data));
+                            }
+                            if bc.end_body {
+                                sub_sid = None;
+                                break 'push;
+                            }
+                        }
+                        ServiceEventKind::Reset(_) => {
+                            sub_sid = None;
+                            break 'push;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) if e == "timeout" => continue,
+                Err(_) => {
+                    sub_sid = None;
+                    if let Ok(fresh) = st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                        let old = std::mem::replace(&mut conn, fresh);
+                        old.close().await;
+                    }
+                    break 'push;
+                }
+            }
+        }
+    }
+
+    // 2. History polling fallback if subscription ended early or failed
+    if result.is_none() {
+        let mut last_txt = String::new();
+        let mut last_msg_id = String::new();
+        let mut txt_stable = 0u32;
+        let mut quota_stable = 0u32;
+        let mut refusal_stable = 0u32;
+        let mut reconnects = 0u32;
+        let hist_path = format!(
+            "/chat/history?limit=25&session_id={}",
+            utf8_percent_encode(&session_id, PATH_ENCODE_SET)
+        );
+
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let resp = conn
+                .request("GET", &hist_path, &[], rem.min(Duration::from_secs(20)))
+                .await;
+            let (h_code, _, h_body) = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    reconnects += 1;
+                    if reconnects > 3 || Instant::now() >= deadline {
+                        result = Some(Err(("generation", format!("Noise 轮询断连: {e}"))));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                        Ok(fresh) => {
+                            let old = std::mem::replace(&mut conn, fresh);
+                            old.close().await;
+                            continue;
+                        }
+                        Err(ce) => {
+                            result = Some(Err(("generation", format!("Noise 重连失败: {ce}"))));
+                            break;
+                        }
+                    }
+                }
+            };
+            let elapsed = t_sent.elapsed().as_secs_f64();
+            if h_code == 404 {
+                if elapsed > 30.0 {
+                    result = Some(Err(("generation", "Muse 未建立生成会话 (history 404)".into())));
+                    break;
+                }
+                continue;
+            }
+            if h_code != 200 {
+                continue;
+            }
+            let Ok(hv) = serde_json::from_slice::<Value>(&h_body) else {
+                continue;
+            };
+            let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut found = false;
+            for cand in extract_candidates(evs, &req.expect) {
+                if !seen_paths.insert(cand.path.clone()) {
+                    continue;
+                }
+                match download_candidate(
+                    &st,
+                    &mut conn,
+                    &req.account_id,
+                    &req.creds,
+                    req.proxy.as_ref(),
+                    &cand,
+                    &req.expect,
+                    &upload_hashes,
+                    &media_dir,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(Some(v)) => {
+                        can_reuse = true;
+                        result = Some(Ok(v));
+                        found = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        result = Some(Err(("generation", e)));
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+
+            let asst: Vec<&Value> = evs
+                .iter()
+                .filter(|e| e.get("event_name").and_then(|x| x.as_str()) == Some("message.assistant"))
+                .collect();
+            let Some(latest) = asst.last() else {
+                continue;
+            };
+            let cur_mid = latest.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let cur_txt = latest
+                .get("display_text")
+                .or_else(|| latest.pointer("/payload/display_text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ready = latest.get("display_text_ready").and_then(|x| x.as_bool()).unwrap_or(false);
+            if cur_txt.is_empty() {
+                continue;
+            }
+            if cur_txt == last_txt && cur_mid == last_msg_id {
+                txt_stable += 1;
+            } else {
+                last_txt = cur_txt.clone();
+                last_msg_id = cur_mid;
+                txt_stable = 0;
+                quota_stable = 0;
+                refusal_stable = 0;
+            }
+            if !ready {
+                continue;
+            }
+            if req.expect == "video"
+                && builtin_sent < 2
+                && txt_stable >= 2
+                && builtin_prompt_re().is_match(&cur_txt)
+                && !is_quota_exhausted(&cur_txt)
+            {
+                builtin_sent += 1;
+                let reply = json!({
+                    "session_id": session_id,
+                    "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                })
+                .to_string();
+                let _ = conn.request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20)).await;
+                last_txt.clear();
+                txt_stable = 0;
+                continue;
+            }
+            if is_quota_exhausted(&cur_txt) {
+                quota_stable += 1;
+                if quota_stable >= 2 && elapsed > 4.0 {
+                    result = Some(Err((
+                        "quota",
+                        format!("账号视频/媒体额度已耗尽: {}", clean_text(&cur_txt, 240)),
+                    )));
+                    break;
+                }
+                continue;
+            }
+            if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
+                refusal_stable += 1;
+                if refusal_stable >= 3 && elapsed > 6.0 {
+                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                    break;
+                }
+                continue;
+            }
+            if !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0 && is_daemon_idle(&mut conn).await
+            {
+                let clean = clean_text(&cur_txt, 240);
+                if is_quota_exhausted(&cur_txt) {
+                    result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
+                } else if is_service_busy(&cur_txt) {
+                    result = Some(Err((
+                        "busy",
+                        format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
+                    )));
+                } else {
+                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(s) = sub_sid {
+        conn.send_reset(s).await;
+        can_reuse = false;
+    }
+    cleanup_uploads(&mut conn, &uploaded_paths).await;
+    if can_reuse {
+        st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
+    } else {
+        conn.close().await;
+    }
+    result.unwrap_or_else(|| Err(("generation", "等待生成超时，未出现新的生成结果".into())))
+}
+
+async fn cleanup_uploads(conn: &mut NoiseConn, paths: &[String]) {
+    for p in paths {
+        let body = json!({"path": p, "recursive": false}).to_string();
+        let _ = conn.request("POST", "/fs/delete", body.as_bytes(), Duration::from_secs(10)).await;
+    }
+}
+
+async fn handle_chat_stream(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let st_bg = st.clone();
+    tokio::spawn(async move {
+        st_bg.active_tasks.fetch_add(1, Ordering::Relaxed);
+        run_chat_stream(st_bg.clone(), req, tx).await;
+        st_bg.active_tasks.fetch_sub(1, Ordering::Relaxed);
+    });
+    let stream = ReceiverStream(rx);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn send_ndjson(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, val: Value) -> bool {
+    let mut line = val.to_string();
+    line.push('\n');
+    tx.send(Ok(Bytes::from(line))).await.is_ok()
+}
+
+async fn run_chat_stream(
+    st: Arc<AppState>,
+    req: ChatReq,
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let mut conn = match st
+        .pool
+        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let (kind, msg) = classify_conn_err(&e, req.proxy.is_some());
+            let _ = send_ndjson(&tx, json!({"type": "error", "error_kind": kind, "message": msg})).await;
+            return;
+        }
+    };
+
+    let (items, _, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
+        Ok(v) => v,
+        Err(e) => {
+            conn.close().await;
+            let _ = send_ndjson(&tx, json!({"type": "error", "error_kind": "generation", "message": e})).await;
+            return;
+        }
+    };
+
+    let init_sid = Uuid::new_v4().to_string();
+    let session_id = match post_chat_stream(
+        &st,
+        &mut conn,
+        &req.account_id,
+        &req.creds,
+        req.proxy.as_ref(),
+        &items,
+        &init_sid,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err((kind, msg)) => {
+            cleanup_uploads(&mut conn, &uploaded_paths).await;
+            conn.close().await;
+            let _ = send_ndjson(&tx, json!({"type": "error", "error_kind": kind, "message": msg})).await;
+            return;
+        }
+    };
+
+    let mut sent = String::new();
+    let mut sub_sid: Option<u64> = None;
+    let mut can_reuse = false;
+    let mut finished = false;
+
+    let sub_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(15));
+    if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
+        sub_sid = Some(sid);
+        let mut current_mid = String::new();
+        'push: while Instant::now() < deadline {
+            if tx.is_closed() {
+                let _ = conn
+                    .request("POST", "/chat/cancel", json!({"session_id": session_id}).to_string().as_bytes(), Duration::from_secs(5))
+                    .await;
+                finished = true;
+                break;
+            }
+            while let Some(nl) = nd_buf.find('\n') {
+                let line = nd_buf[..nl].trim().to_string();
+                nd_buf.drain(..=nl);
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if evn == "delta.text_append" {
+                    let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(piece) = pl.get("text").and_then(|v| v.as_str()) {
+                        if !piece.is_empty() {
+                            if !current_mid.is_empty() && !mid.is_empty() && mid != current_mid {
+                                if !send_ndjson(&tx, json!({"type": "delta", "text": "\n\n"})).await {
+                                    finished = true;
+                                    break 'push;
+                                }
+                                sent.push_str("\n\n");
+                            }
+                            if !mid.is_empty() {
+                                current_mid = mid.to_string();
+                            }
+                            sent.push_str(piece);
+                            if !send_ndjson(&tx, json!({"type": "delta", "text": piece})).await {
+                                finished = true;
+                                break 'push;
+                            }
+                        }
+                    }
+                } else if evn == "delta.message_done" {
+                    let full = extract_done_text(pl);
+                    if !full.is_empty() && sent.is_empty() {
+                        sent = full.clone();
+                        let _ = send_ndjson(&tx, json!({"type": "delta", "text": full})).await;
+                    }
+                } else if evn == "task.status" {
+                    let st_val = pl.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let sub_cnt = pl.get("active_subagent_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
+                        if let Some(s) = sub_sid.take() {
+                            conn.send_reset(s).await;
+                        }
+                        if !sent.is_empty() {
+                            can_reuse = true;
+                            finished = true;
+                        }
+                        break 'push;
+                    }
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match conn.recv_frame(rem.min(Duration::from_secs(2))).await {
+                Ok(ev) => {
+                    if Some(ev.stream_id) != sub_sid {
+                        continue;
+                    }
+                    match ev.kind {
+                        ServiceEventKind::BodyChunk(bc) => {
+                            if !bc.data.is_empty() {
+                                nd_buf.push_str(&String::from_utf8_lossy(&bc.data));
+                            }
+                            if bc.end_body {
+                                sub_sid = None;
+                                if !sent.is_empty() {
+                                    can_reuse = true;
+                                    finished = true;
+                                }
+                                break 'push;
+                            }
+                        }
+                        ServiceEventKind::Reset(_) => {
+                            sub_sid = None;
+                            if !sent.is_empty() {
+                                finished = true;
+                            }
+                            break 'push;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) if e == "timeout" => continue,
+                Err(_) => {
+                    sub_sid = None;
+                    if !sent.is_empty() {
+                        finished = true;
+                    }
+                    break 'push;
+                }
+            }
+        }
+    }
+
+    if !finished && sent.is_empty() {
+        let _ = send_ndjson(
+            &tx,
+            json!({"type": "error", "error_kind": "generation", "message": "等待助手回复超时"}),
+        )
+        .await;
+    } else if !tx.is_closed() {
+        let _ = send_ndjson(&tx, json!({"type": "done"})).await;
+    }
+
+    if let Some(s) = sub_sid {
+        conn.send_reset(s).await;
+        can_reuse = false;
+    }
+    cleanup_uploads(&mut conn, &uploaded_paths).await;
+    if can_reuse {
+        st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
+    } else {
+        conn.close().await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let bind = std::env::var("MUSE_RUST_BIND").unwrap_or_else(|_| "127.0.0.1:18619".to_string());
+    let addr: SocketAddr = bind.parse().expect("invalid MUSE_RUST_BIND");
+    let state = Arc::new(AppState {
+        pool: NoisePool::new(),
+        active_tasks: AtomicUsize::new(0),
+    });
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/generate", post(handle_generate))
+        .route("/v1/chat/stream", post(handle_chat_stream))
+        .route("/v1/evict", post(evict_account))
+        .layer(DefaultBodyLimit::max(150 * 1024 * 1024))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind muse-noise-worker failed");
+    eprintln!("muse-noise-worker listening on http://{addr}");
+    axum::serve(listener, app).await.expect("serve failed");
+}

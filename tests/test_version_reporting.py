@@ -34,6 +34,17 @@ class VersionReportingTests(unittest.TestCase):
             result=app._check_update_sync(force=True)
         self.assertIsNone(result['up_to_date']);self.assertTrue(result['check_error'])
 
+    def test_newer_local_version_does_not_flag_older_remote_as_update(self):
+        app._UPDATE_CACHE['ts']=0
+        def get(url,**kwargs):
+            body={'version':'1.6.14'} if 'raw.githubusercontent' in url else [{'sha':'abcdef01234','commit':{'message':'old','committer':{'date':'2026-11-13'}}}]
+            return SimpleNamespace(raise_for_status=lambda:None,json=lambda:body)
+        with patch.object(app,'_read_local_version',return_value={'version':'1.6.17'}),patch.dict(os.environ,{'MUSE2API_BUILD_SHA':'1234567890'}),patch('requests.get',side_effect=get):
+            result=app._check_update_sync(force=True)
+        self.assertFalse(result['has_update'])
+        self.assertEqual(result['local_version'],'1.6.17')
+        self.assertEqual(result['remote_version'],'1.6.14')
+
     def test_managed_upgrade_is_blocked(self):
         with patch.object(app,'MANAGED_DEPLOYMENT',True),patch('requests.get') as get:
             with self.assertRaises(app.HTTPException) as cm:app._upgrade_from_github_sync()

@@ -28,16 +28,6 @@ from store import Store  # noqa: E402
 from test_media_delete import Client  # noqa: E402
 
 
-def _load_get_muse_cookie():
-    spec = importlib.util.spec_from_file_location(
-        "get_muse_cookie", str(ROOT / "tools" / "get_muse_cookie.py")
-    )
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    return mod
-
-
 class GuidedLoginTests(unittest.TestCase):
     def test_extract_muse_cookies_filters_domain_and_requires_hatch_sess(self):
         cookies, exp, ok = extract_muse_cookies([
@@ -304,20 +294,6 @@ class GuidedLoginTests(unittest.TestCase):
         self.assertIn(f"--proxy-server={created_relays[0].url}", cmd)
         self.assertIn("--proxy-bypass-list=<-loopback>", cmd)
         self.assertNotIn("pw", " ".join(cmd))
-
-    def test_get_muse_cookie_parse_proxy_arg(self):
-        mod = _load_get_muse_cookie()
-        self.assertIsNone(mod.parse_proxy_arg(""))
-        self.assertEqual(
-            mod.parse_proxy_arg("socks5://u1:p1@proxy.example.com:1080"),
-            {"server": "socks5://proxy.example.com:1080", "username": "u1", "password": "p1"},
-        )
-        self.assertEqual(
-            mod.parse_proxy_arg("http://127.0.0.1:8080"),
-            {"server": "http://127.0.0.1:8080", "username": "", "password": ""},
-        )
-        with self.assertRaises(ValueError):
-            mod.parse_proxy_arg("ftp://bad.example.com:21")
 
 
 if __name__ == "__main__":

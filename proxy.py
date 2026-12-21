@@ -46,6 +46,49 @@ def split_proxy_url(value: dict) -> dict:
         raise ValueError("Invalid proxy URL; use http://user:password@host:port or socks5://user:password@host:port") from None
 
 
+MAX_ACCOUNTS_PER_PROXY = 5
+
+
+def count_proxy_accounts(
+    accounts: list[dict],
+    server: str,
+    *,
+    exclude_account_id: str | None = None,
+) -> int:
+    """Count accounts currently bound to the normalized proxy server."""
+    target = str(server or "").strip()
+    if not target:
+        return 0
+    total = 0
+    for acc in accounts or ():
+        if exclude_account_id and acc.get("id") == exclude_account_id:
+            continue
+        ap = acc.get("proxy")
+        if isinstance(ap, dict) and ap.get("server") == target:
+            total += 1
+    return total
+
+
+def proxy_capacity_error(
+    accounts: list[dict],
+    proxy: dict | None,
+    *,
+    exclude_account_id: str | None = None,
+    adding: int = 1,
+    limit: int = MAX_ACCOUNTS_PER_PROXY,
+) -> str | None:
+    """Return a localized error message when binding would exceed limit accounts per proxy."""
+    if not isinstance(proxy, dict):
+        return None
+    server = str(proxy.get("server") or "").strip()
+    if not server:
+        return None
+    used = count_proxy_accounts(accounts, server, exclude_account_id=exclude_account_id)
+    if used + max(0, int(adding)) > limit:
+        return f"代理 {server} 已达上限（{used}/{limit} 个账号），已阻止绑定"
+    return None
+
+
 def public_proxy(proxy: dict | None) -> dict | None:
     if not proxy:
         return None

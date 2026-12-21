@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+rust-worker/target/
 *$py.class
 *.so
 .Python
@@ -31,13 +32,18 @@ wheels/
 
 # Runtime & User Data
 data/accounts.json
+data/proxies.json
+data/wireguard/
 data/tasks.json
+data/muse2api.db*
 data/.installed_sha
 data/debug-*.json
+data/tmp*
 data/media/*
 !data/media/.gitkeep
 data/downloads/*
 data/thumbnails/
+data/auto_import_errors/
 !data/downloads/.gitkeep
 # Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai) — tuyệt đối không commit
 data/mail_accounts.txt

@@ -259,10 +259,19 @@ async def check(source, home):
                                  headers={"Authorization": "Bearer wrong"})).status_code == 401
         print("failure_terminal=PASS authentication=PASS missing_task=PASS")
 
-        for _ in range(8):
+        cap = module.CFG.max_concurrency
+        for _ in range(cap):
             module.store.create_task("image", "queued fixture")
         full = await client.post("/v1/images/tasks", json={"prompt": "queue full"})
         assert full.status_code == 429
+        module.CFG.max_concurrency = cap + 1
+        extra = await client.post("/v1/images/tasks", json={"prompt": "fits raised cap"})
+        assert extra.status_code == 202
+        await finish(extra.json()["id"])
+        module.store.create_task("image", "queued fixture extra")
+        full2 = await client.post("/v1/images/tasks", json={"prompt": "queue full again"})
+        assert full2.status_code == 429
+        module.CFG.max_concurrency = cap
         print("bounded_queue=PASS")
         pending = module.store.create_task("image", "interrupted fixture")
         await module._startup()

@@ -314,6 +314,35 @@ class InviteTests(unittest.TestCase):
             app.store.accounts = saved
             store_mod._write(app.store.cfg.accounts_file, saved)
 
+    def test_iter_response_cookies_parses_max_age_and_expires_when_jar_expires_is_none(self):
+        class _FakeHeaders:
+            def __init__(self, items):
+                self._items = list(items)
+
+            def get_list(self, name):
+                low = name.lower()
+                return [v for k, v in self._items if k.lower() == low]
+
+        jar_items = [
+            _FakeCookie("hatch_vml", "", expires=None),
+            _FakeCookie("hatch_vml", "fresh-tok", expires=None),
+            _FakeCookie("hatch_sess", "sess-tok", expires=None),
+        ]
+        headers = _FakeHeaders([
+            ("Set-Cookie", "hatch_vml=deleted; Max-Age=0; Path=/; SameSite=Lax; HttpOnly; Secure"),
+            ("Set-Cookie", "hatch_vml=fresh-tok; Max-Age=172800; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"),
+            ("Set-Cookie", "hatch_sess=sess-tok; Expires=Wed, 07 Jan 2027 00:00:00 GMT; Path=/; HttpOnly; Secure"),
+        ])
+        resp = types.SimpleNamespace(cookies=_FakeCurlCookies(jar_items), headers=headers)
+        with patch.object(engine_mod.time, "time", return_value=1700000000.0):
+            parsed = engine_mod._iter_response_cookies(resp)
+
+        by_name = {n: (v, e) for n, v, e in parsed}
+        self.assertEqual(by_name["hatch_vml"][0], "fresh-tok")
+        self.assertEqual(by_name["hatch_vml"][1], 1700000000 + 172800)
+        self.assertEqual(by_name["hatch_sess"][0], "sess-tok")
+        self.assertEqual(by_name["hatch_sess"][1], 1799280000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
