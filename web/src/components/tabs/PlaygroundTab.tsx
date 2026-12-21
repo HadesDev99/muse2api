@@ -27,11 +27,29 @@ interface RunResult {
   raw?: unknown
 }
 
+function useElapsedSeconds(startedAt: number | null): number {
+  const [sec, setSec] = useState(0)
+
+  useEffect(() => {
+    if (startedAt == null) {
+      setSec(0)
+      return
+    }
+    const tick = () => setSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
+    tick()
+    const id = window.setInterval(tick, 250)
+    return () => window.clearInterval(id)
+  }, [startedAt])
+
+  return sec
+}
+
 export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
   const [imgPrompt, setImgPrompt] = useState(tr("play_default_img"))
   const [imgSize, setImgSize] = useState("1:1")
   const [imgBusy, setImgBusy] = useState(false)
-  const [imgStatus, setImgStatus] = useState("")
+  const [imgStartedAt, setImgStartedAt] = useState<number | null>(null)
+  const [imgPhase, setImgPhase] = useState("")
   const [imgResult, setImgResult] = useState<RunResult | null>(null)
   const [imgRawOpen, setImgRawOpen] = useState(false)
 
@@ -39,10 +57,19 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
   const [vidSize, setVidSize] = useState("16:9")
   const [vidDur, setVidDur] = useState("5")
   const [vidBusy, setVidBusy] = useState(false)
-  const [vidStatus, setVidStatus] = useState("")
+  const [vidStartedAt, setVidStartedAt] = useState<number | null>(null)
+  const [vidPhase, setVidPhase] = useState("")
   const [vidResult, setVidResult] = useState<RunResult | null>(null)
   const [vidRawOpen, setVidRawOpen] = useState(false)
   const mountedRef = useRef(true)
+
+  const imgElapsed = useElapsedSeconds(imgStartedAt)
+  const vidElapsed = useElapsedSeconds(vidStartedAt)
+
+  const formatWait = (phase: string, sec: number) =>
+    phase === "queued" || phase === "pending"
+      ? `${tr("status_queued")} (${sec}s)...`
+      : tr("play_waiting", { s: sec })
 
   useEffect(() => {
     mountedRef.current = true
@@ -54,14 +81,15 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
   const runImage = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!imgPrompt.trim()) return
-    setImgBusy(true)
-    setImgResult(null)
-    setImgStatus(tr("play_waiting", { s: 0 }))
     const t0 = Date.now()
+    setImgBusy(true)
+    setImgStartedAt(t0)
+    setImgPhase("processing")
+    setImgResult(null)
     try {
       let r = await api<{ id: string; status: string; error?: string; data?: Array<{ url: string; bytes?: number }> }>(
         "/v1/images/tasks",
-        { method: "POST", body: { prompt: imgPrompt.trim(), size: imgSize, timeout: 600 } }
+        { method: "POST", body: { prompt: imgPrompt.trim(), size: imgSize } }
       )
       const deadline = Date.now() + 15 * 60 * 1000
       let failures = 0
@@ -69,7 +97,7 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
         if (!mountedRef.current) return
         if (Date.now() >= deadline) throw new Error("Timeout")
         if (r.status === "failed") throw new Error(r.error || "Failed")
-        setImgStatus(tr("play_waiting", { s: Math.floor((Date.now() - t0) / 1000) }))
+        setImgPhase(r.status || "processing")
         await new Promise((res) => setTimeout(res, 3000))
         if (!mountedRef.current) return
         try {
@@ -97,7 +125,8 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
     } finally {
       if (mountedRef.current) {
         setImgBusy(false)
-        setImgStatus("")
+        setImgStartedAt(null)
+        setImgPhase("")
       }
     }
   }
@@ -105,10 +134,11 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
   const runVideo = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!vidPrompt.trim()) return
-    setVidBusy(true)
-    setVidResult(null)
-    setVidStatus(tr("play_waiting", { s: 0 }))
     const t0 = Date.now()
+    setVidBusy(true)
+    setVidStartedAt(t0)
+    setVidPhase("processing")
+    setVidResult(null)
     try {
       const created = await api<{ id: string }>("/v1/videos", {
         method: "POST",
@@ -125,13 +155,12 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
           result?: { url?: string; bytes?: number }
         }>(`/v1/videos/${encodeURIComponent(created.id)}`)
         if (!mountedRef.current) return
-        const el = Math.floor((Date.now() - t0) / 1000)
         if (s.status === "succeeded" || s.status === "completed") {
           setVidResult({
             ok: true,
             url: s.result?.url || s.url,
             bytes: s.result?.bytes,
-            elapsedSec: String(el),
+            elapsedSec: ((Date.now() - t0) / 1000).toFixed(1),
             raw: s,
           })
           void onMediaCreated()
@@ -140,7 +169,7 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
         if (s.status === "failed") {
           throw new Error(s.error || "Failed")
         }
-        setVidStatus(`${s.status} (${el}s)`)
+        setVidPhase(s.status || "processing")
       }
       throw new Error("Timeout")
     } catch (err) {
@@ -151,7 +180,8 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
     } finally {
       if (mountedRef.current) {
         setVidBusy(false)
-        setVidStatus("")
+        setVidStartedAt(null)
+        setVidPhase("")
       }
     }
   }
@@ -180,7 +210,7 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
               />
             </div>
 
-            <div className="flex items-end gap-2">
+            <div className="flex flex-wrap items-end gap-2">
               <div className="grid gap-1.5 w-28">
                 <Label>{tr("label_ratio")}</Label>
                 <Select value={imgSize} onValueChange={setImgSize}>
@@ -202,7 +232,11 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
                 {imgBusy ? tr("btn_generating") : tr("btn_gen_image")}
               </Button>
 
-              {imgStatus && <span className="text-xs text-muted-foreground tabular-nums">{imgStatus}</span>}
+              {imgBusy && (
+                <span className="inline-flex h-9 items-center whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                  {formatWait(imgPhase, imgElapsed)}
+                </span>
+              )}
             </div>
 
             {imgResult && (
@@ -301,7 +335,11 @@ export function PlaygroundTab({ api, tr, onMediaCreated }: PlaygroundTabProps) {
                 {vidBusy ? tr("btn_generating") : tr("btn_gen_video")}
               </Button>
 
-              {vidStatus && <span className="text-xs text-muted-foreground tabular-nums">{vidStatus}</span>}
+              {vidBusy && (
+                <span className="inline-flex h-9 items-center whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                  {formatWait(vidPhase, vidElapsed)}
+                </span>
+              )}
             </div>
 
             {vidResult && (

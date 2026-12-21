@@ -372,10 +372,13 @@ impl NoiseConn {
                 .noise
                 .write_message(&frame, &mut enc_buf)
                 .map_err(|e| format!("noise encrypt failed: {e}"))?;
-            self.ws
-                .send(Message::Binary(enc_buf[..n].to_vec()))
-                .await
-                .map_err(|e| format!("ws send failed: {e}"))?;
+            timeout(
+                Duration::from_secs(15),
+                self.ws.send(Message::Binary(enc_buf[..n].to_vec())),
+            )
+            .await
+            .map_err(|_| "ws send timed out".to_string())?
+            .map_err(|e| format!("ws send failed: {e}"))?;
         }
         Ok(())
     }
@@ -398,7 +401,87 @@ impl NoiseConn {
 
     pub async fn send_reset(&mut self, stream_id: u64) {
         let svc_req = encode_reset(stream_id, 0, "done");
-        let _ = self.send_encrypted_frames(&svc_req).await;
+        let _ = timeout(Duration::from_secs(2), self.send_encrypted_frames(&svc_req)).await;
+    }
+
+    fn process_raw_frame(&mut self, raw: &[u8], dec_buf: &mut [u8]) -> Result<Option<ServiceEvent>, String> {
+        let n = self
+            .noise
+            .read_message(raw, dec_buf)
+            .map_err(|e| format!("noise decrypt failed: {e}"))?;
+        let pt = &dec_buf[..n];
+        let mut chunk_id = 0u64;
+        let mut chunk_idx = 0usize;
+        let mut total_chunks = 1usize;
+        let mut payload: &[u8] = &[];
+        for (fn_num, val) in pb_parse(pt)? {
+            match (fn_num, val) {
+                (1, WireVal::Varint(v)) => chunk_id = v,
+                (2, WireVal::Varint(v)) => chunk_idx = v as usize,
+                (3, WireVal::Varint(v)) => total_chunks = v as usize,
+                (4, WireVal::Bytes(b)) => payload = b,
+                _ => {}
+            }
+        }
+        if total_chunks <= 1 {
+            return decode_service_response(payload).map(Some);
+        }
+        if chunk_idx >= total_chunks {
+            return Ok(None);
+        }
+        let entry = self
+            .assemblies
+            .entry(chunk_id)
+            .or_insert_with(|| (total_chunks, HashMap::with_capacity(total_chunks)));
+        entry.1.insert(chunk_idx, payload.to_vec());
+        if entry.1.len() == total_chunks {
+            let (_, parts) = self.assemblies.remove(&chunk_id).unwrap();
+            let mut full = Vec::new();
+            for i in 0..total_chunks {
+                if let Some(p) = parts.get(&i) {
+                    full.extend_from_slice(p);
+                }
+            }
+            return decode_service_response(&full).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Detect half-open WebSockets during quiet push periods via Ping/Pong while preserving any incoming Noise frame.
+    pub async fn probe_alive(&mut self, wait: Duration) -> Result<Option<ServiceEvent>, String> {
+        timeout(Duration::from_secs(3), self.ws.send(Message::Ping(b"ka".to_vec())))
+            .await
+            .map_err(|_| "ws_dead: ping send timed out".to_string())?
+            .map_err(|e| format!("ws_dead: ping send failed: {e}"))?;
+        let mut dec_buf = vec![0u8; MAX_NOISE_BUF];
+        timeout(wait, async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Pong(_))) => return Ok(None),
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = timeout(Duration::from_secs(3), self.ws.send(Message::Pong(p))).await;
+                        return Ok(None);
+                    }
+                    Some(Ok(Message::Binary(b))) => {
+                        if let Some(ev) = self.process_raw_frame(&b, &mut dec_buf)? {
+                            return Ok(Some(ev));
+                        }
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Some(ev) = self.process_raw_frame(t.as_bytes(), &mut dec_buf)? {
+                            return Ok(Some(ev));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err("ws_dead: Noise WebSocket closed".to_string());
+                    }
+                    Some(Err(e)) => return Err(format!("ws_dead: {e}")),
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "ws_dead: ping probe timed out".to_string())?
     }
 
     pub async fn recv_frame(&mut self, wait: Duration) -> Result<ServiceEvent, String> {
@@ -409,7 +492,7 @@ impl NoiseConn {
                     Some(Ok(Message::Binary(b))) => b,
                     Some(Ok(Message::Text(t))) => t.into_bytes(),
                     Some(Ok(Message::Ping(p))) => {
-                        let _ = self.ws.send(Message::Pong(p)).await;
+                        let _ = timeout(Duration::from_secs(3), self.ws.send(Message::Pong(p))).await;
                         continue;
                     }
                     Some(Ok(Message::Pong(_))) => continue,
@@ -419,44 +502,8 @@ impl NoiseConn {
                     Some(Err(e)) => return Err(format!("ws_err: {e}")),
                     _ => continue,
                 };
-                let n = self
-                    .noise
-                    .read_message(&raw, &mut dec_buf)
-                    .map_err(|e| format!("noise decrypt failed: {e}"))?;
-                let pt = &dec_buf[..n];
-                let mut chunk_id = 0u64;
-                let mut chunk_idx = 0usize;
-                let mut total_chunks = 1usize;
-                let mut payload: &[u8] = &[];
-                for (fn_num, val) in pb_parse(pt)? {
-                    match (fn_num, val) {
-                        (1, WireVal::Varint(v)) => chunk_id = v,
-                        (2, WireVal::Varint(v)) => chunk_idx = v as usize,
-                        (3, WireVal::Varint(v)) => total_chunks = v as usize,
-                        (4, WireVal::Bytes(b)) => payload = b,
-                        _ => {}
-                    }
-                }
-                if total_chunks <= 1 {
-                    return decode_service_response(payload);
-                }
-                if chunk_idx >= total_chunks {
-                    continue;
-                }
-                let entry = self
-                    .assemblies
-                    .entry(chunk_id)
-                    .or_insert_with(|| (total_chunks, HashMap::with_capacity(total_chunks)));
-                entry.1.insert(chunk_idx, payload.to_vec());
-                if entry.1.len() == total_chunks {
-                    let (_, parts) = self.assemblies.remove(&chunk_id).unwrap();
-                    let mut full = Vec::new();
-                    for i in 0..total_chunks {
-                        if let Some(p) = parts.get(&i) {
-                            full.extend_from_slice(p);
-                        }
-                    }
-                    return decode_service_response(&full);
+                if let Some(ev) = self.process_raw_frame(&raw, &mut dec_buf)? {
+                    return Ok(ev);
                 }
             }
         })
@@ -631,7 +678,7 @@ impl NoiseConn {
     }
 
     pub async fn close(mut self) {
-        let _ = self.ws.close(None).await;
+        let _ = timeout(Duration::from_secs(2), self.ws.close(None)).await;
     }
 }
 

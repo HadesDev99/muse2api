@@ -298,7 +298,7 @@ fn build_auto_auth_script(api_key: &str) -> String {
   try {{
     var host = window.location && window.location.hostname;
     if (host === '127.0.0.1' || host === 'localhost') {{
-      if (!sessionStorage.getItem('__m2a_desktop_seeded')) {{
+      if (!sessionStorage.getItem('__m2a_desktop_seeded') && !localStorage.getItem('muse2api_key')) {{
         localStorage.setItem('muse2api_key', {key_json});
         sessionStorage.setItem('__m2a_desktop_seeded', '1');
       }}

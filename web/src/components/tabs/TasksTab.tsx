@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   ArrowDown,
   ArrowRight,
@@ -55,6 +55,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
   const [sortDesc, setSortDesc] = useState(true)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
 
   const stats = useMemo(() => {
     let done = 0, run = 0, queue = 0, fail = 0
@@ -67,6 +68,14 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     }
     return { total: tasks.length, done, run, queue, fail }
   }, [tasks])
+
+  const hasActiveTasks = stats.run + stats.queue > 0
+  useEffect(() => {
+    if (!hasActiveTasks) return
+    setNowSec(Date.now() / 1000)
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000)
+    return () => window.clearInterval(id)
+  }, [hasActiveTasks])
 
   const hasFilter = Boolean(search.trim() || statusFilter !== "all" || kindFilter !== "all" || dateFrom || dateTo)
 
@@ -96,7 +105,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     if (task.total_elapsed == null && task.queue_elapsed == null) {
       return task.elapsed != null ? `${task.elapsed}s` : ""
     }
-    const total = task.total_elapsed ?? Math.max(0, Date.now() / 1000 - (task.created_at || 0))
+    const total = task.total_elapsed ?? Math.max(0, nowSec - (task.created_at || 0))
     const queue = task.status === "queued" ? total : task.queue_elapsed || 0
     const gen = task.elapsed ?? (task.status === "processing" ? Math.max(0, total - queue) : 0)
     return (
@@ -270,6 +279,16 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                       : norm === "processing"
                         ? "info"
                         : "warning"
+                const statusLabel =
+                  norm === "succeeded"
+                    ? tr("status_succeeded")
+                    : norm === "failed"
+                      ? tr("status_failed")
+                      : norm === "processing"
+                        ? tr("status_processing")
+                        : norm === "queued"
+                          ? tr("status_queued")
+                          : item.status
                 const accLabel = accounts.find((a) => a.id === item.account)?.label
                 const accDisplay = accLabel ? `${accLabel} (${item.account})` : item.account || ""
 
@@ -294,7 +313,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                       </div>
                     </TableCell>
                     <TableCell>
-                      <Badge variant={variant}>{item.status}</Badge>
+                      <Badge variant={variant}>{statusLabel}</Badge>
                     </TableCell>
                     <TableCell>{renderDuration(item)}</TableCell>
                     <TableCell className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">

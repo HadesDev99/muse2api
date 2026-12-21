@@ -1,16 +1,19 @@
 {
-  "version": "2.0.0",
-  "updated_at": "2026-12-21",
+  "version": "2.0.1",
+  "updated_at": "2026-12-22",
   "repo": "https://github.com/HadesDev99/muse2api",
   "highlights": [
+    "2.0.1：修复 Rust Noise Worker 与 Python 客户端在代理静默断连后死等超时导致生图/对话卡死的问题（新增 6 秒 WebSocket Ping 探活、发送/关闭超时限制、30 秒静默与任务完成后自动切回历史轮询并重连）；修复试验场与任务列表计时器跳秒问题并汉化/越化任务状态徽章；修复桌面端轮换 API Key 后重启服务可能被旧密钥覆盖的问题。",
     "2.0.0：新增 Rust Tokio Noise 异步工作进程（muse-noise-worker）与零 Chromium 直连 Noise 协议通道，内存占用降低约 88%，支持 1000+ 并发；账号池与任务存储升级 SQLite WAL 及 O(1)/O(log N) 索引调度（支持十万级账号）；内置 WireGuard（wireproxy）与 HTTP/SOCKS5 代理池及 1:1 自动分配；新增 Anthropic /v1/messages 接口、网页引导登录、批量自动导入、新版侧边栏多语言后台并移除冗余的旧版取 Cookie 扩展与脚本；完成多项安全加固（恒定时间鉴权、安全媒体响应头、127.0.0.1 默认监听、Rust 进程崩溃自动拉起）。",
     "1.6.17：适配 Muse Video 2 与 Muse Image 2，单段视频支持 4 到 30 秒（720P / 24fps / 原生音画同步），新增 muse-video-2.0 / muse-image-2.0，补全 6 种画幅、@Image1/@Video1/@Audio1 标签、video_mode（edit / extend）以及 24h 滚动视频冷却调度与 One-Tap 静默续签。"
   ],
   "highlights_en": [
+    "2.0.1: fixes hanging image, video, and chat generations when proxy WebSockets silently drop by adding 6s WebSocket Ping liveness probes, bounded send/close timeouts, and automatic fallback to history polling with reconnects; fixes Playground and Tasks elapsed timers jumping by multiple seconds and localizes task status badges; prevents Desktop auto-auth from overwriting a rotated API key on service restart.",
     "2.0.0: introduces the Rust Tokio Noise worker sidecar (muse-noise-worker) and direct zero-Chromium Noise transport, cutting container RAM by ~88% and scaling to 1000+ concurrent requests; upgrades persistence to SQLite WAL with O(1)/O(log N) indexed account scheduling (100k+ scale); adds a built-in WireGuard (wireproxy) and HTTP/SOCKS5 proxy pool with 1:1 auto-assign; adds Anthropic /v1/messages, guided web login, batch auto-import, modular VI/EN/ZH sidebar admin UI (removing redundant legacy cookie extension and CLI helper scripts), and security hardening (constant-time auth, safe inline media CSP headers, loopback Docker default, Rust worker auto-restart).",
     "1.6.17: supports Muse Video 2 and Muse Image 2 (4 to 30s clips, 720p, 24fps, native audio) with muse-video-2.0 and muse-image-2.0, all six video aspect ratios, @Image1/@Video1/@Audio1 tags, video_mode (edit and extend), 24h rolling video quota cooldown, and One-Tap silent renewal."
   ],
   "highlights_vi": [
+    "2.0.1: sửa lỗi treo tạo ảnh, video và hội thoại khi kết nối WebSocket qua proxy bị ngắt ngầm (thêm Ping kiểm tra kết nối chết trong 6 giây, giới hạn thời gian gửi/đóng socket và tự chuyển sang kiểm tra lịch sử kèm nối lại); sửa đồng hồ đếm giây bị nhảy cóc ở tab Thử nghiệm và tab Tác vụ, Việt hóa nhãn trạng thái tác vụ; sửa lỗi app Desktop ghi đè khóa cũ sau khi đổi API Key và khởi động lại dịch vụ.",
     "2.0.0: ra mắt Rust Tokio Noise Worker (muse-noise-worker) và kênh giao thức Noise trực tiếp không cần Chromium cho luồng chạy chính, giảm ~88% RAM container và chịu tải 1000+ kết nối đồng thời; nâng cấp lưu trữ sang SQLite WAL kèm bộ lập lịch chỉ mục O(1)/O(log N) cho hàng trăm nghìn tài khoản; tích hợp sẵn kho proxy WireGuard (wireproxy) và HTTP/SOCKS5 có gán tự động 1:1; hỗ trợ Anthropic /v1/messages, đăng nhập trực tiếp trên web, nhập tự động hàng loạt, giao diện quản trị mới (Việt / Anh / Trung, gỡ bỏ tab và công cụ lấy cookie cũ dư thừa) cùng loạt vá bảo mật (so khớp key thời gian hằng số, header CSP an toàn cho media, mặc định nghe 127.0.0.1 trong Docker, tự khởi động lại Rust worker khi lỗi).",
     "1.6.17: hỗ trợ Muse Video 2 và Muse Image 2 (clip 4 đến 30 giây, 720p, 24fps, âm thanh đồng bộ), thêm model muse-video-2.0 và muse-image-2.0, đủ 6 tỉ lệ khung hình, thẻ @Image1/@Video1/@Audio1, chế độ video_mode (edit và extend), cơ chế tạm nghỉ 24 giờ cho video và tự gia hạn ngầm One-Tap."
   ]

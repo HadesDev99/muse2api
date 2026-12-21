@@ -1382,6 +1382,7 @@ class NoiseClient:
                 msg_texts: dict[str, list[str]] = {}
                 task_done_at: float | None = None
                 pending_media_seen = False
+                last_event_at = time.monotonic()
 
                 while time.monotonic() < deadline:
                     if stop_event is not None and stop_event.is_set():
@@ -1525,13 +1526,26 @@ class NoiseClient:
                                 raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {clean}")
                             break
 
+                    if task_done_at is not None and (time.monotonic() - task_done_at) >= 6.0:
+                        self._send_reset(sub_sid)
+                        sub_sid = None
+                        break
+
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
-                    wait_slice = min(2.0 if (stop_event is not None or task_done_at is not None) else 15.0, max(0.5, rem))
+                    wait_slice = min(2.0 if (stop_event is not None or task_done_at is not None) else 10.0, max(0.5, rem))
                     try:
                         ev = self._recv_frame(timeout=wait_slice)
                     except (TimeoutError, socket.timeout, websocket.WebSocketTimeoutException):
+                        if (time.monotonic() - last_event_at) >= 25.0:
+                            log.warning("Noise 订阅静默超时 (25s)，切回历史轮询恢复会话 %s", session_id[:8])
+                            try:
+                                self._send_reset(sub_sid)
+                            except Exception:
+                                pass
+                            sub_sid = None
+                            break
                         continue
                     except (websocket.WebSocketException, OSError, RuntimeError) as exc:
                         log.warning("Noise 订阅流中断 (%s)，切回历史轮询恢复会话 %s", type(exc).__name__, session_id[:8])
@@ -1547,6 +1561,7 @@ class NoiseClient:
 
                     if ev["stream_id"] != sub_sid:
                         continue
+                    last_event_at = time.monotonic()
                     if ev["kind"] == "body_chunk":
                         bc = ev["body_chunk"]
                         if bc["data"]:
@@ -1565,9 +1580,12 @@ class NoiseClient:
             refusal_stable = 0
             last_msg_id = ""
             reconnects = 0
+            first_poll = True
 
             while time.monotonic() < deadline:
-                if self._sleep_cancelable(2.0, stop_event):
+                if first_poll:
+                    first_poll = False
+                elif self._sleep_cancelable(2.0, stop_event):
                     try:
                         self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
                     except Exception:

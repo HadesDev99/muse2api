@@ -472,6 +472,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         let mut msg_texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut task_done_at: Option<Instant> = None;
         let mut pending_media_seen = false;
+        let mut last_event_at = Instant::now();
+        let mut last_probe_at = Instant::now();
 
         'push: while Instant::now() < deadline {
             while let Some(nl) = nd_buf.find('\n') {
@@ -689,6 +691,13 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     }
                     break 'push;
                 }
+                // Even if Muse echoed a pending phrase earlier, fall back to history polling once task.status completed.
+                if done_at.elapsed() >= Duration::from_secs(6) {
+                    if let Some(s) = sub_sid.take() {
+                        conn.send_reset(s).await;
+                    }
+                    break 'push;
+                }
             }
 
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -698,13 +707,15 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             let slice = if task_done_at.is_some() {
                 rem.min(Duration::from_secs(2))
             } else {
-                rem.min(Duration::from_secs(15))
+                rem.min(Duration::from_secs(10))
             };
             match conn.recv_frame(slice).await {
                 Ok(ev) => {
                     if Some(ev.stream_id) != sub_sid {
                         continue;
                     }
+                    last_event_at = Instant::now();
+                    last_probe_at = last_event_at;
                     match ev.kind {
                         ServiceEventKind::BodyChunk(bc) => {
                             if !bc.data.is_empty() {
@@ -722,7 +733,50 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         _ => {}
                     }
                 }
-                Err(e) if e == "timeout" => continue,
+                Err(e) if e == "timeout" => {
+                    if last_event_at.elapsed() >= Duration::from_secs(30) {
+                        if let Some(s) = sub_sid.take() {
+                            conn.send_reset(s).await;
+                        }
+                        break 'push;
+                    }
+                    if last_probe_at.elapsed() >= Duration::from_secs(12) {
+                        last_probe_at = Instant::now();
+                        match conn.probe_alive(rem.min(Duration::from_secs(6))).await {
+                            Ok(Some(ev)) => {
+                                if Some(ev.stream_id) == sub_sid {
+                                    last_event_at = Instant::now();
+                                    match ev.kind {
+                                        ServiceEventKind::BodyChunk(bc) => {
+                                            if !bc.data.is_empty() {
+                                                nd_buf.push_str(&String::from_utf8_lossy(&bc.data));
+                                            }
+                                            if bc.end_body {
+                                                sub_sid = None;
+                                                break 'push;
+                                            }
+                                        }
+                                        ServiceEventKind::Reset(_) => {
+                                            sub_sid = None;
+                                            break 'push;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Ok(None) => continue,
+                            Err(_) => {
+                                sub_sid = None;
+                                if let Ok(fresh) = st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                                    let old = std::mem::replace(&mut conn, fresh);
+                                    old.close().await;
+                                }
+                                break 'push;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Err(_) => {
                     sub_sid = None;
                     if let Ok(fresh) = st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
@@ -743,38 +797,50 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         let mut quota_stable = 0u32;
         let mut refusal_stable = 0u32;
         let mut reconnects = 0u32;
+        let mut first_poll = true;
         let hist_path = format!(
             "/chat/history?limit=25&session_id={}",
             utf8_percent_encode(&session_id, PATH_ENCODE_SET)
         );
 
         while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if first_poll {
+                first_poll = false;
+            } else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
             }
             let resp = conn
-                .request("GET", &hist_path, &[], rem.min(Duration::from_secs(20)))
+                .request("GET", &hist_path, &[], rem.min(Duration::from_secs(15)))
                 .await;
             let (h_code, _, h_body) = match resp {
-                Ok(r) => r,
+                Ok(r) => {
+                    reconnects = 0;
+                    r
+                }
                 Err(e) => {
                     reconnects += 1;
-                    if reconnects > 3 || Instant::now() >= deadline {
+                    if reconnects > 4 || Instant::now() >= deadline {
                         result = Some(Err(("generation", format!("Noise 轮询断连: {e}"))));
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
                     match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(&mut conn, fresh);
                             old.close().await;
+                            first_poll = true;
                             continue;
                         }
                         Err(ce) => {
-                            result = Some(Err(("generation", format!("Noise 重连失败: {ce}"))));
-                            break;
+                            if reconnects >= 4 || Instant::now() >= deadline {
+                                result = Some(Err(("generation", format!("Noise 重连失败: {ce}"))));
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }
@@ -900,8 +966,9 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
                 continue;
             }
-            if !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0 && is_daemon_idle(&mut conn).await
-            {
+            let settled = (!is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0)
+                || (txt_stable >= 15 && elapsed > 30.0);
+            if settled && is_daemon_idle(&mut conn).await {
                 let clean = clean_text(&cur_txt, 240);
                 if is_quota_exhausted(&cur_txt) {
                     result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
@@ -943,8 +1010,8 @@ async fn handle_chat_stream(State(st): State<Arc<AppState>>, Json(req): Json<Cha
     let st_bg = st.clone();
     tokio::spawn(async move {
         st_bg.active_tasks.fetch_add(1, Ordering::Relaxed);
+        let _guard = ActiveGuard(st_bg.clone());
         run_chat_stream(st_bg.clone(), req, tx).await;
-        st_bg.active_tasks.fetch_sub(1, Ordering::Relaxed);
     });
     let stream = ReceiverStream(rx);
     Response::builder()
@@ -1020,6 +1087,7 @@ async fn run_chat_stream(
     if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
         sub_sid = Some(sid);
         let mut current_mid = String::new();
+        let mut last_probe_at = Instant::now();
         'push: while Instant::now() < deadline {
             if tx.is_closed() {
                 let _ = conn
@@ -1090,6 +1158,7 @@ async fn run_chat_stream(
                     if Some(ev.stream_id) != sub_sid {
                         continue;
                     }
+                    last_probe_at = Instant::now();
                     match ev.kind {
                         ServiceEventKind::BodyChunk(bc) => {
                             if !bc.data.is_empty() {
@@ -1114,7 +1183,49 @@ async fn run_chat_stream(
                         _ => {}
                     }
                 }
-                Err(e) if e == "timeout" => continue,
+                Err(e) if e == "timeout" => {
+                    if last_probe_at.elapsed() >= Duration::from_secs(12) {
+                        last_probe_at = Instant::now();
+                        match conn.probe_alive(rem.min(Duration::from_secs(6))).await {
+                            Ok(Some(ev)) => {
+                                if Some(ev.stream_id) == sub_sid {
+                                    match ev.kind {
+                                        ServiceEventKind::BodyChunk(bc) => {
+                                            if !bc.data.is_empty() {
+                                                nd_buf.push_str(&String::from_utf8_lossy(&bc.data));
+                                            }
+                                            if bc.end_body {
+                                                sub_sid = None;
+                                                if !sent.is_empty() {
+                                                    can_reuse = true;
+                                                    finished = true;
+                                                }
+                                                break 'push;
+                                            }
+                                        }
+                                        ServiceEventKind::Reset(_) => {
+                                            sub_sid = None;
+                                            if !sent.is_empty() {
+                                                finished = true;
+                                            }
+                                            break 'push;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Ok(None) => continue,
+                            Err(_) => {
+                                sub_sid = None;
+                                if !sent.is_empty() {
+                                    finished = true;
+                                }
+                                break 'push;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Err(_) => {
                     sub_sid = None;
                     if !sent.is_empty() {
