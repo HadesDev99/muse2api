@@ -44,8 +44,8 @@ jobs:
           python -c '
           import json, sys
           tag_ver = sys.argv[1]
-          v_json = json.load(open("version.json"))["version"]
-          t_conf = json.load(open("desktop/src-tauri/tauri.conf.json"))["version"]
+          v_json = json.load(open("version.json", encoding="utf-8"))["version"]
+          t_conf = json.load(open("desktop/src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
           assert v_json == tag_ver and t_conf == tag_ver, (
               f"Tag {tag_ver} does not match version.json ({v_json}) or tauri.conf.json ({t_conf})"
           )
@@ -55,7 +55,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
