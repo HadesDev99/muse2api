@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Build all desktop sidecars for Muse2API (Rust worker, wireproxy, PyInstaller backend).
+
+Works on both macOS and Windows (locally or in GitHub Actions):
+  python3 desktop/build_sidecars.py
+  python3 desktop/build_sidecars.py --target x86_64-apple-darwin
+  python3 desktop/build_sidecars.py --skip-rust --skip-wireproxy
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_DIR = ROOT / "desktop"
+TAURI_DIR = DESKTOP_DIR / "src-tauri"
+BINARIES_DIR = TAURI_DIR / "binaries"
+RESOURCES_SERVER_DIR = TAURI_DIR / "resources" / "server"
+ICONS_DIR = TAURI_DIR / "icons"
+BUILD_TMP_DIR = DESKTOP_DIR / ".build"
+
+WIREPROXY_PKG = "github.com/windtf/wireproxy/cmd/wireproxy@v1.1.3"
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    print(f"[build] $ {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, check=True)
+
+
+def detect_rust_target() -> str:
+    out = subprocess.check_output(["rustc", "-vV"], text=True)
+    for line in out.splitlines():
+        if line.startswith("host:"):
+            return line.split(":", 1)[1].strip()
+    raise RuntimeError("Could not detect Rust host target triple via rustc -vV")
+
+
+def target_to_go_env(target: str) -> tuple[str, str]:
+    t = target.lower()
+    if "windows" in t:
+        goos = "windows"
+    elif "apple-darwin" in t:
+        goos = "darwin"
+    elif "linux" in t:
+        goos = "linux"
+    else:
+        raise ValueError(f"Unsupported Rust target OS: {target}")
+
+    if t.startswith(("aarch64-", "arm64-")):
+        goarch = "arm64"
+    elif t.startswith(("x86_64-", "amd64-")):
+        goarch = "amd64"
+    else:
+        raise ValueError(f"Unsupported Rust target architecture: {target}")
+    return goos, goarch
+
+
+def is_windows_target(target: str) -> bool:
+    return "windows" in target.lower()
+
+
+def chmod_exec(path: Path) -> None:
+    if os.name != "nt":
+        mode = path.stat().st_mode
+        path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def build_rust_worker(target: str, explicit_target: bool) -> Path:
+    rust_dir = ROOT / "rust-worker"
+    cmd = ["cargo", "build", "--release"]
+    if explicit_target:
+        cmd.extend(["--target", target])
+    run(cmd, cwd=rust_dir)
+
+    ext = ".exe" if is_windows_target(target) else ""
+    src = (
+        rust_dir / "target" / target / "release" / f"muse-noise-worker{ext}"
+        if explicit_target
+        else rust_dir / "target" / "release" / f"muse-noise-worker{ext}"
+    )
+    if not src.is_file():
+        raise FileNotFoundError(f"Compiled Rust worker not found: {src}")
+
+    BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+    dst = BINARIES_DIR / f"muse-noise-worker-{target}{ext}"
+    shutil.copy2(src, dst)
+    chmod_exec(dst)
+    print(f"[build] Ready: {dst} ({dst.stat().st_size:,} bytes)", flush=True)
+    return dst
+
+
+def build_wireproxy(target: str) -> Path:
+    goos, goarch = target_to_go_env(target)
+    ext = ".exe" if goos == "windows" else ""
+    BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="muse2api-wireproxy-") as tmp:
+        gopath = Path(tmp) / "gopath"
+        gopath.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["CGO_ENABLED"] = "0"
+        env["GOOS"] = goos
+        env["GOARCH"] = goarch
+        env["GOPATH"] = str(gopath)
+        # Clear GOBIN so cross-compilation is permitted by go install.
+        env.pop("GOBIN", None)
+
+        run(["go", "install", WIREPROXY_PKG], env=env)
+
+        candidates = [
+            gopath / "bin" / f"{goos}_{goarch}" / f"wireproxy{ext}",
+            gopath / "bin" / f"wireproxy{ext}",
+        ]
+        src = next((p for p in candidates if p.is_file()), None)
+        if src is None:
+            raise FileNotFoundError(f"wireproxy binary not produced in {gopath / 'bin'}")
+
+        dst = BINARIES_DIR / f"wireproxy-{target}{ext}"
+        shutil.copy2(src, dst)
+        chmod_exec(dst)
+        print(f"[build] Ready: {dst} ({dst.stat().st_size:,} bytes)", flush=True)
+        return dst
+
+
+def build_python_server(python_bin: str) -> Path:
+    for asset in ("admin.html", "guided_login.html", "version.json"):
+        if not (ROOT / asset).is_file():
+            raise FileNotFoundError(f"Required backend asset missing: {ROOT / asset}")
+
+    work_dir = BUILD_TMP_DIR / "pyinstaller-work"
+    dist_dir = BUILD_TMP_DIR / "pyinstaller-dist"
+    spec_dir = BUILD_TMP_DIR / "pyinstaller-spec"
+    for d in (work_dir, dist_dir, spec_dir):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
+
+    sep = ";" if os.name == "nt" else ":"
+    cmd = [
+        python_bin,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--name",
+        "muse2api-server",
+        "--distpath",
+        str(dist_dir),
+        "--workpath",
+        str(work_dir),
+        "--specpath",
+        str(spec_dir),
+        "--paths",
+        str(ROOT),
+        "--add-data",
+        f"{ROOT / 'admin.html'}{sep}.",
+        "--add-data",
+        f"{ROOT / 'guided_login.html'}{sep}.",
+        "--add-data",
+        f"{ROOT / 'version.json'}{sep}.",
+        "--collect-all",
+        "curl_cffi",
+        "--collect-all",
+        "certifi",
+        "--hidden-import",
+        "_cffi_backend",
+        "--hidden-import",
+        "uvicorn.logging",
+        "--hidden-import",
+        "uvicorn.loops.auto",
+        "--hidden-import",
+        "uvicorn.loops.asyncio",
+        "--hidden-import",
+        "uvicorn.protocols.http.auto",
+        "--hidden-import",
+        "uvicorn.protocols.http.h11_impl",
+        "--hidden-import",
+        "uvicorn.protocols.websockets.auto",
+        "--hidden-import",
+        "uvicorn.protocols.websockets.websockets_impl",
+        "--hidden-import",
+        "uvicorn.protocols.websockets.wsproto_impl",
+        "--hidden-import",
+        "uvicorn.lifespan.on",
+        "--hidden-import",
+        "uvicorn.lifespan.off",
+        "--hidden-import",
+        "multipart",
+        "--hidden-import",
+        "python_multipart",
+        "--exclude-module",
+        "tkinter",
+        "--exclude-module",
+        "pytest",
+        str(DESKTOP_DIR / "backend_entry.py"),
+    ]
+    run(cmd, cwd=ROOT)
+
+    built_dir = dist_dir / "muse2api-server"
+    if not built_dir.is_dir():
+        raise FileNotFoundError(f"PyInstaller output directory missing: {built_dir}")
+
+    if RESOURCES_SERVER_DIR.exists():
+        shutil.rmtree(RESOURCES_SERVER_DIR)
+    RESOURCES_SERVER_DIR.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(built_dir, RESOURCES_SERVER_DIR, symlinks=True)
+
+    exe_name = "muse2api-server.exe" if os.name == "nt" else "muse2api-server"
+    server_exe = RESOURCES_SERVER_DIR / exe_name
+    if not server_exe.is_file():
+        raise FileNotFoundError(f"Packaged server binary missing: {server_exe}")
+    chmod_exec(server_exe)
+    print(f"[build] Ready: {RESOURCES_SERVER_DIR}", flush=True)
+    return server_exe
+
+
+def _write_png(path: Path, size: int, pixels: bytes) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    stride = size * 4
+    for y in range(size):
+        raw.append(0)
+        raw.extend(pixels[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), level=9))
+        + chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def render_master_icon_png(dest: Path, size: int = 1024) -> None:
+    """Render a crisp rounded-square Muse2API app icon PNG using stdlib only."""
+    buf = bytearray(size * size * 4)
+    radius = size * 0.22
+    pad = size * 0.05
+    inner_min = pad
+    inner_max = size - pad
+
+    # Simple geometric M emblem coordinates in normalized [0, 1] box
+    def in_m_glyph(nx: float, ny: float) -> bool:
+        if ny < 0.27 or ny > 0.75 or nx < 0.22 or nx > 0.78:
+            return False
+        # Left vertical stem
+        if 0.22 <= nx <= 0.325:
+            return True
+        # Right vertical stem
+        if 0.675 <= nx <= 0.78:
+            return True
+        # Left diagonal into center V
+        if 0.29 <= nx <= 0.50:
+            t = (nx - 0.29) / (0.50 - 0.29)
+            cy = 0.27 + t * (0.59 - 0.27)
+            if abs(ny - cy) <= 0.062:
+                return True
+        # Right diagonal out of center V
+        if 0.50 <= nx <= 0.71:
+            t = (nx - 0.50) / (0.71 - 0.50)
+            cy = 0.59 - t * (0.59 - 0.27)
+            if abs(ny - cy) <= 0.062:
+                return True
+        return False
+
+    for y in range(size):
+        ny = (y + 0.5) / size
+        row_off = y * size * 4
+        for x in range(size):
+            nx = (x + 0.5) / size
+            # Signed distance to rounded rectangle
+            cx = min(max(x + 0.5, inner_min + radius), inner_max - radius)
+            cy = min(max(y + 0.5, inner_min + radius), inner_max - radius)
+            dx = (x + 0.5) - cx
+            dy = (y + 0.5) - cy
+            dist = (dx * dx + dy * dy) ** 0.5 - radius
+            if dist > 1.0:
+                continue
+            alpha = 255 if dist <= -0.5 else int(max(0.0, min(1.0, 0.5 - dist)) * 255)
+
+            # Deep navy to cyan/indigo diagonal gradient
+            g = (nx * 0.6 + ny * 0.4)
+            r = int(14 + g * 46)
+            gr = int(32 + g * 128)
+            b = int(76 + g * 158)
+
+            # Subtle inner highlight ring
+            if -size * 0.018 < dist < 0.0:
+                r = min(255, r + 35)
+                gr = min(255, gr + 45)
+                b = min(255, b + 55)
+
+            if in_m_glyph(nx, ny):
+                r, gr, b = 248, 252, 255
+
+            idx = row_off + x * 4
+            buf[idx] = r
+            buf[idx + 1] = gr
+            buf[idx + 2] = b
+            buf[idx + 3] = alpha
+
+    _write_png(dest, size, bytes(buf))
+    print(f"[build] Generated master icon: {dest}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build sidecars for Muse2API Desktop")
+    parser.add_argument("--target", default="", help="Rust target triple override")
+    parser.add_argument("--python", default=sys.executable, help="Python interpreter with PyInstaller installed")
+    parser.add_argument("--skip-rust", action="store_true", help="Skip building muse-noise-worker")
+    parser.add_argument("--skip-wireproxy", action="store_true", help="Skip building wireproxy")
+    parser.add_argument("--skip-python", action="store_true", help="Skip PyInstaller backend bundle")
+    parser.add_argument("--gen-master-icon", action="store_true", help="Only render desktop/src-tauri/icons/app-icon.png")
+    args = parser.parse_args()
+
+    if args.gen_master_icon:
+        render_master_icon_png(ICONS_DIR / "app-icon.png")
+        return 0
+
+    explicit_target = bool(args.target.strip())
+    target = args.target.strip() or detect_rust_target()
+    print(f"[build] Host={platform.system()}/{platform.machine()} Target={target}", flush=True)
+
+    if not args.skip_rust:
+        build_rust_worker(target, explicit_target)
+    if not args.skip_wireproxy:
+        build_wireproxy(target)
+    if not args.skip_python:
+        build_python_server(args.python)
+
+    print("[build] All requested sidecars are ready.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

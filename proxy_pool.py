@@ -211,8 +211,11 @@ class ProxyPoolManager:
         self._runtime_dir = os.path.join(tempfile.gettempdir(), f"muse2api-wg-{suffix}")
 
     def wireproxy_available(self) -> bool:
-        bin_path = getattr(self.cfg, "wireproxy_bin", "/usr/local/bin/wireproxy")
-        return bool(bin_path and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK))
+        default_bin = "wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy"
+        bin_path = getattr(self.cfg, "wireproxy_bin", default_bin)
+        if not bin_path or not os.path.isfile(bin_path):
+            return False
+        return True if os.name == "nt" else os.access(bin_path, os.X_OK)
 
     def _save(self) -> None:
         _write_json(self.cfg.proxies_file, self.entries)
@@ -250,7 +253,7 @@ class ProxyPoolManager:
         if proc is not None and proc.poll() is None:
             pid_num = proc.pid if isinstance(proc.pid, int) and proc.pid > 1 else None
             try:
-                if pid_num is not None:
+                if os.name != "nt" and pid_num is not None and hasattr(os, "killpg"):
                     os.killpg(pid_num, signal.SIGTERM)
                 else:
                     proc.terminate()
@@ -262,8 +265,8 @@ class ProxyPoolManager:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 try:
-                    if pid_num is not None:
-                        os.killpg(pid_num, signal.SIGKILL)
+                    if os.name != "nt" and pid_num is not None and hasattr(os, "killpg"):
+                        os.killpg(pid_num, getattr(signal, "SIGKILL", signal.SIGTERM))
                     else:
                         proc.kill()
                 except ProcessLookupError:
@@ -301,8 +304,9 @@ class ProxyPoolManager:
             except OSError:
                 pass
             port = int(entry["local_port"])
+            wg_conf_ref = dst_wg.replace("\\", "/") if os.name == "nt" else dst_wg
             with open(dst_proxy, "w", encoding="utf-8") as pf:
-                pf.write(f"WGConfig = {dst_wg}\n\n[http]\nBindAddress = 0.0.0.0:{port}\n")
+                pf.write(f"WGConfig = {wg_conf_ref}\n\n[http]\nBindAddress = 0.0.0.0:{port}\n")
             log_path = self._runtime_log_file(pid)
             fh = open(log_path, "wb")
             try:
@@ -310,12 +314,21 @@ class ProxyPoolManager:
                 wp_env.setdefault("GOMAXPROCS", "1")
                 wp_env.setdefault("GOMEMLIMIT", "10MiB")
                 wp_env.setdefault("GOGC", "20")
+                popen_kwargs: dict = {
+                    "stdout": fh,
+                    "stderr": fh,
+                    "env": wp_env,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
                 proc = subprocess.Popen(
                     [self.cfg.wireproxy_bin, "-c", dst_proxy],
-                    stdout=fh,
-                    stderr=fh,
-                    env=wp_env,
-                    start_new_session=True,
+                    **popen_kwargs,
                 )
             except Exception as exc:
                 fh.close()

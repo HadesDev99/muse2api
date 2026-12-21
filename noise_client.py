@@ -17,6 +17,7 @@ import os
 import re
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -39,13 +40,22 @@ EVP_CTRL_GCM_SET_TAG = 0x11
 
 
 def _load_libcrypto():
-    candidates = [
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        for name in ("libcrypto.dylib", "libcrypto.3.dylib", "libcrypto-3-x64.dll", "libcrypto-3.dll"):
+            p = os.path.join(meipass, name)
+            if os.path.isfile(p):
+                candidates.append(p)
+    candidates.extend([
         ctypes.util.find_library("crypto"),
         "libcrypto.so.3",
         "libcrypto.so.1.1",
+        "libcrypto-3-x64.dll",
+        "libcrypto-3.dll",
         "/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib",
         "/usr/local/opt/openssl@3/lib/libcrypto.dylib",
-    ]
+    ])
     for cand in candidates:
         if not cand:
             continue

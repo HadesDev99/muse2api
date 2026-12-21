@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Muse2API Desktop splash and local controls",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "clipboard-manager:default",
+    "allow-get-boot-status",
+    "allow-restart-backend",
+    "allow-open-data-dir"
+  ]
+}

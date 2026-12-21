@@ -33,6 +33,7 @@ wheels/
 # Runtime & User Data
 data/accounts.json
 data/proxies.json
+data/admin_auth.json
 data/wireguard/
 data/tasks.json
 data/muse2api.db*
@@ -70,3 +71,15 @@ Thumbs.db
 
 # Independent generation queue settings
 data/generation-queue.json
+
+# Desktop app build artifacts
+desktop/.build/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/resources/
+desktop/src-tauri/gen/
+
+# Admin web build artifacts
+web/node_modules/
+web/dist/
+

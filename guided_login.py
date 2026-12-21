@@ -51,6 +51,7 @@ def detect_chromium(configured_path: str = "") -> str | None:
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         ])
     elif sys.platform.startswith("linux"):
         candidates.extend([
@@ -70,6 +71,12 @@ def detect_chromium(configured_path: str = "") -> str | None:
             if base:
                 candidates.append(
                     str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+                )
+        for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(
+                    str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
                 )
 
     for candidate in candidates:
@@ -492,7 +499,10 @@ def _terminate_process(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        if os.name != "nt" and hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
     except ProcessLookupError:
         return
     except Exception:
@@ -504,7 +514,10 @@ def _terminate_process(proc: subprocess.Popen) -> None:
         proc.wait(timeout=4)
     except Exception:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if os.name != "nt" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            else:
+                proc.kill()
         except ProcessLookupError:
             pass
         except Exception:
@@ -783,12 +796,18 @@ class GuidedLoginManager:
                     cmd.append("--no-sandbox")
             cmd.append(start_url)
 
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if headless:
+                    flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                popen_kwargs["creationflags"] = flags
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
 
             deadline = time.monotonic() + max(30, int(timeout))
             ws_url: str | None = None

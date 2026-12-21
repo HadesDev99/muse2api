@@ -1,0 +1,114 @@
+import { useState } from "react"
+import { toast } from "sonner"
+import { InfoHint } from "@/components/InfoHint"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
+import type { ApiFn } from "@/lib/api"
+import type { TextKey } from "@/lib/i18n"
+
+interface ImportCookieDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  api: ApiFn
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+  onImported: () => Promise<void> | void
+}
+
+export function ImportCookieDialog({
+  open,
+  onOpenChange,
+  api,
+  tr,
+  onImported,
+}: ImportCookieDialogProps) {
+  const [raw, setRaw] = useState("")
+  const [label, setLabel] = useState("")
+  const [busy, setBusy] = useState(false)
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const clean = raw.trim()
+    if (!clean) {
+      toast.warning(tr("toast_cookie_empty"))
+      return
+    }
+    const lines = clean.split("\n").map((s) => s.trim()).filter(Boolean)
+    const body = lines.length > 1 ? { batch: clean } : { label: label.trim(), cookie_header: clean }
+
+    setBusy(true)
+    try {
+      const r = await api<{ count?: number; warning?: string }>("/admin/accounts", {
+        method: "POST",
+        body,
+      })
+      if (r.warning) toast.warning(r.warning)
+      else toast.success(tr("toast_imported_count", { n: r.count || 1 }))
+      setRaw("")
+      setLabel("")
+      onOpenChange(false)
+      await onImported()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
+          <DialogHeader>
+            <DialogTitle>
+              <span>{tr("dlg_cookie_title")}</span>
+              <InfoHint text={tr("dlg_cookie_hint")} />
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="grid gap-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="import-cookie-text">{tr("label_cookie_text")}</Label>
+              <Textarea
+                id="import-cookie-text"
+                rows={4}
+                value={raw}
+                onChange={(e) => setRaw(e.target.value)}
+                placeholder={tr("placeholder_cookie")}
+                className="font-mono text-xs"
+                autoFocus
+              />
+            </div>
+
+            <div className="grid gap-1.5">
+              <Label htmlFor="import-cookie-label">{tr("label_account_label")}</Label>
+              <Input
+                id="import-cookie-label"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder={tr("placeholder_label")}
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+              {tr("btn_cancel")}
+            </Button>
+            <Button type="submit" size="sm" disabled={busy || !raw.trim()}>
+              {tr("btn_import")}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}

@@ -1,0 +1,112 @@
+"""Cross-platform and desktop bundle compatibility tests."""
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+import guided_login
+import proxy_pool
+import rust_bridge
+
+
+class _FakeProc:
+    def __init__(self, pid: int = 12345, timeout_once: bool = False):
+        self.pid = pid
+        self.terminated = False
+        self.killed = False
+        self._timeout_once = timeout_once
+        self._alive = True
+
+    def poll(self):
+        return None if self._alive else 0
+
+    def terminate(self):
+        self.terminated = True
+        if not self._timeout_once:
+            self._alive = False
+
+    def kill(self):
+        self.killed = True
+        self._alive = False
+
+    def wait(self, timeout=None):
+        if self._timeout_once:
+            self._timeout_once = False
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 1)
+        self._alive = False
+        return 0
+
+
+class CrossPlatformPackagingTests(unittest.TestCase):
+    def test_rust_bridge_finds_windows_exe(self):
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "muse-noise-worker.exe"
+            exe.write_bytes(b"MZ")
+            cfg = SimpleNamespace(rust_worker_bin=str(exe))
+            with mock.patch.object(rust_bridge.os, "name", "nt"):
+                self.assertEqual(rust_bridge._find_binary(cfg), str(exe))
+
+    def test_proxy_pool_stop_proc_windows_uses_terminate_and_kill(self):
+        with TemporaryDirectory() as tmp:
+            cfg = SimpleNamespace(
+                data_dir=tmp,
+                proxies_file=os.path.join(tmp, "proxies.json"),
+                wireguard_dir=os.path.join(tmp, "wireguard"),
+                wireproxy_bin=os.path.join(tmp, "wireproxy.exe"),
+            )
+            mgr = proxy_pool.ProxyPoolManager(cfg)
+            proc = _FakeProc(timeout_once=True)
+            mgr._procs["wg1"] = proc
+            with mock.patch.object(proxy_pool.os, "name", "nt"):
+                mgr._stop_proc("wg1")
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.killed)
+
+    def test_guided_login_terminate_windows_uses_terminate_and_kill(self):
+        proc = _FakeProc(timeout_once=True)
+        with mock.patch.object(guided_login.os, "name", "nt"):
+            guided_login._terminate_process(proc)
+        self.assertTrue(proc.terminated)
+        self.assertTrue(proc.killed)
+
+    def test_wireproxy_available_windows_checks_file(self):
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "wireproxy.exe"
+            exe.write_bytes(b"MZ")
+            cfg = SimpleNamespace(
+                data_dir=tmp,
+                proxies_file=os.path.join(tmp, "proxies.json"),
+                wireguard_dir=os.path.join(tmp, "wireguard"),
+                wireproxy_bin=str(exe),
+            )
+            mgr = proxy_pool.ProxyPoolManager(cfg)
+            with mock.patch.object(proxy_pool.os, "name", "nt"):
+                self.assertTrue(mgr.wireproxy_available())
+
+    def test_updater_manifest_builder_maps_mac_and_windows(self):
+        from tools.build_updater_manifest import build_manifest
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Muse2API_aarch64.app.tar.gz").write_bytes(b"mac")
+            (root / "Muse2API_aarch64.app.tar.gz.sig").write_text("MAC_SIG\n", encoding="utf-8")
+            (root / "Muse2API_2.0.1_x64-setup.exe").write_bytes(b"win")
+            (root / "Muse2API_2.0.1_x64-setup.exe.sig").write_text("WIN_SIG\n", encoding="utf-8")
+            manifest = build_manifest("v2.0.1", "HadesDev99/muse2api", "v2.0.1", root)
+            self.assertEqual(manifest["version"], "2.0.1")
+            self.assertEqual(manifest["platforms"]["darwin-aarch64"]["signature"], "MAC_SIG")
+            self.assertEqual(manifest["platforms"]["windows-x86_64"]["signature"], "WIN_SIG")
+            self.assertTrue(
+                manifest["platforms"]["windows-x86_64"]["url"].endswith(
+                    "/v2.0.1/Muse2API_2.0.1_x64-setup.exe"
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>muse2api · Đăng nhập Muse trực tuyến</title>
+<title>muse2api: Đăng nhập Muse trực tuyến</title>
 <style>
   :root{
     --bg:#0a0e17; --bg2:#0e1421; --panel:#121a2b; --line:#20293d; --line2:#2b3550;
@@ -123,7 +123,7 @@ function setLang(v) {
 
 const DICT = {
   en: {
-    'muse2api · Đăng nhập Muse trực tuyến': 'muse2api · Guided Muse Login',
+    'muse2api: Đăng nhập Muse trực tuyến': 'muse2api: Guided Muse Login',
     'Quay lại': 'Back',
     'Tải lại': 'Reload',
     'Đang kết nối trình duyệt từ xa…': 'Connecting to remote browser…',
@@ -133,7 +133,7 @@ const DICT = {
     'Đang kết nối màn hình trình duyệt…': 'Connecting to browser screen…',
     'Đóng trang này': 'Close this tab',
     'Đang khởi động trình duyệt tạm…': 'Starting temporary browser…',
-    'Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai': 'Connected — click on the screen and sign in to Muse.ai',
+    'Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai': 'Connected, click on the screen and sign in to Muse.ai',
     'Đang lưu Cookie vào Pool tài khoản…': 'Saving cookies to Account Pool…',
     'Đăng nhập thành công!': 'Login succeeded!',
     'Đã hủy đăng nhập': 'Login cancelled',
@@ -144,7 +144,7 @@ const DICT = {
     'Đã thêm tài khoản mới: ': 'Account added: ',
   },
   zh: {
-    'muse2api · Đăng nhập Muse trực tuyến': 'muse2api · 在线引导登录',
+    'muse2api: Đăng nhập Muse trực tuyến': 'muse2api: 在线引导登录',
     'Quay lại': '返回',
     'Tải lại': '刷新',
     'Đang kết nối trình duyệt từ xa…': '正在连接远程浏览器…',
@@ -154,7 +154,7 @@ const DICT = {
     'Đang kết nối màn hình trình duyệt…': '正在连接浏览器画面…',
     'Đóng trang này': '关闭此页',
     'Đang khởi động trình duyệt tạm…': '正在启动临时浏览器…',
-    'Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai': '已连接 — 请点击画面完成 Muse.ai 登录',
+    'Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai': '已连接，请点击画面完成 Muse.ai 登录',
     'Đang lưu Cookie vào Pool tài khoản…': '正在保存 Cookie 到账号池…',
     'Đăng nhập thành công!': '登录成功！',
     'Đã hủy đăng nhập': '登录已取消',
@@ -173,7 +173,7 @@ function tr(s) {
 
 document.documentElement.lang = LANG;
 document.getElementById('langSel').value = LANG;
-document.title = tr('muse2api · Đăng nhập Muse trực tuyến');
+document.title = tr('muse2api: Đăng nhập Muse trực tuyến');
 document.querySelectorAll('[data-t]').forEach(el => { el.textContent = tr(el.dataset.t); });
 document.querySelectorAll('[data-p]').forEach(el => { el.placeholder = tr(el.dataset.p); });
 
@@ -292,7 +292,7 @@ function cancelSession() {
 function connect() {
   ws = new WebSocket(wsUrl);
   ws.onopen = () => {
-    setBadge(tr('Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
+    setBadge(tr('Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
   };
   ws.onmessage = (event) => {
     let msg;
@@ -316,13 +316,13 @@ function connect() {
       if (msg.status === 'starting') {
         setBadge(tr('Đang khởi động trình duyệt tạm…'), 'info');
       } else if (msg.status === 'waiting_login') {
-        setBadge(tr('Đã kết nối — hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
+        setBadge(tr('Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
       } else if (msg.status === 'saving') {
         setBadge(tr('Đang lưu Cookie vào Pool tài khoản…'), 'info');
       } else if (msg.status === 'succeeded') {
         finished = true;
         const prefix = msg.updated ? tr('Đã cập nhật tài khoản: ') : tr('Đã thêm tài khoản mới: ');
-        const desc = `${prefix}${msg.label || ''} (${msg.account_id || ''}) · ${msg.cookie_count || 0} cookies`;
+        const desc = `${prefix}${msg.label || ''} (${msg.account_id || ''}), ${msg.cookie_count || 0} cookies`;
         setBadge(tr('Đăng nhập thành công!'), 'ok');
         doneTitle.textContent = tr('Đăng nhập thành công!');
         doneDesc.textContent = desc;

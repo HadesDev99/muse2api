@@ -1,78 +1,45 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CJK_RE = /[\u4e00-\u9fff]/;
+const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
 
-// 1. Check admin.html script syntax, default lang, dictionary parity, and zero CJK in VI translations
+// 1. Verify rebuilt shadcn admin.html exists, defaults to vi, and has zero raw middots/dashes in web/src
 {
   const html = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
-  assert.match(html, /<option value="vi">Tiếng Việt<\/option>/);
-  assert.match(html, /HadesDev99\/muse2api/);
+  assert.match(html, /<html lang="vi"/, 'admin.html must default to lang="vi"');
+  assert.match(html, /HadesDev99\/muse2api/, 'admin.html must reference repo');
 
-  const scriptStart = html.lastIndexOf('<script>') + 8;
-  const scriptEnd = html.lastIndexOf('</script>');
-  const script = html.slice(scriptStart, scriptEnd);
-  new Function(script);
+  const i18nMod = await import(path.join(ROOT, 'web', 'src', 'lib', 'i18n.ts'));
+  assert.equal(i18nMod.loadInitialLang(), 'vi', 'default language must be vi');
 
-  const endMarker = script.indexOf('const HAN_RE');
-  assert.notEqual(endMarker, -1, 'HAN_RE marker missing in admin.html');
+  // Verify VI dictionary has zero CJK and zero middots/dashes
+  const i18nSrc = fs.readFileSync(path.join(ROOT, 'web', 'src', 'lib', 'i18n.ts'), 'utf8');
+  const viBlockStart = i18nSrc.indexOf('const VI = {');
+  const viBlockEnd = i18nSrc.indexOf('} as const', viBlockStart);
+  assert.ok(viBlockStart !== -1 && viBlockEnd !== -1, 'VI dictionary block missing');
+  const viBlock = i18nSrc.slice(viBlockStart, viBlockEnd);
+  assert.ok(!CJK_RE.test(viBlock), 'CJK leaked into VI dictionary');
+  assert.ok(!FORBIDDEN_PUNCT_RE.test(i18nSrc), 'middots or em/en dashes found in i18n.ts');
 
-  const ctx = {
-    localStorage: { getItem: () => null },
-    navigator: { language: 'en-US' },
-  };
-  vm.createContext(ctx);
-  vm.runInContext(
-    script.slice(0, endMarker) +
-      '; this._out = {LANG, I18N_EN, I18N_VI, I18N_EN_HTML, I18N_VI_HTML, I18N_EN_PATTERNS, I18N_VI_PATTERNS};',
-    ctx,
-  );
-  const { LANG, I18N_EN, I18N_VI, I18N_EN_HTML, I18N_VI_HTML, I18N_VI_PATTERNS } = ctx._out;
-  assert.equal(LANG, 'vi', 'admin.html default LANG must be vi');
-
-  for (const k of Object.keys(I18N_EN)) {
-    assert.ok(Object.prototype.hasOwnProperty.call(I18N_VI, k), `Missing I18N_VI key: ${k}`);
-  }
-  for (const k of Object.keys(I18N_EN_HTML)) {
-    assert.ok(Object.prototype.hasOwnProperty.call(I18N_VI_HTML, k), `Missing I18N_VI_HTML key: ${k}`);
-  }
-  for (const [k, v] of Object.entries(I18N_VI)) {
-    assert.ok(!CJK_RE.test(v), `CJK leaked into I18N_VI[${k}]: ${v}`);
-  }
-  for (const [k, v] of Object.entries(I18N_VI_HTML)) {
-    assert.ok(!CJK_RE.test(v), `CJK leaked into I18N_VI_HTML[${k}]`);
-  }
-  for (const [re, rep] of I18N_VI_PATTERNS) {
-    assert.ok(!CJK_RE.test(rep), `CJK leaked into I18N_VI_PATTERNS[${re}]: ${rep}`);
-  }
-
-  // Test t() translation in vi mode for sample backend/UI strings
-  const tCtx = {
-    localStorage: { getItem: () => null },
-    navigator: { language: 'en-US' },
-  };
-  vm.createContext(tCtx);
-  const tEnd = script.indexOf('const I18N_ATTRS');
-  vm.runInContext(script.slice(0, tEnd) + '; this._t = t;', tCtx);
+  // Verify server message translation produces clean VI without CJK or middots/dashes
   const samples = [
-    '服务返回网关错误 (HTTP 502)，请稍后重试；持续失败请查看服务器日志',
-    '服务暂时不可用 (HTTP 503)，可能正在重启或过载，请稍后重试',
     '会话有效 · 自动保活 (VM: RUNNING)',
     '缺少核心 cookie：hatch_sess，该账号可能无法生成',
-    '排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限',
-    '确定从 https://github.com/HadesDev99/muse2api / main 更新并重启服务吗？',
+    '代理已修改，请重新测试',
+    '代理配置已保存，账号浏览器状态待测试',
   ];
   for (const s of samples) {
-    const translated = tCtx._t(s);
-    assert.ok(!CJK_RE.test(translated), `Sample did not translate cleanly to vi: ${s} -> ${translated}`);
+    const out = i18nMod.translateServerMessage(s, 'vi');
+    assert.ok(!CJK_RE.test(out), `Server sample did not translate cleanly to vi: ${s} -> ${out}`);
+    assert.ok(!FORBIDDEN_PUNCT_RE.test(out), `Forbidden dash/middot in translated output: ${out}`);
   }
 }
 
-// 2. Check docs, config, and tools have zero CJK characters (except upstream selector test line in verify_engine_selectors.py)
+// 2. Check docs, config, and tools have zero CJK characters
 const zeroCjkFiles = [
   '.env.example',
   '.gitignore',
@@ -91,7 +58,7 @@ for (const rel of zeroCjkFiles) {
   assert.ok(!CJK_RE.test(txt), `CJK character found in ${rel}`);
 }
 
-// 5. Check guided_login.html inline script syntax & default vi
+// 3. Check guided_login.html inline script syntax, default vi, and zero middots/dashes
 {
   const gHtml = fs.readFileSync(path.join(ROOT, 'guided_login.html'), 'utf8');
   const sStart = gHtml.lastIndexOf('<script>') + 8;
@@ -99,6 +66,7 @@ for (const rel of zeroCjkFiles) {
   const gScript = gHtml.slice(sStart, sEnd);
   new Function(gScript);
   assert.match(gHtml, /<html lang="vi">/);
+  assert.ok(!FORBIDDEN_PUNCT_RE.test(gHtml), 'Forbidden dash/middot found in guided_login.html');
 }
 
-console.log('PASS: Vietnamese localization, parity, syntax, and zero-CJK checks all passed');
+console.log('PASS: Vietnamese localization, zero-dash/middot, syntax, and zero-CJK checks all passed');

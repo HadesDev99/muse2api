@@ -76,22 +76,25 @@ with tempfile.TemporaryDirectory(prefix='muse-proxy-status-') as home:
  response.status_code=200
  print('PASS: failed tests remain failed after saving; never manufacture a green result')
 
-# Exercise the actual account-row renderer, including empty and failed records.
+# Exercise the actual account-row proxy status helper, including empty and failed records.
 import subprocess
-html=(args.source/'admin.html').read_text()
-start=html.index('function proxyStatus(');end=html.index('async function loadPool',start)
-renderer=html[start:end]
+pool_tab=(args.source/'web'/'src'/'components'/'tabs'/'PoolTab.tsx').read_text()
+start=pool_tab.index('export function getProxyStatusMeta(');end=pool_tab.index('\nexport function PoolTab(',start)
+renderer=pool_tab[start:end].replace('export function getProxyStatusMeta(','function getProxyStatusMeta(')
+# Strip TypeScript parameter/return annotations for direct Node execution
+import re
+renderer=re.sub(r'account:\s*Account,\s*tr:\s*\(key:\s*TextKey\)\s*=>\s*string\s*\):\s*\{[^}]+\}\s*\|\s*null','account, tr)',renderer)
 script="const vm=require('node:vm');const renderer="+json.dumps(renderer)+";"+"""
 const cases=[
- [{}, '代理未测试'],
- [{checked_at:1,proxy_reachable:true}, '代理已连通'],
- [{checked_at:1,proxy_reachable:false}, '代理未通过'],
- [{checked_at:1,proxy_reachable:null}, '代理未确认']
+ [{}, 'proxy_untested'],
+ [{checked_at:1,proxy_reachable:true}, 'proxy_reachable'],
+ [{checked_at:1,proxy_reachable:false}, 'proxy_failed'],
+ [{checked_at:1,proxy_reachable:null}, 'proxy_unconfirmed']
 ];
-for(const [status,label] of cases){
- const ctx={account:{proxy:{server:'socks5://fixture:1080'},proxy_status:status},t:x=>x,esc:x=>String(x),fmtTime:x=>'checked'};
- const value=vm.runInNewContext(renderer+';proxyStatus(account)',ctx);
- if(!value.includes(label))throw Error('Wrong label: '+label);
+for(const [status,key] of cases){
+ const ctx={account:{proxy:{server:'socks5://fixture:1080'},proxy_status:status},tr:k=>k};
+ const value=vm.runInNewContext(renderer+';getProxyStatusMeta(account, tr)',ctx);
+ if(!value || value.label!==key)throw Error('Wrong label: '+key+' got '+JSON.stringify(value));
 }
 console.log('PASS: empty, successful, failed and inconclusive proxy status rendering');
 """

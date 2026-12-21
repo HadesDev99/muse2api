@@ -1,0 +1,350 @@
+import { useState } from "react"
+import {
+  CheckCircle2,
+  Copy,
+  Globe,
+  Link2,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  Zap,
+} from "lucide-react"
+import { toast } from "sonner"
+import type { ConfirmState, TextPromptState } from "@/components/ConfirmDialog"
+import { StatCard } from "@/components/StatCard"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import type { ApiFn } from "@/lib/api"
+import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import type { Lang, ProxyPoolEntry, ProxyPoolResponse } from "@/lib/types"
+import { copyToClipboard } from "@/lib/utils"
+
+interface ProxiesTabProps {
+  proxies: ProxyPoolEntry[]
+  stats: NonNullable<ProxyPoolResponse["stats"]>
+  wireproxyAvailable: boolean
+  portRange: [number, number]
+  maxAccountsPerProxy: number
+  lang: Lang
+  api: ApiFn
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+  onOpenAddProxy: () => void
+  onApplied: (payload: ProxyPoolResponse) => void
+  onRefresh: () => Promise<void> | void
+  onRefreshPool: () => Promise<void> | void
+  onConfirm: (cfg: ConfirmState) => void
+  onPrompt: (cfg: TextPromptState) => void
+}
+
+export function ProxiesTab({
+  proxies,
+  stats,
+  wireproxyAvailable,
+  portRange,
+  maxAccountsPerProxy,
+  lang,
+  api,
+  tr,
+  onOpenAddProxy,
+  onApplied,
+  onRefresh,
+  onRefreshPool,
+  onConfirm,
+  onPrompt,
+}: ProxiesTabProps) {
+  const [testingAll, setTestingAll] = useState(false)
+  const [assigning, setAssigning] = useState(false)
+  const [testingId, setTestingId] = useState<string | null>(null)
+
+  const handleTestAll = async () => {
+    setTestingAll(true)
+    toast.info(tr("toast_proxy_test_all"))
+    try {
+      const r = await api<ProxyPoolResponse>("/admin/proxies/test-all", { method: "POST" })
+      onApplied(r)
+      toast.success(tr("toast_proxy_test_done", { ok: r.ok_count || 0, total: r.tested_count || 0 }))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setTestingAll(false)
+    }
+  }
+
+  const handleAutoAssign = async () => {
+    setAssigning(true)
+    try {
+      const r = await api<ProxyPoolResponse>("/admin/proxies/auto-assign", {
+        method: "POST",
+        body: { only_unassigned: true, allow_sharing: false },
+      })
+      onApplied(r)
+      await onRefreshPool()
+      toast.success(
+        tr("toast_auto_assign_done", {
+          assigned: r.assigned_count || 0,
+          rem: r.remaining_unassigned || 0,
+        })
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setAssigning(false)
+    }
+  }
+
+  const handleToggle = async (p: ProxyPoolEntry, enabled: boolean) => {
+    try {
+      const r = await api<ProxyPoolResponse>(`/admin/proxies/${encodeURIComponent(p.id)}`, {
+        method: "PATCH",
+        body: { enabled },
+      })
+      onApplied(r)
+      toast.success(enabled ? tr("toast_enabled") : tr("toast_disabled"))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+      await onRefresh()
+    }
+  }
+
+  const handleTestOne = async (p: ProxyPoolEntry) => {
+    setTestingId(p.id)
+    try {
+      const r = await api<ProxyPoolResponse>(`/admin/proxies/${encodeURIComponent(p.id)}/test`, {
+        method: "POST",
+      })
+      onApplied(r)
+      const st = r.proxy?.status || {}
+      if (r.ok) toast.success(`${st.exit_ip || "OK"} (${st.latency_ms || 0}ms)`)
+      else toast.error(translateServerMessage(st.error || "Error", lang))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setTestingId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatCard label={tr("stat_proxies")} value={stats.total ?? proxies.length} icon={Globe} tone="info" />
+        <StatCard label={tr("stat_ok")} value={stats.healthy ?? 0} icon={CheckCircle2} tone="success" />
+        <StatCard label={tr("stat_wg")} value={stats.wireguard ?? 0} icon={Shield} tone="purple" />
+        <StatCard label={tr("stat_bound")} value={stats.bound_accounts ?? 0} icon={Link2} tone="warning" />
+      </div>
+
+      <div className="rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={wireproxyAvailable ? "success" : "destructive"} className="font-normal">
+              {wireproxyAvailable ? tr("wg_ready") : tr("wg_missing")}
+            </Badge>
+            <span className="font-mono text-xs text-muted-foreground">
+              {`127.0.0.1:${portRange[0]}..${portRange[1]}`}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button type="button" size="sm" onClick={onOpenAddProxy}>
+              <Plus className="size-3.5" />
+              {tr("btn_add_proxy")}
+            </Button>
+            <Button type="button" variant="outline" size="sm" disabled={testingAll} onClick={() => void handleTestAll()}>
+              <Zap className="size-3.5" />
+              {tr("btn_test_all")}
+            </Button>
+            <Button type="button" variant="outline" size="sm" disabled={assigning} onClick={() => void handleAutoAssign()}>
+              <Link2 className="size-3.5" />
+              {tr("btn_auto_assign")}
+            </Button>
+            <Button type="button" variant="ghost" size="icon" onClick={() => void onRefresh()} title={tr("btn_refresh")}>
+              <RefreshCw className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{tr("col_name")}</TableHead>
+              <TableHead>{tr("col_type")}</TableHead>
+              <TableHead>{tr("col_address")}</TableHead>
+              <TableHead>{tr("col_egress")}</TableHead>
+              <TableHead>{tr("col_status")}</TableHead>
+              <TableHead>{tr("col_bound")}</TableHead>
+              <TableHead>{tr("col_enabled")}</TableHead>
+              <TableHead className="text-right">{tr("col_actions")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {!proxies.length ? (
+              <TableRow>
+                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                  {tr("empty_proxies")}
+                </TableCell>
+              </TableRow>
+            ) : (
+              proxies.map((p) => {
+                const st = p.status || {}
+                const bound = p.assigned_accounts || []
+                const loc = [st.city, st.country].filter(Boolean).join(", ")
+                const lat = typeof st.latency_ms === "number" ? `${st.latency_ms}ms` : ""
+                const metaLine = [loc, lat].filter(Boolean).join(", ")
+                const kindVariant =
+                  p.kind === "wireguard" ? "purple" : p.kind === "socks5" ? "info" : "secondary"
+
+                let statusBadge = <Badge variant="secondary">{tr("status_untested")}</Badge>
+                if (p.kind === "wireguard" && p.enabled && !p.running) {
+                  statusBadge = <Badge variant="destructive">{tr("status_stopped")}</Badge>
+                } else if (st.ok === true) {
+                  statusBadge = <Badge variant="success">{tr("status_ok")}</Badge>
+                } else if (st.ok === false) {
+                  statusBadge = <Badge variant="destructive">{tr("status_bad")}</Badge>
+                } else if (p.kind === "wireguard" && p.running) {
+                  statusBadge = <Badge variant="info">{tr("status_running")}</Badge>
+                }
+
+                return (
+                  <TableRow key={p.id}>
+                    <TableCell>
+                      <div className="font-medium">{p.name}</div>
+                      <div className="font-mono text-[11px] text-muted-foreground">{p.id}</div>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={kindVariant}>
+                        {p.kind === "wireguard" ? "WireGuard" : String(p.kind || "http").toUpperCase()}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1">
+                        <span className="font-mono text-xs">{p.server}</span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          onClick={() => {
+                            void copyToClipboard(p.server)
+                              .then(() => toast.success(tr("toast_copied")))
+                              .catch(() => toast.error(tr("toast_copy_fail")))
+                          }}
+                          title={tr("btn_copy")}
+                        >
+                          <Copy className="size-3" />
+                        </Button>
+                      </div>
+                      {p.endpoint && (
+                        <div className="font-mono text-[10px] text-muted-foreground mt-0.5">{p.endpoint}</div>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {st.exit_ip && <div className="font-mono">{st.exit_ip}</div>}
+                      {metaLine && <div className="text-[11px] text-muted-foreground">{metaLine}</div>}
+                      {!st.ok && st.error && (
+                        <div className="text-[11px] text-red-500 max-w-[200px] break-words">
+                          {translateServerMessage(st.error, lang)}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell>{statusBadge}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge variant={bound.length >= maxAccountsPerProxy ? "destructive" : "secondary"}>
+                          {bound.length}/{maxAccountsPerProxy}
+                        </Badge>
+                        {bound.map((b) => (
+                          <Badge key={b.id} variant="outline" className="font-normal">
+                            {b.label}
+                          </Badge>
+                        ))}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Switch
+                        checked={p.enabled !== false}
+                        onCheckedChange={(checked) => void handleToggle(p, checked)}
+                        aria-label={p.name}
+                      />
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={testingId === p.id}
+                          onClick={() => void handleTestOne(p)}
+                          title={tr("btn_test")}
+                        >
+                          <Play className="size-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() =>
+                            onPrompt({
+                              title: tr("dlg_rename_title"),
+                              label: tr("label_new_name"),
+                              initialValue: p.name,
+                              submitLabel: tr("btn_save"),
+                              cancelLabel: tr("btn_cancel"),
+                              onSubmit: async (name) => {
+                                const r = await api<ProxyPoolResponse>(
+                                  `/admin/proxies/${encodeURIComponent(p.id)}`,
+                                  { method: "PATCH", body: { name } }
+                                )
+                                onApplied(r)
+                                toast.success(tr("toast_updated"))
+                              },
+                            })
+                          }
+                          title={tr("btn_rename")}
+                        >
+                          <Pencil className="size-3" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="text-red-500 hover:text-red-500 hover:bg-red-500/10"
+                          onClick={() =>
+                            onConfirm({
+                              title: tr("confirm_title"),
+                              message:
+                                bound.length > 0
+                                  ? tr("confirm_delete_proxy_bound", { name: p.name, n: bound.length })
+                                  : tr("confirm_delete_proxy", { name: p.name }),
+                              confirmLabel: tr("btn_delete"),
+                              cancelLabel: tr("btn_cancel"),
+                              destructive: true,
+                              onConfirm: async () => {
+                                const r = await api<ProxyPoolResponse>(
+                                  `/admin/proxies/${encodeURIComponent(p.id)}?force=true`,
+                                  { method: "DELETE" }
+                                )
+                                onApplied(r)
+                                if (bound.length > 0) await onRefreshPool()
+                                toast.success(tr("toast_deleted"))
+                              },
+                            })
+                          }
+                          title={tr("btn_delete")}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })
+            )}
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+  )
+}

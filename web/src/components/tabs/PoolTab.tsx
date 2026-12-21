@@ -1,0 +1,738 @@
+import { useMemo, useState } from "react"
+import {
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Cookie,
+  Gift,
+  Image as ImageIcon,
+  LogIn,
+  MoreHorizontal,
+  PauseCircle,
+  Pencil,
+  Play,
+  RotateCcw,
+  Search,
+  Shield,
+  Sparkles,
+  Trash2,
+  Upload,
+  Users,
+  XCircle,
+  Zap,
+} from "lucide-react"
+import { toast } from "sonner"
+import type { ConfirmState, TextPromptState } from "@/components/ConfirmDialog"
+import { InfoHint } from "@/components/InfoHint"
+import { PaginationBar } from "@/components/PaginationBar"
+import { StatCard } from "@/components/StatCard"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { ApiFn } from "@/lib/api"
+import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
+import type { Account, Lang, PoolStats } from "@/lib/types"
+import { fmtCooldownLeft, fmtTime } from "@/lib/utils"
+
+interface PoolTabProps {
+  accounts: Account[]
+  stats: PoolStats
+  mediaCount: number
+  lang: Lang
+  api: ApiFn
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+  onRefresh: () => Promise<void> | void
+  onOpenImportCookie: () => void
+  onOpenGuidedLogin: (accountId?: string) => void
+  onOpenAutoImport: () => void
+  onOpenInvites: () => void
+  onOpenAccountProxy: (account: Account) => void
+  onConfirm: (cfg: ConfirmState) => void
+  onPrompt: (cfg: TextPromptState) => void
+}
+
+export function getProxyStatusMeta(
+  account: Account,
+  tr: (key: TextKey) => string
+): { label: string; tone: "muted" | "ok" | "bad" } | null {
+  if (!account.proxy) return null
+  const st = account.proxy_status
+  if (!st?.checked_at) return { label: tr("proxy_untested"), tone: "muted" }
+  if (st.proxy_reachable === true) return { label: tr("proxy_reachable"), tone: "ok" }
+  if (st.proxy_reachable === false) return { label: tr("proxy_failed"), tone: "bad" }
+  return { label: tr("proxy_unconfirmed"), tone: "muted" }
+}
+
+export function PoolTab({
+  accounts,
+  stats,
+  mediaCount,
+  lang,
+  api,
+  tr,
+  onRefresh,
+  onOpenImportCookie,
+  onOpenGuidedLogin,
+  onOpenAutoImport,
+  onOpenInvites,
+  onOpenAccountProxy,
+  onConfirm,
+  onPrompt,
+}: PoolTabProps) {
+  const [search, setSearch] = useState("")
+  const [statusFilter, setStatusFilter] = useState("all")
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(50)
+  const [keepaliveBusy, setKeepaliveBusy] = useState(false)
+  const [quotaBusyId, setQuotaBusyId] = useState<string | null>(null)
+
+  const hasFilter = Boolean(search.trim() || statusFilter !== "all")
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return accounts.filter((a) => {
+      if (statusFilter === "ok" && !(a.enabled && a.ok === true)) return false
+      if (statusFilter === "bad" && !(a.enabled && a.ok === false)) return false
+      if (statusFilter === "cooldown" && !(a.enabled && (a.video_cooldown_left || 0) > 0)) return false
+      if (statusFilter === "disabled" && a.enabled) return false
+      if (statusFilter === "untested" && !(a.enabled && a.ok !== true && a.ok !== false)) return false
+      if (q) {
+        const hay = `${a.label || ""} ${a.id || ""} ${a.proxy?.server || ""} ${a.note || ""}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [accounts, search, statusFilter])
+
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const safePage = Math.min(page, pages)
+  const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  const expiringAccounts = useMemo(
+    () => accounts.filter((a) => a.enabled && a.expires_at && a.expires_at - nowSec < 12 * 3600),
+    [accounts, nowSec]
+  )
+  const expiredCount = expiringAccounts.filter((a) => (a.expires_at || 0) <= nowSec).length
+  const expiringNames =
+    expiringAccounts
+      .slice(0, 4)
+      .map((a) => a.label)
+      .join(", ") + (expiringAccounts.length > 4 ? ` (+${expiringAccounts.length - 4})` : "")
+
+  const handleToggle = async (a: Account, enabled: boolean) => {
+    try {
+      await api(`/admin/accounts/${encodeURIComponent(a.id)}`, {
+        method: "PATCH",
+        body: { enabled },
+      })
+      toast.success(enabled ? tr("toast_enabled") : tr("toast_disabled"))
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
+  const handleTest = async (a: Account) => {
+    toast.info(tr("toast_testing_account"))
+    try {
+      const r = await api<{
+        ok?: boolean
+        message?: string
+        quota_error?: string
+        quota?: { weekly_used_pct?: number | null }
+      }>(`/admin/accounts/${encodeURIComponent(a.id)}/test`, { method: "POST" })
+      const base = translateServerMessage(r.message || "", lang)
+      const qPart = r.quota_error
+        ? `, ${translateServerMessage(r.quota_error, lang)}`
+        : r.quota
+          ? `, ${tr("quota_used", { pct: r.quota.weekly_used_pct ?? "?" })}`
+          : ""
+      if (r.ok && !r.quota_error) toast.success(`${base}${qPart}`)
+      else toast.warning(`${base}${qPart}`)
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
+  const handleKeepaliveOne = async (a: Account) => {
+    toast.info(tr("toast_keepalive_one"))
+    try {
+      const r = await api<{ ok?: boolean; error?: string }>(
+        `/admin/accounts/${encodeURIComponent(a.id)}/keepalive`,
+        { method: "POST" }
+      )
+      if (r.ok) toast.success(tr("toast_updated"))
+      else toast.error(translateServerMessage(r.error || "Error", lang))
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
+  const handleKeepaliveAll = async () => {
+    setKeepaliveBusy(true)
+    toast.info(tr("toast_keepalive_all_start"))
+    try {
+      const r = await api<{ status?: string; refreshed_count?: number; skipped_count?: number }>(
+        "/admin/accounts/keepalive?force=true",
+        { method: "POST" }
+      )
+      if (r.status === "busy") {
+        toast.warning(tr("toast_keepalive_busy"))
+      } else {
+        toast.success(
+          tr("toast_keepalive_done", { ok: r.refreshed_count || 0, skip: r.skipped_count || 0 })
+        )
+      }
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setKeepaliveBusy(false)
+    }
+  }
+
+  const handleQuota = async (a: Account) => {
+    setQuotaBusyId(a.id)
+    try {
+      const q = await api<{ found?: boolean; plan?: string; weekly_used_pct?: number; extra_left?: string }>(
+        `/admin/accounts/${encodeURIComponent(a.id)}/quota`,
+        { method: "POST" }
+      )
+      if (q.found) {
+        const extra = q.extra_left ? `, +${q.extra_left}` : ""
+        toast.success(`${q.plan || "Plan"}, ${tr("quota_used", { pct: q.weekly_used_pct ?? "?" })}${extra}`)
+      } else {
+        toast.warning(tr("quota_unchecked"))
+      }
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setQuotaBusyId(null)
+    }
+  }
+
+  const handleClearCooldown = async (a: Account) => {
+    try {
+      await api(`/admin/accounts/${encodeURIComponent(a.id)}/clear-cooldown`, { method: "POST" })
+      toast.success(tr("toast_cooldown_cleared"))
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
+  const renderExpiry = (a: Account) => {
+    const ts = a.expires_at
+    if (!ts) {
+      return <Badge variant="secondary">{tr("expiry_unknown")}</Badge>
+    }
+    const left = ts - nowSec
+    const days = left / 86400
+    const badgeVariant =
+      left <= 0 ? "destructive" : days < 1 ? "destructive" : days < 1.5 && !a.one_tap_ready ? "warning" : "success"
+    const label =
+      left <= 0
+        ? tr("expiry_expired")
+        : days >= 1
+          ? tr("expiry_days_left", { n: days >= 10 ? Math.round(days) : days.toFixed(1) })
+          : tr("expiry_hours_left", { n: Math.max(1, Math.floor(left / 3600)) })
+
+    const tipLines = [`VM: ${fmtTime(ts)}`]
+    if (a.sess_expires_at) tipLines.push(`hatch_sess: ${fmtTime(a.sess_expires_at)}`)
+    if (a.onetap_expires_at) tipLines.push(`One-Tap: ${fmtTime(a.onetap_expires_at)}`)
+    else if (a.one_tap_ready) tipLines.push("One-Tap: OK")
+
+    const sessDays = a.sess_expires_at ? Math.max(0, Math.round((a.sess_expires_at - nowSec) / 86400)) : null
+
+    return (
+      <div className="space-y-1">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant={badgeVariant} className="cursor-default">
+              {label}
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent>{tipLines.join("\n")}</TooltipContent>
+        </Tooltip>
+        {sessDays !== null && (
+          <div className="flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
+            <span>{tr("expiry_session", { n: sessDays })}</span>
+            {a.one_tap_ready && (
+              <span className="text-emerald-600 dark:text-emerald-400">{tr("expiry_onetap")}</span>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const renderQuota = (a: Account) => {
+    const q = a.quota
+    const vCount = a.video_24h_count
+    const vCls =
+      vCount != null && vCount >= 30
+        ? "text-red-500"
+        : vCount != null && vCount >= 20
+          ? "text-amber-500"
+          : "text-muted-foreground"
+
+    const vLine =
+      vCount != null ? (
+        <div className={`font-mono text-[10px] ${vCls}`}>
+          {tr("quota_video_24h", { n: vCount })}
+        </div>
+      ) : null
+
+    if (!q || !q.found) {
+      return (
+        <div className="space-y-1">
+          <Badge variant="secondary">{tr("quota_unchecked")}</Badge>
+          {vLine}
+        </div>
+      )
+    }
+
+    const pct = q.weekly_used_pct ?? null
+    const variant = pct == null ? "info" : pct < 50 ? "success" : pct < 80 ? "warning" : "destructive"
+    const plan = (q.plan || "").replace(/\s*plan\s*$/i, "").trim() || "Plan"
+    const label = pct != null ? `${plan} ${pct}%` : plan
+
+    const tipLines = [`${q.plan || plan}`]
+    if (pct != null) tipLines.push(tr("quota_used", { pct }))
+    if (q.weekly_reset) tipLines.push(`Reset: ${q.weekly_reset}`)
+    if (q.extra_left) tipLines.push(`Extra: ${q.extra_left}`)
+    if (q.checked_at) tipLines.push(fmtTime(q.checked_at))
+
+    return (
+      <div className="space-y-1">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant={variant} className="cursor-default">
+              {label}
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent>{tipLines.join("\n")}</TooltipContent>
+        </Tooltip>
+        {q.extra_left && (
+          <div className="font-mono text-[10px] text-muted-foreground">+{q.extra_left}</div>
+        )}
+        {vLine}
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {expiringAccounts.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>
+              {expiredCount > 0
+                ? tr("exp_warn_expired", { dead: expiredCount, names: expiringNames })
+                : tr("exp_warn_soon", { names: expiringNames })}
+            </span>
+          </div>
+          <Button type="button" variant="outline" size="xs" onClick={() => onOpenGuidedLogin()}>
+            {tr("btn_relogin")}
+          </Button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <StatCard label={tr("stat_total")} value={stats.total ?? accounts.length} icon={Users} tone="info" />
+        <StatCard label={tr("stat_ok")} value={stats.healthy ?? 0} icon={CheckCircle2} tone="success" />
+        <StatCard label={tr("stat_bad")} value={stats.error ?? 0} icon={XCircle} tone="danger" />
+        <StatCard label={tr("stat_disabled")} value={stats.disabled ?? 0} icon={PauseCircle} tone="warning" />
+        <StatCard label={tr("stat_media")} value={mediaCount} icon={ImageIcon} tone="purple" />
+      </div>
+
+      <div className="rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Badge variant="success" className="font-normal">
+              <span className="size-1.5 rounded-full bg-emerald-500" />
+              {tr("auto_keepalive")}
+            </Badge>
+            <InfoHint text={tr("auto_keepalive_hint")} />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button type="button" size="sm" onClick={() => onOpenGuidedLogin()} data-testid="btn-guided-login">
+              <LogIn className="size-3.5" />
+              {tr("btn_login_muse")}
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenAutoImport}>
+              <Sparkles className="size-3.5" />
+              {tr("btn_auto_import")}
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenImportCookie}>
+              <Upload className="size-3.5" />
+              {tr("btn_import_cookie")}
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenInvites} data-testid="btn-invites">
+              <Gift className="size-3.5" />
+              {tr("btn_invites")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={keepaliveBusy}
+              onClick={() => void handleKeepaliveAll()}
+            >
+              <Zap className="size-3.5" />
+              {keepaliveBusy ? tr("btn_keepalive_busy") : tr("btn_keepalive_all")}
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2.5">
+          <div className="relative flex-1 max-w-xs min-w-[200px]">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value)
+                setPage(1)
+              }}
+              placeholder={tr("search_accounts")}
+              className="h-8 pl-8 text-xs bg-background"
+            />
+          </div>
+
+          <Select
+            value={statusFilter}
+            onValueChange={(v) => {
+              setStatusFilter(v)
+              setPage(1)
+            }}
+          >
+            <SelectTrigger size="sm" className="w-auto min-w-[156px] bg-background">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{tr("filter_status_all")}</SelectItem>
+              <SelectItem value="ok">{tr("status_ok")}</SelectItem>
+              <SelectItem value="bad">{tr("status_bad")}</SelectItem>
+              <SelectItem value="cooldown">{tr("status_cooldown")}</SelectItem>
+              <SelectItem value="disabled">{tr("status_disabled")}</SelectItem>
+              <SelectItem value="untested">{tr("status_untested")}</SelectItem>
+            </SelectContent>
+          </Select>
+
+          {hasFilter && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setSearch("")
+                setStatusFilter("all")
+                setPage(1)
+              }}
+            >
+              <RotateCcw className="size-3" />
+              {tr("btn_reset")}
+            </Button>
+          )}
+        </div>
+
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{tr("col_account")}</TableHead>
+              <TableHead>{tr("col_status")}</TableHead>
+              <TableHead>{tr("col_expiry")}</TableHead>
+              <TableHead>{tr("col_quota")}</TableHead>
+              <TableHead>{tr("col_enabled")}</TableHead>
+              <TableHead>{tr("col_cookie")}</TableHead>
+              <TableHead>{tr("col_note")}</TableHead>
+              <TableHead className="text-right">{tr("col_actions")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody data-testid="pool-tbody">
+            {!accounts.length ? (
+              <TableRow>
+                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                  {tr("empty_accounts")}
+                </TableCell>
+              </TableRow>
+            ) : !slice.length ? (
+              <TableRow>
+                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                  {tr("empty_filtered")}
+                </TableCell>
+              </TableRow>
+            ) : (
+              slice.map((a) => {
+                const pxMeta = getProxyStatusMeta(a, tr)
+                const noteText = translateServerMessage(a.note, lang)
+                return (
+                  <TableRow key={a.id} data-account-id={a.id}>
+                    <TableCell className="min-w-[165px]">
+                      <div className="font-medium text-foreground leading-tight">{a.label}</div>
+                      <div className="font-mono text-[11px] text-muted-foreground mt-0.5">{a.id}</div>
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span className="font-mono truncate max-w-[155px]" title={a.proxy?.server || tr("proxy_default")}>
+                          {a.proxy?.server || tr("proxy_default")}
+                        </span>
+                        {pxMeta && (
+                          <span
+                            title={a.proxy_status?.checked_at ? fmtTime(a.proxy_status.checked_at) : ""}
+                            className={
+                              pxMeta.tone === "ok"
+                                ? "text-emerald-600 dark:text-emerald-400 shrink-0"
+                                : pxMeta.tone === "bad"
+                                  ? "text-red-500 shrink-0"
+                                  : "text-muted-foreground shrink-0"
+                            }
+                          >
+                            ({pxMeta.label})
+                          </span>
+                        )}
+                      </div>
+                    </TableCell>
+
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {!a.enabled ? (
+                          <Badge variant="secondary">{tr("status_disabled")}</Badge>
+                        ) : a.ok === true ? (
+                          <Badge variant="success">{tr("status_ok")}</Badge>
+                        ) : a.ok === false ? (
+                          <Badge variant="destructive">{tr("status_bad")}</Badge>
+                        ) : (
+                          <Badge variant="warning">{tr("status_untested")}</Badge>
+                        )}
+
+                        {a.enabled && (a.video_cooldown_left || 0) > 0 && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge variant="warning" className="cursor-default">
+                                {`${tr("status_cooldown")} ${fmtCooldownLeft(a.video_cooldown_left)}`}
+                              </Badge>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {[
+                                a.video_cooldown_until ? fmtTime(a.video_cooldown_until) : "",
+                                translateServerMessage(a.video_cooldown_reason, lang),
+                              ]
+                                .filter(Boolean)
+                                .join("\n")}
+                            </TooltipContent>
+                          </Tooltip>
+                        )}
+
+                        {a.essential_ok === false && (
+                          <Badge variant="destructive">{tr("status_missing_core")}</Badge>
+                        )}
+                      </div>
+                    </TableCell>
+
+                    <TableCell>{renderExpiry(a)}</TableCell>
+
+                    <TableCell>{renderQuota(a)}</TableCell>
+
+                    <TableCell>
+                      <Switch
+                        checked={a.enabled}
+                        onCheckedChange={(checked) => void handleToggle(a, checked)}
+                        aria-label={a.label}
+                      />
+                    </TableCell>
+
+                    <TableCell>
+                      <div className="font-mono tabular-nums">{a.cookie_count}</div>
+                      <div
+                        className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap"
+                        title={a.last_used ? fmtTime(a.last_used) : ""}
+                      >
+                        {fmtAgo(a.last_used, lang)}
+                      </div>
+                    </TableCell>
+
+                    <TableCell
+                      data-col="note"
+                      className="max-w-[220px] whitespace-normal break-words text-[11px] text-muted-foreground"
+                      title={noteText}
+                    >
+                      {noteText}
+                    </TableCell>
+
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handleTest(a)}
+                          title={tr("btn_test")}
+                        >
+                          <Play className="size-3" />
+                          <span className="hidden 2xl:inline">{tr("btn_test")}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handleKeepaliveOne(a)}
+                          title={tr("btn_keepalive")}
+                        >
+                          <Zap className="size-3" />
+                          <span className="hidden 2xl:inline">{tr("btn_keepalive")}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={quotaBusyId === a.id}
+                          onClick={() => void handleQuota(a)}
+                          title={tr("btn_quota")}
+                        >
+                          <BarChart3 className="size-3" />
+                          <span className="hidden 2xl:inline">{tr("btn_quota")}</span>
+                        </Button>
+
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={tr("col_actions")}
+                              data-testid="row-more-trigger"
+                            >
+                              <MoreHorizontal className="size-3.5" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuItem onSelect={() => onOpenAccountProxy(a)}>
+                              <Shield />
+                              <span>{tr("btn_proxy")}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                onPrompt({
+                                  title: tr("dlg_rename_title"),
+                                  label: tr("label_new_name"),
+                                  initialValue: a.label,
+                                  submitLabel: tr("btn_save"),
+                                  cancelLabel: tr("btn_cancel"),
+                                  onSubmit: async (label) => {
+                                    await api(`/admin/accounts/${encodeURIComponent(a.id)}`, {
+                                      method: "PATCH",
+                                      body: { label },
+                                    })
+                                    toast.success(tr("toast_updated"))
+                                    await onRefresh()
+                                  },
+                                })
+                              }
+                            >
+                              <Pencil />
+                              <span>{tr("btn_rename")}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                onPrompt({
+                                  title: tr("dlg_update_cookie_title"),
+                                  label: tr("label_cookie_text"),
+                                  multiline: true,
+                                  placeholder: "hatch_sess=...; hatch_vml=...",
+                                  submitLabel: tr("btn_save"),
+                                  cancelLabel: tr("btn_cancel"),
+                                  onSubmit: async (cookie_header) => {
+                                    await api(`/admin/accounts/${encodeURIComponent(a.id)}/cookies`, {
+                                      method: "POST",
+                                      body: { cookie_header },
+                                    })
+                                    toast.success(tr("toast_updated"))
+                                    await onRefresh()
+                                  },
+                                })
+                              }
+                            >
+                              <Cookie />
+                              <span>{tr("btn_update_cookie")}</span>
+                            </DropdownMenuItem>
+                            {(a.video_cooldown_left || 0) > 0 && (
+                              <DropdownMenuItem onSelect={() => void handleClearCooldown(a)}>
+                                <RotateCcw />
+                                <span>{tr("btn_clear_cooldown")}</span>
+                              </DropdownMenuItem>
+                            )}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              variant="destructive"
+                              onSelect={() =>
+                                onConfirm({
+                                  title: tr("confirm_title"),
+                                  message: tr("confirm_delete_account", { name: a.label }),
+                                  confirmLabel: tr("btn_delete"),
+                                  cancelLabel: tr("btn_cancel"),
+                                  destructive: true,
+                                  onConfirm: async () => {
+                                    await api(`/admin/accounts/${encodeURIComponent(a.id)}`, {
+                                      method: "DELETE",
+                                    })
+                                    toast.success(tr("toast_deleted"))
+                                    await onRefresh()
+                                  },
+                                })
+                              }
+                            >
+                              <Trash2 />
+                              <span>{tr("btn_delete")}</span>
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })
+            )}
+          </TableBody>
+        </Table>
+
+        {(accounts.length > 20 || hasFilter) && (
+          <div className="border-t px-4 py-2.5">
+            <PaginationBar
+              total={filtered.length}
+              allTotal={accounts.length}
+              hasFilter={hasFilter}
+              page={safePage}
+              pageSize={pageSize}
+              pageSizes={[50, 100, 200]}
+              onPageChange={setPage}
+              onPageSizeChange={(s) => {
+                setPageSize(s)
+                setPage(1)
+              }}
+              formatTotal={(shown, total, f) =>
+                f ? tr("pager_filtered", { shown, total }) : tr("pager_total", { total })
+              }
+              formatPerPage={(n) => tr("per_page", { n })}
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -324,7 +324,7 @@ GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 
 def _bind_account_proxy(account: dict):
@@ -466,10 +466,225 @@ def resolve_model(name: str | None, default: str = "muse-image") -> str:
     return MODEL_ALIASES.get(n, n or default)
 
 
-# ------------------------- 鉴权 -------------------------
-def auth(authorization: str | None = Header(default=None),
-         x_api_key: str | None = Header(default=None, alias="x-api-key")):
+# ------------------------- 鉴权与管理密码会话 -------------------------
+ADMIN_SESSION_COOKIE = "m2a_admin_session"
+ADMIN_SESSION_TTL = 30 * 86400
+_ADMIN_AUTH_LOCK = threading.RLock()
+_ADMIN_AUTH_CACHE: dict[str, Any] = {}
+_ADMIN_AUTH_FAILS: dict[str, list[float]] = {}
+_ADMIN_AUTH_MAX_FAILS = 10
+_ADMIN_AUTH_WINDOW = 600
+
+
+def _admin_client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def _check_admin_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_AUTH_LOCK:
+        if len(_ADMIN_AUTH_FAILS) > 2048:
+            _ADMIN_AUTH_FAILS.clear()
+        recent = [t for t in _ADMIN_AUTH_FAILS.get(ip, []) if now - t < _ADMIN_AUTH_WINDOW]
+        if recent:
+            _ADMIN_AUTH_FAILS[ip] = recent
+        else:
+            _ADMIN_AUTH_FAILS.pop(ip, None)
+        if len(recent) >= _ADMIN_AUTH_MAX_FAILS:
+            raise HTTPException(429, "Too many failed attempts, try again later")
+
+
+def _record_admin_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_AUTH_LOCK:
+        recent = [t for t in _ADMIN_AUTH_FAILS.get(ip, []) if now - t < _ADMIN_AUTH_WINDOW]
+        recent.append(now)
+        _ADMIN_AUTH_FAILS[ip] = recent
+
+
+def _clear_admin_failures(ip: str) -> None:
+    with _ADMIN_AUTH_LOCK:
+        _ADMIN_AUTH_FAILS.pop(ip, None)
+
+
+def _hash_admin_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    import secrets
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return dk.hex(), salt.hex()
+
+
+def _load_admin_auth() -> dict[str, Any]:
+    import secrets
+    path = CFG.admin_auth_file
+    with _ADMIN_AUTH_LOCK:
+        if _ADMIN_AUTH_CACHE.get("_path") == path and _ADMIN_AUTH_CACHE.get("session_secret"):
+            return dict(_ADMIN_AUTH_CACHE)
+        data: dict[str, Any] = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except (OSError, ValueError):
+            data = {}
+        changed = False
+        if not data.get("session_secret"):
+            data["session_secret"] = secrets.token_hex(32)
+            changed = True
+        if not isinstance(data.get("version"), int):
+            data["version"] = 1
+            changed = True
+        if changed:
+            _write_admin_auth_locked(path, data)
+        _ADMIN_AUTH_CACHE.clear()
+        _ADMIN_AUTH_CACHE.update(data)
+        _ADMIN_AUTH_CACHE["_path"] = path
+        return dict(data)
+
+
+def _write_admin_auth_locked(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    clean = {k: v for k, v in data.items() if not k.startswith("_")}
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _save_admin_password(password: str, only_if_unset: bool = False) -> dict[str, Any]:
+    pw_hash, pw_salt = _hash_admin_password(password)
+    with _ADMIN_AUTH_LOCK:
+        data = _load_admin_auth()
+        if only_if_unset and (data.get("password_hash") or CFG.admin_password):
+            raise HTTPException(409, "Admin password already configured")
+        data["password_hash"] = pw_hash
+        data["password_salt"] = pw_salt
+        data["version"] = int(data.get("version") or 1) + 1
+        _write_admin_auth_locked(CFG.admin_auth_file, data)
+        _ADMIN_AUTH_CACHE.clear()
+        _ADMIN_AUTH_CACHE.update(data)
+        _ADMIN_AUTH_CACHE["_path"] = CFG.admin_auth_file
+        return dict(data)
+
+
+def _has_admin_password() -> bool:
+    data = _load_admin_auth()
+    return bool(data.get("password_hash") or CFG.admin_password)
+
+
+def _verify_admin_secret(secret: str) -> bool:
+    candidate = (secret or "").strip()
+    if not candidate:
+        return False
+    data = _load_admin_auth()
+    if data.get("password_hash") and data.get("password_salt"):
+        computed, _ = _hash_admin_password(candidate, str(data["password_salt"]))
+        if hmac.compare_digest(computed, str(data["password_hash"])):
+            return True
+    elif CFG.admin_password and hmac.compare_digest(candidate, CFG.admin_password):
+        return True
+    if CFG.api_key and hmac.compare_digest(candidate, CFG.api_key):
+        return True
+    return False
+
+
+def _session_signing_key(data: dict[str, Any]) -> bytes:
+    raw = str(data.get("session_secret", "")).encode("utf-8")
+    return hashlib.sha256(raw).digest()
+
+
+def _sign_admin_session(data: dict[str, Any] | None = None) -> str:
+    d = data or _load_admin_auth()
+    exp = int(time.time()) + ADMIN_SESSION_TTL
+    ver = int(d.get("version") or 1)
+    payload = f"{exp}.{ver}"
+    sig = hmac.new(_session_signing_key(d), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_admin_session(cookie_val: str | None) -> bool:
+    if not cookie_val or cookie_val.count(".") != 2:
+        return False
+    exp_s, ver_s, sig = cookie_val.split(".", 2)
+    try:
+        exp = int(exp_s)
+        ver = int(ver_s)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    d = _load_admin_auth()
+    if ver != int(d.get("version") or 1):
+        return False
+    expected = hmac.new(
+        _session_signing_key(d), f"{exp}.{ver}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _cookie_csrf_ok(request: Request) -> bool:
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    from urllib.parse import urlparse
+    parsed = urlparse(origin)
+    host = (request.headers.get("host") or "").strip().lower()
+    return bool(parsed.netloc and host and parsed.netloc.lower() == host)
+
+
+def _require_same_origin(request: Request) -> None:
+    if not _cookie_csrf_ok(request):
+        raise HTTPException(403, "Cross-origin request blocked")
+
+
+def _is_local_setup_allowed(request: Request) -> bool:
     if not CFG.api_key:
+        return True
+    if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
+        return False
+    host = _admin_client_ip(request)
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def _set_admin_session_cookie(response: Response, request: Request, data: dict[str, Any] | None = None) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE,
+        value=_sign_admin_session(data),
+        max_age=ADMIN_SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
+def _is_authenticated_request(
+    request: Request,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+) -> bool:
+    if not CFG.api_key and not _has_admin_password():
         return True
     token = ""
     if x_api_key and x_api_key.strip():
@@ -477,9 +692,108 @@ def auth(authorization: str | None = Header(default=None),
     elif authorization and authorization.lower().startswith("bearer "):
         parts = authorization.split(None, 1)
         token = parts[1].strip() if len(parts) > 1 else ""
-    if not token or not hmac.compare_digest(token, CFG.api_key):
-        raise HTTPException(401, "API key 无效或缺失 (需提供 x-api-key 或 Authorization: Bearer)")
-    return True
+    if token and CFG.api_key and hmac.compare_digest(token, CFG.api_key):
+        return True
+    cookie_val = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if cookie_val and _verify_admin_session(cookie_val) and _cookie_csrf_ok(request):
+        return True
+    return False
+
+
+def auth(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+):
+    if _is_authenticated_request(request, authorization, x_api_key):
+        return True
+    raise HTTPException(401, "API key 无效或缺失 (需提供 x-api-key 或 Authorization: Bearer)")
+
+
+class AdminSetupRequest(BaseModel):
+    password: str = Field(..., min_length=4, max_length=128)
+    api_key: str = ""
+
+
+class AdminLoginRequest(BaseModel):
+    secret: str = Field(..., min_length=1, max_length=256)
+
+
+class AdminPasswordChangeRequest(BaseModel):
+    current_password: str = ""
+    new_password: str = Field(..., min_length=4, max_length=128)
+
+
+@app.get("/admin/auth/status")
+def admin_auth_status(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+):
+    pw_configured = _has_admin_password()
+    return {
+        "authenticated": _is_authenticated_request(request, authorization, x_api_key),
+        "password_configured": pw_configured,
+        "auth_required": bool(CFG.api_key or pw_configured),
+        "setup_needs_key": bool(not pw_configured and not _is_local_setup_allowed(request)),
+    }
+
+
+@app.post("/admin/auth/setup")
+def admin_auth_setup(req: AdminSetupRequest, request: Request):
+    _require_same_origin(request)
+    ip = _admin_client_ip(request)
+    _check_admin_rate_limit(ip)
+    if _has_admin_password():
+        raise HTTPException(409, "Admin password already configured")
+    pw = req.password.strip()
+    if len(pw) < 4:
+        raise HTTPException(400, "Password must be at least 4 characters")
+    if not _is_local_setup_allowed(request):
+        if not req.api_key or not hmac.compare_digest(req.api_key.strip(), CFG.api_key):
+            _record_admin_failure(ip)
+            raise HTTPException(401, "Invalid API key")
+    _clear_admin_failures(ip)
+    data = _save_admin_password(pw, only_if_unset=True)
+    resp = JSONResponse({"ok": True, "password_configured": True})
+    _set_admin_session_cookie(resp, request, data)
+    return resp
+
+
+@app.post("/admin/auth/login")
+def admin_auth_login(req: AdminLoginRequest, request: Request):
+    _require_same_origin(request)
+    ip = _admin_client_ip(request)
+    _check_admin_rate_limit(ip)
+    if not _verify_admin_secret(req.secret):
+        _record_admin_failure(ip)
+        raise HTTPException(401, "Invalid password")
+    _clear_admin_failures(ip)
+    resp = JSONResponse({"ok": True})
+    _set_admin_session_cookie(resp, request)
+    return resp
+
+
+@app.post("/admin/auth/logout")
+def admin_auth_logout(request: Request):
+    _require_same_origin(request)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.post("/admin/auth/password")
+def admin_auth_change_password(req: AdminPasswordChangeRequest, request: Request, _=Depends(auth)):
+    new_pw = req.new_password.strip()
+    if len(new_pw) < 4:
+        raise HTTPException(400, "Password must be at least 4 characters")
+    if _has_admin_password():
+        if not req.current_password or not _verify_admin_secret(req.current_password):
+            raise HTTPException(400, "Current password is incorrect")
+    data = _save_admin_password(new_pw)
+    resp = JSONResponse({"ok": True, "password_configured": True})
+    _set_admin_session_cookie(resp, request, data)
+    return resp
 
 
 # ------------------------- 请求模型 -------------------------
@@ -3588,6 +3902,7 @@ def rotate_apikey(_=Depends(auth)):
 
 def _persist_env(key: str, value: str):
     """把配置写回 .env（保留其它行，原子替换）。"""
+    os.makedirs(CFG.base_dir, exist_ok=True)
     path = os.path.join(CFG.base_dir, ".env")
     try:
         with open(path, encoding="utf-8") as f:

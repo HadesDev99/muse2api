@@ -53,11 +53,14 @@ def _detect_chromium() -> str:
         "chrome",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe") if os.environ.get("LOCALAPPDATA") else "",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     ]
     for c in candidates:
-        if os.path.isfile(c) or shutil.which(c):
+        if c and (os.path.isfile(c) or shutil.which(c)):
             return c
     return configured or "chromium"
 
@@ -88,6 +91,7 @@ class Config:
 
     # 鉴权
     api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", ""))
+    admin_password: str = field(default_factory=lambda: _env("MUSE2API_ADMIN_PASSWORD", ""))
 
     # 对外地址（管理页面显示「接入地址」用；留空则页面用当前域名兜底）
     public_base: str = field(
@@ -107,7 +111,12 @@ class Config:
     transport: str = field(default_factory=lambda: (_env("MUSE2API_TRANSPORT", "auto").strip().lower() or "auto"))
     max_tasks: int = field(default_factory=lambda: max(50, int(_env("MUSE2API_MAX_TASKS", "500"))))
     rust_worker_port: int = field(default_factory=lambda: int(_env("MUSE2API_RUST_WORKER_PORT", "18619")))
-    rust_worker_bin: str = field(default_factory=lambda: _env("MUSE2API_RUST_WORKER_BIN", "/usr/local/bin/muse-noise-worker"))
+    rust_worker_bin: str = field(
+        default_factory=lambda: _env(
+            "MUSE2API_RUST_WORKER_BIN",
+            "muse-noise-worker.exe" if os.name == "nt" else "/usr/local/bin/muse-noise-worker",
+        )
+    )
 
     # 参考图输入默认只允许调用方直接提供数据和公网 URL。
     # 仅可信单用户部署可显式设为 1 恢复服务器本地文件或私网抓取。
@@ -141,7 +150,9 @@ class Config:
     wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
     wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18820")))
     wireproxy_bin: str = field(
-        default_factory=lambda: _env("MUSE2API_WIREPROXY_BIN", "") or (shutil.which("wireproxy") or "/usr/local/bin/wireproxy")
+        default_factory=lambda: _env("MUSE2API_WIREPROXY_BIN", "")
+        or shutil.which("wireproxy")
+        or ("wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy")
     )
 
     # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
@@ -185,6 +196,10 @@ class Config:
     @property
     def proxies_file(self) -> str:
         return os.path.join(self.data_dir, "proxies.json")
+
+    @property
+    def admin_auth_file(self) -> str:
+        return os.path.join(self.data_dir, "admin_auth.json")
 
     @property
     def wireguard_dir(self) -> str:

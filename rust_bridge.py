@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -48,16 +49,25 @@ def worker_url(cfg=None) -> str:
     return f"http://127.0.0.1:{port}"
 
 
+def _is_runnable(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    return True if os.name == "nt" else os.access(path, os.X_OK)
+
+
 def _find_binary(cfg=None) -> str:
+    exe_name = "muse-noise-worker.exe" if os.name == "nt" else "muse-noise-worker"
     cand = (getattr(cfg, "rust_worker_bin", "") or os.environ.get("MUSE2API_RUST_WORKER_BIN") or "").strip()
-    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+    if _is_runnable(cand):
         return cand
-    for path in (
+    search_paths = [
         "/usr/local/bin/muse-noise-worker",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "rust-worker", "target", "release", "muse-noise-worker"),
-        shutil.which("muse-noise-worker") or "",
-    ):
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        os.path.join(os.path.dirname(os.path.abspath(sys.executable)), exe_name),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "rust-worker", "target", "release", exe_name),
+        shutil.which(exe_name) or "",
+    ]
+    for path in search_paths:
+        if _is_runnable(path):
             return path
     return ""
 
@@ -117,13 +127,19 @@ def start(cfg=None) -> bool:
         env = dict(os.environ)
         env["MUSE_RUST_BIND"] = bind
         try:
-            _PROC = subprocess.Popen(
-                [bin_path],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=None,
-                start_new_session=True,
-            )
+            popen_kwargs: dict = {
+                "env": env,
+                "stdout": subprocess.DEVNULL,
+                "stderr": None,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            _PROC = subprocess.Popen([bin_path], **popen_kwargs)
             _EVER_SPAWNED = True
         except Exception as exc:
             log.warning("启动 Rust Noise worker 失败: %s", exc)
