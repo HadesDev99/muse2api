@@ -549,6 +549,8 @@ def _write_admin_auth_locked(path: str, data: dict[str, Any]) -> None:
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(clean, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     try:
         os.chmod(tmp, 0o600)
     except OSError:
@@ -816,6 +818,37 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
 engine.cookie_sink = _persist_session_cookies
 
 
+def _format_keepalive_note(vm_state: str | None, one_tap_renewed: bool = False, auto: bool = True) -> str:
+    """Format a concise session/keepalive note without alarming raw VM: UNKNOWN states."""
+    st = (vm_state or "").strip().upper()
+    if st in ("", "RUNNING"):
+        vm_tag = ""
+    elif st in ("UNKNOWN", "IDLE", "STOPPED", "SUSPENDED", "PAUSED"):
+        vm_tag = "（VM 待机）"
+    elif st == "DISABLED":
+        vm_tag = "（VM 已禁用）"
+    else:
+        vm_tag = f"（VM: {st}）"
+    if auto:
+        ot_note = "免密续签30天，" if one_tap_renewed else ""
+        return f"会话有效，{ot_note}自动保活{vm_tag}"
+    ot_tag = "，免密续签30天" if one_tap_renewed else ""
+    return f"会话正常{ot_tag}{vm_tag}"
+
+
+def _fetch_account_quota_http(aid: str, cookies: dict, cookies_exp: dict | None,
+                              proxy: dict | None = None, timeout: float = 12.0) -> dict:
+    """Fetch quota + exact resetsAt over HTTP and persist quota (plus any rotated cookies)."""
+    res = engine.fetch_quota_http(cookies, cookies_exp, proxy=proxy, timeout=timeout)
+    q = res["quota"]
+    upd: dict = {"quota": q}
+    if res.get("rotated") and res.get("cookies"):
+        upd["cookies"] = res["cookies"]
+        upd["cookies_exp"] = res.get("cookies_exp")
+    store.update_account(aid, **upd)
+    return q
+
+
 def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
     """调用双层静默续签（One-Tap 30d 免密续签 + /api/session 48h VM 续签）并写回 store。
     近期（10分钟内）已续签、状态正常且无需 One-Tap 续签的账号直接复用。"""
@@ -843,8 +876,10 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                  cookies_exp=res.get("cookies_exp"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
-            ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
-            store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})")
+            store.touch_keepalive(
+                acc_id, True,
+                _format_keepalive_note(res.get("vm_state"), bool(res.get("one_tap_renewed")), auto=False),
+            )
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
         raise
@@ -1741,7 +1776,7 @@ def parse_cookie_text(text: str) -> dict[str, str]:
 
 
 def parse_batch(text: str) -> list[tuple[str, dict]]:
-    """批量导入：每行 `标签 | cookie串`，标签可省略。"""
+    """批量导入：支持 `标签 | cookie串` 与 `email|password|2fa|cookies`（标签可省略）。"""
     out: list[tuple[str, dict]] = []
     for raw in (text or "").splitlines():
         line = raw.strip()
@@ -1750,9 +1785,15 @@ def parse_batch(text: str) -> list[tuple[str, dict]]:
         label = ""
         body = line
         if "|" in line:
-            head, tail = line.split("|", 1)
-            if "=" not in head:          # `|` 出现在 cookie 里时不算分隔符
-                label, body = head.strip(), tail.strip()
+            parts = line.split("|")
+            if len(parts) >= 4 and "hatch_sess=" in "|".join(parts[3:]):
+                label = parts[0].strip()
+                body = "|".join(parts[3:]).strip()
+            else:
+                cookie_idx = next((i for i, p in enumerate(parts) if "=" in p), -1)
+                if cookie_idx > 0:
+                    label = parts[0].strip()
+                    body = "|".join(parts[cookie_idx:]).strip()
         cookies = parse_cookie_text(body)
         if cookies:
             out.append((label, cookies))
@@ -2075,23 +2116,25 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
             log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
                         cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
         else:
-            store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}")
+            clean_err = engine._clean_model_text(str(exc), 160)
+            store.mark(cur_acc["id"], True, f"额度受限: {clean_err}")
         try:
             engine.reset_thread()
         except Exception:
             pass
         return exc
     if isinstance(exc, MuseGenerationError):
-        if kind == "video" and "等待生成超时" in str(exc):
+        clean_err = engine._clean_model_text(str(exc), 180)
+        if kind == "video" and "等待生成超时" in clean_err:
             v_cnt = len(store._prune_video_ts(cur_acc))
             if v_cnt >= store.VIDEO_TIMEOUT_HIGH_USAGE or not _overload_recent():
-                until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="timeout")
+                until = store.mark_video_cooldown(cur_acc["id"], clean_err, mode="timeout")
                 log.warning("【超时冷却】账号 %s 视频生成超时，已自动冷却至 %s",
                             cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
             else:
-                store.mark(cur_acc["id"], True, f"过载期间任务超时: {str(exc)[:180]}")
+                store.mark(cur_acc["id"], True, f"过载期间任务超时: {clean_err}")
         else:
-            store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+            store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(("模型未生成媒体", "Muse ")) else f"任务异常: {clean_err}")
         try:
             engine.reset_thread()
         except Exception:
@@ -3309,14 +3352,21 @@ async def test_account(aid: str, _=Depends(auth)):
                 quota = None
                 quota_error = None
                 try:  # Session validity and quota readability are independent results.
-                    quota = engine.quota(acc["cookies"],
-                                         acc.get("cookies_exp"), account_id=aid)
-                    if quota.get("found"):
-                        quota["checked_at"] = int(time.time())
-                        store.update_account(aid, quota=quota)
-                    else:
-                        quota_error = "额度面板未读到有效数据；旧缓存未覆盖"
-                        quota = None
+                    fresh = store.get_account(aid) or acc
+                    try:
+                        quota = _fetch_account_quota_http(
+                            aid, fresh["cookies"], fresh.get("cookies_exp"),
+                            proxy=_account_proxy(fresh), timeout=10.0,
+                        )
+                    except Exception:
+                        quota = engine.quota(fresh["cookies"],
+                                             fresh.get("cookies_exp"), account_id=aid)
+                        if quota.get("found"):
+                            quota["checked_at"] = int(time.time())
+                            store.update_account(aid, quota=quota)
+                        else:
+                            quota_error = "额度面板未读到有效数据；旧缓存未覆盖"
+                            quota = None
                 except Exception as exc:  # noqa: BLE001
                     quota_error = f"{type(exc).__name__}；额度缓存未更新"
                 store.mark(aid, True, "会话有效" + ("；额度读取失败" if quota_error else ""))
@@ -3395,6 +3445,18 @@ async def query_quota(aid: str, _=Depends(auth)):
         raise HTTPException(400, "该账号没有 cookie")
 
     def _probe():
+        # Fast-path: pure HTTP fetchSubscriptionAction (returns exact resetsAt without Chromium or GEN_LOCK).
+        # Only MuseProxyError aborts directly; transient Server Action 401 falls back to Chromium confirmation.
+        with _account_operation(aid) as acc:
+            try:
+                return _fetch_account_quota_http(
+                    aid, acc["cookies"], acc.get("cookies_exp"),
+                    proxy=_account_proxy(acc), timeout=12.0,
+                )
+            except MuseProxyError:
+                raise
+            except Exception as http_exc:  # noqa: BLE001
+                log.info("【额度查询】账号 %s HTTP 通道未命中 (%s)，回退浏览器读取", aid, http_exc)
         with GEN_LOCK, _account_operation(aid) as acc:
             engine.start()
             q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
@@ -4359,22 +4421,46 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 synced_at=int(time.time()),
             )
             vm_state = res.get("vm_state") or "RUNNING"
-            ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""
-            store.touch_keepalive(aid, True, f"会话有效 · {ot_note}自动保活 (VM: {vm_state})")
+            store.touch_keepalive(
+                aid, True,
+                _format_keepalive_note(vm_state, bool(res.get("one_tap_renewed")), auto=True),
+            )
             quota = acc.get("quota")
-            if check_quota and GEN_LOCK.acquire(blocking=False):
+            now_ts = int(time.time())
+            need_http_quota = bool(
+                check_quota
+                or (
+                    res.get("vm_id")
+                    and (
+                        not isinstance(quota, dict)
+                        or not quota.get("found")
+                        or not quota.get("weekly_reset_at")
+                        or (now_ts - int(quota.get("checked_at") or 0)) >= 1800
+                        or int(quota.get("weekly_reset_at") or 0) <= now_ts
+                    )
+                )
+            )
+            if need_http_quota:
                 try:
-                    engine.start()
-                    quota = engine.quota(res["cookies"], res["cookies_exp"],
-                                         account_id=aid)
-                    if not quota.get("found"):
-                        raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
-                    quota["checked_at"] = int(time.time())
-                    store.update_account(aid, quota=quota)
+                    quota = _fetch_account_quota_http(
+                        aid, res["cookies"], res["cookies_exp"],
+                        proxy=_account_proxy(acc), timeout=8.0,
+                    )
                 except Exception as qe:  # noqa: BLE001
-                    log.warning("读取账号 %s 额度失败: %s", aid, qe)
-                finally:
-                    GEN_LOCK.release()
+                    log.debug("HTTP 静默刷新账号 %s 额度跳过: %s", aid, qe)
+                    if check_quota and GEN_LOCK.acquire(blocking=False):
+                        try:
+                            engine.start()
+                            quota = engine.quota(res["cookies"], res["cookies_exp"],
+                                                 account_id=aid)
+                            if not quota.get("found"):
+                                raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
+                            quota["checked_at"] = int(time.time())
+                            store.update_account(aid, quota=quota)
+                        except Exception as bqe:  # noqa: BLE001
+                            log.warning("读取账号 %s 额度失败: %s", aid, bqe)
+                        finally:
+                            GEN_LOCK.release()
             updated = store.get_account(aid) or {}
             updated_exp = updated.get("cookies_exp") or {}
             return {
@@ -4536,7 +4622,7 @@ def _cleanup_storage_sync() -> dict:
                     pass
     if removed_temp or removed_media:
         log.info("【存储回收】已清理临时下载目录 %d 项，超期媒体 %d 项", removed_temp, removed_media)
-    store.flush()
+    store.flush(checkpoint=True)
     warm_pool_count()
     _trim_memory(force=True)
     return {"removed_temp": removed_temp, "removed_media": removed_media}
@@ -4903,6 +4989,6 @@ async def _startup():
 def _shutdown():
     rust_bridge.stop()
     close_warm_connections()
-    store.flush()
+    store.flush(checkpoint=True)
     proxy_pool.stop_all()
     engine.stop()

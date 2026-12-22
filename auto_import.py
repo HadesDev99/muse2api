@@ -286,11 +286,13 @@ def parse_import_lines(
             break
 
         parts = raw.rstrip("\r\n").split("|")
+        if len(parts) >= 4 and "hatch_sess=" in "|".join(parts[3:]):
+            parts = parts[:3]
         if len(parts) < 2 or len(parts) > 4:
             errors.append({
                 "line": line_no,
                 "email": _email_hint(parts),
-                "error": "格式应为 email|pass|2fa（可选第 4 列 proxy）",
+                "error": "格式应为 email|pass|2fa（可选第 4 列 proxy 或 cookies）",
             })
             continue
 

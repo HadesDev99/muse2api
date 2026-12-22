@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Standardized release workflow for Muse2API (version sync, QA gate, local macOS + CI Windows, GitHub Release).
+
+Usage:
+  python3 tools/release.py bump 2.0.3
+  python3 tools/release.py check --version 2.0.3
+  python3 tools/release.py publish 2.0.3
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_REPO = "HadesDev99/muse2api"
+DEFAULT_SIGNING_KEY = Path.home() / ".config" / "muse2api" / "tauri-updater.key"
+MAC_TARGET = "aarch64-apple-darwin"
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+FORBIDDEN_PUNCT_RE = re.compile(r"[\u00b7\u2014\u2013]| - ")
+
+VERSION_JSON = ROOT / "version.json"
+WEB_PKG_JSON = ROOT / "web" / "package.json"
+RUST_CARGO_TOML = ROOT / "rust-worker" / "Cargo.toml"
+TAURI_CONF_JSON = ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
+TAURI_CARGO_TOML = ROOT / "desktop" / "src-tauri" / "Cargo.toml"
+BUILD_VENV_DIR = ROOT / "desktop" / ".build" / "venv"
+
+RELEASE_PYTHON_TESTS = (
+    "test_cross_platform_packaging.py",
+    "test_audit_fixes.py",
+    "test_version_reporting.py",
+    "test_store_durability.py",
+    "test_store_scale.py",
+    "test_quota_localization.py",
+    "test_quota_http_and_messages.py",
+    "test_quota_account_binding.py",
+    "test_session_health.py",
+    "test_onetap_renewal.py",
+    "test_keepalive_scheduling.py",
+    "test_video_rolling_cooldown.py",
+    "test_busy_retry.py",
+    "test_refusal_rotation.py",
+    "test_proxy_pool.py",
+    "test_admin_password_auth.py",
+    "test_auto_import.py",
+    "test_release_tooling.py",
+)
+
+
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    print(f"[release] $ {' '.join(cmd)}", flush=True)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd or ROOT),
+        env=env,
+        check=True,
+        text=True,
+        capture_output=capture,
+    )
+
+
+def _read_cargo_version(path: Path) -> str:
+    in_pkg = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pkg = stripped == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1)
+    raise ValueError(f"Could not find [package] version in {path}")
+
+
+def _write_cargo_version(path: Path, version: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_pkg = False
+    replaced = False
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pkg = stripped == "[package]"
+        elif in_pkg and not replaced and re.match(r'^version\s*=\s*"[^"]+"', stripped):
+            line = re.sub(r'^(version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", line, count=1)
+            replaced = True
+        out.append(line)
+    if not replaced:
+        raise ValueError(f"Could not update [package] version in {path}")
+    path.write_text("".join(out), encoding="utf-8")
+
+
+def read_versions(root: Path = ROOT) -> dict[str, str]:
+    return {
+        "version.json": json.loads((root / "version.json").read_text(encoding="utf-8"))["version"],
+        "web/package.json": json.loads((root / "web" / "package.json").read_text(encoding="utf-8"))["version"],
+        "rust-worker/Cargo.toml": _read_cargo_version(root / "rust-worker" / "Cargo.toml"),
+        "desktop/src-tauri/tauri.conf.json": json.loads(
+            (root / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
+        )["version"],
+        "desktop/src-tauri/Cargo.toml": _read_cargo_version(root / "desktop" / "src-tauri" / "Cargo.toml"),
+    }
+
+
+def check_versions(expected: str | None = None, root: Path = ROOT) -> str:
+    versions = read_versions(root)
+    unique = set(versions.values())
+    if len(unique) != 1:
+        detail = ", ".join(f"{k}={v}" for k, v in versions.items())
+        raise SystemExit(f"Version mismatch across project files: {detail}")
+    current = next(iter(unique))
+    if not SEMVER_RE.match(current):
+        raise SystemExit(f"Invalid version format (expected X.Y.Z): {current}")
+    if expected and current != expected:
+        raise SystemExit(f"Expected version {expected}, found {current}")
+    return current
+
+
+def check_version_highlights(version: str, root: Path = ROOT) -> None:
+    data = json.loads((root / "version.json").read_text(encoding="utf-8"))
+    for key in ("highlights", "highlights_en", "highlights_vi"):
+        items = data.get(key)
+        if not isinstance(items, list) or not items:
+            raise SystemExit(f"version.json missing non-empty list: {key}")
+        first = str(items[0])
+        if not first.startswith(version):
+            raise SystemExit(f"version.json {key}[0] must start with '{version}', got: {first[:40]}")
+        if FORBIDDEN_PUNCT_RE.search(first):
+            raise SystemExit(f"version.json {key}[0] contains forbidden middot or dash punctuation")
+
+
+def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -> None:
+    if not SEMVER_RE.match(version):
+        raise SystemExit(f"Invalid version '{version}', expected X.Y.Z (for example 2.0.3)")
+
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+    v_path = root / "version.json"
+    v_data = json.loads(v_path.read_text(encoding="utf-8"))
+    v_data["version"] = version
+    v_data["updated_at"] = today
+    v_path.write_text(json.dumps(v_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    pkg_path = root / "web" / "package.json"
+    pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    pkg_data["version"] = version
+    pkg_path.write_text(json.dumps(pkg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    tc_path = root / "desktop" / "src-tauri" / "tauri.conf.json"
+    tc_data = json.loads(tc_path.read_text(encoding="utf-8"))
+    tc_data["version"] = version
+    tc_path.write_text(json.dumps(tc_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    _write_cargo_version(root / "rust-worker" / "Cargo.toml", version)
+    _write_cargo_version(root / "desktop" / "src-tauri" / "Cargo.toml", version)
+
+    cargo = shutil.which("cargo")
+    if cargo and rebuild_admin:
+        for crate_dir in (root / "rust-worker", root / "desktop" / "src-tauri"):
+            if (crate_dir / "Cargo.lock").is_file():
+                subprocess.run(
+                    [cargo, "metadata", "--format-version", "1"],
+                    cwd=str(crate_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+
+    print(f"[release] Synced all 5 version files to {version} (updated_at={today})", flush=True)
+    if rebuild_admin:
+        run([sys.executable, str(root / "tools" / "build_admin.py")], cwd=root)
+
+    first_vi = (v_data.get("highlights_vi") or [""])[0]
+    if not str(first_vi).startswith(version):
+        print(
+            f"[release] Reminder: add {version} entries to version.json (highlights, highlights_en, highlights_vi) before publishing.",
+            flush=True,
+        )
+
+
+def ensure_build_python() -> Path:
+    """Ensure a cached Python 3.11 venv with requirements.txt + PyInstaller exists for builds and tests."""
+    py_exe = BUILD_VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    stamp_file = BUILD_VENV_DIR / ".req-sha256"
+    req_hash = hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
+
+    if py_exe.is_file() and stamp_file.is_file() and stamp_file.read_text(encoding="utf-8").strip() == req_hash:
+        return py_exe
+
+    BUILD_VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+    uv = shutil.which("uv")
+    if uv:
+        run([uv, "venv", "--python", "3.11", "--clear", str(BUILD_VENV_DIR)])
+        run([uv, "pip", "install", "--python", str(py_exe), "-r", str(ROOT / "requirements.txt"), "pyinstaller"])
+    else:
+        run([sys.executable, "-m", "venv", "--clear", str(BUILD_VENV_DIR)])
+        run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip"])
+        run([str(py_exe), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt"), "pyinstaller"])
+
+    stamp_file.write_text(req_hash + "\n", encoding="utf-8")
+    return py_exe
+
+
+def check_no_tracked_secrets(root: Path = ROOT) -> None:
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=str(root), text=True).splitlines()
+    bad = [
+        p for p in tracked
+        if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "admin_auth.json")
+    ]
+    if bad:
+        raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")
+
+
+def run_checks(expected_version: str | None = None, skip_layout: bool = False) -> str:
+    check_no_tracked_secrets()
+    version = check_versions(expected_version)
+    check_version_highlights(version)
+    print(f"[release] Version files and highlights verified for {version}", flush=True)
+
+    run([sys.executable, "tools/build_admin.py", "--check"])
+    run(["node", "tests/test_vi_localization.mjs"])
+    run(["node", "tests/test_admin_api_error_messages.mjs"])
+    run(["cargo", "test"], cwd=ROOT / "rust-worker")
+
+    py_bin = ensure_build_python()
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{ROOT / 'tests'}"
+    for name in RELEASE_PYTHON_TESTS:
+        run([str(py_bin), str(ROOT / "tests" / name)], env=base_env)
+
+    if not skip_layout:
+        run([str(py_bin), str(ROOT / "tests" / "test_admin_layout.py")], env=base_env)
+
+    print(f"[release] All release QA checks passed for {version}", flush=True)
+    return version
+
+
+def build_macos_local(version: str, signing_key_path: Path, staging_dir: Path) -> list[Path]:
+    if sys.platform != "darwin":
+        raise SystemExit("Local macOS build must run on macOS (pass --skip-mac on other OSes)")
+    if not signing_key_path.is_file():
+        raise SystemExit(f"Tauri updater signing key missing: {signing_key_path}")
+
+    py_bin = ensure_build_python()
+    run([str(py_bin), "desktop/build_sidecars.py", "--target", MAC_TARGET])
+
+    tauri_env = os.environ.copy()
+    tauri_env["TAURI_SIGNING_PRIVATE_KEY"] = signing_key_path.read_text(encoding="utf-8").strip()
+    tauri_env.setdefault("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+    run(
+        ["npx", "--yes", "@tauri-apps/cli@2", "build", "--target", MAC_TARGET],
+        cwd=ROOT / "desktop" / "src-tauri",
+        env=tauri_env,
+    )
+
+    bundle_root = ROOT / "desktop" / "src-tauri" / "target" / MAC_TARGET / "release" / "bundle"
+    expected = [
+        bundle_root / "dmg" / f"Muse2API_{version}_aarch64.dmg",
+        bundle_root / "macos" / "Muse2API.app.tar.gz",
+        bundle_root / "macos" / "Muse2API.app.tar.gz.sig",
+    ]
+    copied: list[Path] = []
+    for src in expected:
+        if not src.is_file():
+            raise SystemExit(f"Expected macOS artifact missing: {src}")
+        dst = staging_dir / src.name
+        shutil.copy2(src, dst)
+        copied.append(dst)
+    print(f"[release] Staged macOS artifacts: {[p.name for p in copied]}", flush=True)
+    return copied
+
+
+def assert_clean_main_git() -> str:
+    dirty = run(["git", "status", "--porcelain"], capture=True).stdout.strip()
+    if dirty:
+        raise SystemExit(f"Git working tree is not clean. Commit or stash changes first:\n{dirty}")
+
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture=True).stdout.strip()
+    if branch != "main":
+        raise SystemExit(f"Expected branch 'main' for release, currently on '{branch}'")
+
+    return run(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
+
+
+def push_and_tag_release(version: str, head_sha: str) -> str:
+    run(["git", "push", "origin", "main"])
+
+    tag = f"v{version}"
+    existing = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+        cwd=str(ROOT),
+        text=True,
+        capture_output=True,
+    )
+    if existing.returncode == 0:
+        tag_sha = existing.stdout.strip()
+        if tag_sha != head_sha:
+            raise SystemExit(f"Tag {tag} already points to {tag_sha[:8]}, not HEAD {head_sha[:8]}")
+    else:
+        run(["git", "tag", tag])
+    run(["git", "push", "origin", tag])
+    return tag
+
+
+def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> list[Path]:
+    before_ids = {
+        r["databaseId"]
+        for r in json.loads(
+            run(
+                [
+                    "gh", "run", "list", "-R", repo,
+                    "--workflow", "build-desktop.yml",
+                    "--limit", "10",
+                    "--json", "databaseId",
+                ],
+                capture=True,
+            ).stdout
+            or "[]"
+        )
+    }
+
+    run([
+        "gh", "workflow", "run", "build-desktop.yml",
+        "-R", repo,
+        "--ref", tag,
+        "-f", "platforms=windows",
+        "-f", "publish_release=false",
+    ])
+
+    run_id: int | None = None
+    deadline = time.monotonic() + 90.0
+    while time.monotonic() < deadline:
+        runs = json.loads(
+            run(
+                [
+                    "gh", "run", "list", "-R", repo,
+                    "--workflow", "build-desktop.yml",
+                    "--event", "workflow_dispatch",
+                    "--limit", "10",
+                    "--json", "databaseId,headSha,headBranch,status",
+                ],
+                capture=True,
+            ).stdout
+            or "[]"
+        )
+        for item in runs:
+            rid = item.get("databaseId")
+            if rid not in before_ids and (item.get("headSha") == head_sha or item.get("headBranch") == tag):
+                run_id = int(rid)
+                break
+        if run_id is not None:
+            break
+        time.sleep(3)
+
+    if run_id is None:
+        raise SystemExit(f"Could not find triggered GitHub Actions run for {tag}")
+
+    print(f"[release] Watching Windows CI run {run_id}...", flush=True)
+    run(["gh", "run", "watch", str(run_id), "-R", repo, "--exit-status"])
+
+    dl_dir = staging_dir / "_win_dl"
+    if dl_dir.exists():
+        shutil.rmtree(dl_dir)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    run(["gh", "run", "download", str(run_id), "-R", repo, "-n", "muse2api-windows-x64", "-D", str(dl_dir)])
+
+    copied: list[Path] = []
+    for p in sorted(dl_dir.rglob("*")):
+        if p.is_file():
+            dst = staging_dir / p.name
+            shutil.copy2(p, dst)
+            copied.append(dst)
+    shutil.rmtree(dl_dir, ignore_errors=True)
+    if not any(p.name.endswith(".exe.sig") for p in copied):
+        raise SystemExit(f"Windows signed updater artifact (.exe.sig) missing in {[p.name for p in copied]}")
+    print(f"[release] Staged Windows artifacts: {[p.name for p in copied]}", flush=True)
+    return copied
+
+
+def render_release_notes(version: str) -> str:
+    data = json.loads(VERSION_JSON.read_text(encoding="utf-8"))
+    hi_vi = (data.get("highlights_vi") or [""])[0]
+    hi_en = (data.get("highlights_en") or [""])[0]
+    return (
+        f"## Muse2API v{version}\n\n"
+        f"### Tiếng Việt\n{hi_vi}\n\n"
+        f"### English\n{hi_en}\n"
+    )
+
+
+def publish_release(args: argparse.Namespace) -> None:
+    version = args.version.lstrip("v")
+    head_sha = assert_clean_main_git()
+    run_checks(version, skip_layout=args.skip_layout)
+
+    tag = f"v{version}"
+    staging_dir = ROOT / "desktop" / ".build" / f"release-{tag}"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    expected_platforms: set[str] = set()
+    if not args.skip_mac:
+        build_macos_local(version, args.signing_key, staging_dir)
+        expected_platforms.add("darwin-aarch64")
+
+    # Push main + tag only after all local checks and local macOS build succeed.
+    push_and_tag_release(version, head_sha)
+
+    if not args.skip_win:
+        build_windows_ci(args.repo, tag, head_sha, staging_dir)
+        expected_platforms.add("windows-x86_64")
+    if not expected_platforms:
+        raise SystemExit("Nothing to release: cannot combine --skip-mac and --skip-win")
+
+    manifest_path = staging_dir / "latest.json"
+    notes_text = render_release_notes(version)
+    run([
+        sys.executable, "tools/build_updater_manifest.py",
+        "--version", version,
+        "--repo", args.repo,
+        "--tag", tag,
+        "--artifacts-dir", str(staging_dir),
+        "--output", str(manifest_path),
+        "--notes", f"Muse2API {tag}",
+    ])
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    got_platforms = set((manifest.get("platforms") or {}).keys())
+    if not expected_platforms.issubset(got_platforms):
+        raise SystemExit(f"latest.json missing platforms: expected {sorted(expected_platforms)}, got {sorted(got_platforms)}")
+
+    notes_file = staging_dir / "_release_notes.md"
+    notes_file.write_text(notes_text, encoding="utf-8")
+    upload_files = sorted(p for p in staging_dir.iterdir() if p.is_file() and not p.name.startswith("_"))
+
+    rel_exists = subprocess.run(
+        ["gh", "release", "view", tag, "-R", args.repo],
+        cwd=str(ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+    if rel_exists:
+        run(["gh", "release", "upload", tag, "-R", args.repo, "--clobber", *[str(p) for p in upload_files]])
+        run(["gh", "release", "edit", tag, "-R", args.repo, "--title", f"Muse2API {tag}", "--notes-file", str(notes_file)])
+    else:
+        run([
+            "gh", "release", "create", tag,
+            "-R", args.repo,
+            "--title", f"Muse2API {tag}",
+            "--notes-file", str(notes_file),
+            *[str(p) for p in upload_files],
+        ])
+
+    # Post-release verification against GitHub
+    remote = json.loads(
+        run(["gh", "release", "view", tag, "-R", args.repo, "--json", "url,assets"], capture=True).stdout
+    )
+    remote_names = {a["name"] for a in remote.get("assets") or []}
+    local_names = {p.name for p in upload_files}
+    missing = sorted(local_names - remote_names)
+    if missing:
+        raise SystemExit(f"Release verification failed, missing remote assets: {missing}")
+
+    print(f"[release] Published {tag}: {remote.get('url')}", flush=True)
+    print(f"[release] Verified assets ({len(remote_names)}): {', '.join(sorted(remote_names))}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Standardized Muse2API release tool")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_bump = sub.add_parser("bump", help="Sync all 5 version files and rebuild admin.html")
+    p_bump.add_argument("version", help="Target semver version (for example 2.0.3)")
+    p_bump.add_argument("--no-admin", action="store_true", help="Skip rebuilding admin.html")
+
+    p_check = sub.add_parser("check", help="Run version sync checks, localization checks, and test suites")
+    p_check.add_argument("--version", default=None, help="Assert all version files equal this version")
+    p_check.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+
+    p_pub = sub.add_parser("publish", help="Verify, build local macOS + CI Windows, and publish GitHub Release")
+    p_pub.add_argument("version", help="Release semver version (for example 2.0.3)")
+    p_pub.add_argument("--repo", default=DEFAULT_REPO)
+    p_pub.add_argument("--signing-key", type=Path, default=DEFAULT_SIGNING_KEY)
+    p_pub.add_argument("--skip-mac", action="store_true", help="Skip local macOS build")
+    p_pub.add_argument("--skip-win", action="store_true", help="Skip GitHub Actions Windows build")
+    p_pub.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+
+    args = parser.parse_args()
+    if args.cmd == "bump":
+        bump_versions(args.version.lstrip("v"), rebuild_admin=not args.no_admin)
+    elif args.cmd == "check":
+        run_checks(args.version.lstrip("v") if args.version else None, skip_layout=args.skip_layout)
+    elif args.cmd == "publish":
+        publish_release(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

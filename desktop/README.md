@@ -9,7 +9,22 @@
 
 Bên trong gồm `.env` (chứa `MUSE2API_KEY` tự sinh lần đầu), `data/muse2api.db`, thư mục `data/media`, `profiles/` và `logs/desktop.log`. Bạn có thể mở nhanh thư mục này từ biểu tượng khay hệ thống (**Mở thư mục dữ liệu**).
 
-## Build cục bộ trên macOS
+## Quy trình release chuẩn (1 lệnh duy nhất)
+
+Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 5 file phiên bản, build lại `admin.html`, chạy toàn bộ kiểm thử, build bản macOS cục bộ (không tốn phút macOS trên GitHub Actions), gọi CI build riêng Windows x64, gộp `latest.json` đủ cả Mac và Windows rồi tạo GitHub Release:
+
+```bash
+# 1. Đồng bộ phiên bản mới (cập nhật 5 file version + build admin.html)
+python3 tools/release.py bump 2.0.3
+
+# 2. Thêm ghi chú phát hành vào version.json (highlights, highlights_en, highlights_vi), commit lên main
+git add -A && git commit -m "release: v2.0.3 ..."
+
+# 3. Kiểm tra toàn bộ + build Mac cục bộ + build Windows trên CI + phát hành GitHub Release
+python3 tools/release.py publish 2.0.3
+```
+
+## Build cục bộ trên macOS (thủ công)
 
 Yêu cầu trên máy: Python 3.11+ (khuyên dùng `uv`), Rust (`cargo`), Go và Node.js (cho `@tauri-apps/cli`).
 

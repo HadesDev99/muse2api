@@ -643,6 +643,32 @@ class LocalMockChromiumTests(unittest.TestCase):
             self.assertNotIn(s1[0], remaining)
             self.assertIn(s3[0], remaining)
 
+    def test_four_column_email_pass_2fa_cookies_compatibility(self):
+        from auto_import import parse_import_lines
+
+        batch_text = "\n".join([
+            "alice@gmail.com|Pass=WithEq!1|JBSWY3DPEHPK3PXP|hatch_sess=s1|extra; hatch_vml=v1",
+            "bob@gmail.com||JBSWY3DPEHPK3PXP|hatch_sess=s2; __Host-hatch_one_tap=ot2",
+            "legacy-label | hatch_sess=s3; hatch_vml=v3",
+            "hatch_sess=s4; hatch_vml=v4",
+        ])
+        parsed = app.parse_batch(batch_text)
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[0], ("alice@gmail.com", {"hatch_sess": "s1|extra", "hatch_vml": "v1"}))
+        self.assertEqual(parsed[1], ("bob@gmail.com", {"hatch_sess": "s2", "__Host-hatch_one_tap": "ot2"}))
+        self.assertEqual(parsed[2], ("legacy-label", {"hatch_sess": "s3", "hatch_vml": "v3"}))
+        self.assertEqual(parsed[3], ("", {"hatch_sess": "s4", "hatch_vml": "v4"}))
+
+        creds, errs = parse_import_lines(
+            "alice@gmail.com|Pass123!|JBSWY3DPEHPK3PXP|hatch_sess=s1|extra; hatch_vml=v1"
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(len(creds), 1)
+        self.assertEqual(creds[0].email, "alice@gmail.com")
+        self.assertEqual(creds[0].password, "Pass123!")
+        self.assertEqual(creds[0].totp_secret, "JBSWY3DPEHPK3PXP")
+        self.assertIsNone(creds[0].proxy)
+
 
 if __name__ == "__main__":
     unittest.main()

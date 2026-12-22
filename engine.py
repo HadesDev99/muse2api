@@ -1257,6 +1257,219 @@ class MuseEngine:
                 "rotated": rotated,
             }
 
+    _SUBSCRIPTION_ACTION_LOCK = threading.Lock()
+    _SUBSCRIPTION_ACTION_ID = "40b8543b16fd341fb0eabb78dda06647b09e0e8472"
+    _SUBSCRIPTION_ACTION_DISCOVERED_AT: float | None = None
+    _SUBSCRIPTION_ACTION_DISCOVER_COOLDOWN = 300.0
+    _SUBSCRIPTION_ACTION_RE = re.compile(
+        r'createServerReference\)\("([a-f0-9]{20,80})"[^)]{0,200}"fetchSubscriptionAction"'
+    )
+
+    @staticmethod
+    def _parse_subscription_quota(payload_text: str) -> dict | None:
+        """Parse Muse Next.js Flight payload from fetchSubscriptionAction into a quota dict."""
+        sub = None
+        for ln in (payload_text or "").splitlines():
+            if '"subscription"' not in ln:
+                continue
+            colon = ln.find(":")
+            if colon < 0:
+                continue
+            try:
+                obj = json.loads(ln[colon + 1:])
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("subscription"), dict):
+                sub = obj["subscription"]
+                break
+        if not isinstance(sub, dict):
+            return None
+
+        out: dict = {"source": "http"}
+        plan = (sub.get("usageRowLabel") or (sub.get("tier") or {}).get("name") or "").strip()
+        if plan:
+            out["plan"] = plan
+
+        usage = sub.get("usage") if isinstance(sub.get("usage"), dict) else {}
+        pct = usage.get("percentUsed")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and 0 <= pct <= 100:
+            fv = float(pct)
+            out["weekly_used_pct"] = int(fv) if fv.is_integer() else fv
+
+        resets_at = usage.get("resetsAt")
+        if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and resets_at > 0:
+            out["weekly_reset_at"] = int(resets_at)
+
+        quota_status = usage.get("quotaStatus")
+        if isinstance(quota_status, str) and quota_status.strip():
+            out["quota_status"] = quota_status.strip()
+
+        status_sub = (sub.get("statusSubtitle") or "").strip()
+        if status_sub:
+            m_reset = re.search(r'resets?\s+on\s+(.+)$', status_sub, re.I)
+            if m_reset:
+                out["weekly_reset"] = m_reset.group(1).strip()
+        if "weekly_reset" not in out and "weekly_reset_at" in out:
+            out["weekly_reset"] = time.strftime("%b %d", time.localtime(out["weekly_reset_at"]))
+
+        topup_val = (sub.get("topupRowValueLabel") or "").strip()
+        if topup_val:
+            m_pct = re.search(r'(\d+(?:\.\d+)?)\s*%', topup_val)
+            if m_pct:
+                fv = float(m_pct.group(1))
+                if 0 <= fv <= 100:
+                    out["extra_used_pct"] = int(fv) if fv.is_integer() else fv
+            m_left = re.search(r'\(([^)]+)\)', topup_val)
+            if m_left:
+                out["extra_left"] = m_left.group(1).strip()
+            out["extra_expires"] = "never"
+        elif isinstance(sub.get("topupBalance"), (int, float)) and sub.get("topupBalance") > 0:
+            out["extra_expires"] = "never"
+
+        out["found"] = "weekly_used_pct" in out
+        return out
+
+    @classmethod
+    def _discover_subscription_action_id(cls, base_headers: dict, proxies: dict | None) -> str | None:
+        """Scan muse.ai frontend chunks to recover fetchSubscriptionAction ID after a deploy."""
+        now = time.monotonic()
+        with cls._SUBSCRIPTION_ACTION_LOCK:
+            last_at = cls._SUBSCRIPTION_ACTION_DISCOVERED_AT
+            if last_at is not None and (now - last_at) < cls._SUBSCRIPTION_ACTION_DISCOVER_COOLDOWN:
+                return None
+            cls._SUBSCRIPTION_ACTION_DISCOVERED_AT = now
+        try:
+            home = _muse_http_request(
+                "GET", "https://muse.ai/", headers=base_headers,
+                timeout=12, allow_redirects=True, proxies=proxies,
+            )
+            if home.status_code != 200:
+                return None
+            scripts = sorted(set(re.findall(r'(?:src|href)="([^"]+\.js[^"]*)"', home.text)))
+        except Exception:
+            return None
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        found_id: str | None = None
+        stop_ev = threading.Event()
+
+        def _probe_chunk(path_str: str) -> str | None:
+            if stop_ev.is_set():
+                return None
+            url = path_str if path_str.startswith("http") else (
+                "https://muse.ai" + (path_str if path_str.startswith("/") else "/" + path_str)
+            )
+            try:
+                jr = _muse_http_request("GET", url, headers=base_headers, timeout=8, proxies=proxies)
+                if jr.status_code != 200 or "fetchSubscriptionAction" not in jr.text:
+                    return None
+                m = cls._SUBSCRIPTION_ACTION_RE.search(jr.text)
+                if m:
+                    stop_ev.set()
+                    return m.group(1)
+            except Exception:
+                return None
+            return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_probe_chunk, s) for s in scripts]
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    continue
+                if res:
+                    found_id = res
+                    break
+        if found_id:
+            with cls._SUBSCRIPTION_ACTION_LOCK:
+                cls._SUBSCRIPTION_ACTION_ID = found_id
+            log.info("【额度接口】已自动更新 fetchSubscriptionAction ID: %s", found_id[:12])
+        return found_id
+
+    @classmethod
+    def fetch_quota_http(cls, cookies: dict, expires: dict | None = None,
+                         proxy: dict | None = None, timeout: float = 12.0) -> dict:
+        """Fetch account quota and exact weekly resetsAt timestamp over HTTP without Chromium."""
+        from store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
+        with request_proxy_context(proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
+            cur_cookies, cur_exp = clean_auth_cookies(dict(cookies or {}), dict(expires or {}))
+            cookie_hdr = "; ".join(
+                f"{k}={v}" for k, v in cur_cookies.items()
+                if v and k not in EPHEMERAL_AUTH_COOKIES
+            )
+            base_headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": cookie_hdr,
+            }
+
+            def _call(action_id: str):
+                hdrs = {
+                    **base_headers,
+                    "Accept": "text/x-component",
+                    "Content-Type": "text/plain;charset=UTF-8",
+                    "Next-Action": action_id,
+                    "Origin": "https://muse.ai",
+                    "Referer": "https://muse.ai/",
+                    "Sec-Fetch-Dest": "empty",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Next-Router-State-Tree": "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
+                }
+                try:
+                    return _muse_http_request(
+                        "POST", "https://muse.ai/", headers=hdrs,
+                        data='[{"includeAgreement":true}]',
+                        timeout=timeout, allow_redirects=False, proxies=proxies,
+                    )
+                except _http_request_errors() as exc:
+                    if proxy:
+                        raise MuseProxyError(
+                            f"账号代理请求失败 ({type(exc).__name__})；请检查代理连接或认证，未回退直连"
+                        ) from None
+                    raise MuseGenerationError(
+                        f"额度接口网络请求失败 ({type(exc).__name__})；请检查服务器网络后重试"
+                    ) from None
+
+            with cls._SUBSCRIPTION_ACTION_LOCK:
+                action_id = cls._SUBSCRIPTION_ACTION_ID
+
+            r = _call(action_id)
+            if proxy and r.status_code == 407:
+                raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+            if r.status_code == 401:
+                raise MuseAuthError("会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie")
+
+            parsed = cls._parse_subscription_quota(r.text) if r.status_code == 200 else None
+            if not (parsed and parsed.get("found")):
+                new_id = cls._discover_subscription_action_id(base_headers, proxies)
+                if new_id and new_id != action_id:
+                    r = _call(new_id)
+                    if proxy and r.status_code == 407:
+                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                    if r.status_code == 401:
+                        raise MuseAuthError("会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie")
+                    parsed = cls._parse_subscription_quota(r.text) if r.status_code == 200 else None
+
+            if not (parsed and parsed.get("found")):
+                raise MuseGenerationError(f"额度接口未返回有效用量 (HTTP {r.status_code})")
+
+            rotated = cls._harvest_response_cookies(r, cur_cookies, cur_exp, ignore_deletions=True)
+            cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+            parsed["checked_at"] = int(time.time())
+            return {
+                "ok": True,
+                "quota": parsed,
+                "cookies": cur_cookies,
+                "cookies_exp": cur_exp,
+                "rotated": rotated,
+            }
+
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
         """注入 cookie。彻底清空旧账号 cookie 保证隔离；__Host- 前缀按 RFC 注入无 domain 主机级凭据；未知 expires 不伪造 7 天有效期。"""
         from store import EPHEMERAL_AUTH_COOKIES
@@ -2268,7 +2481,10 @@ class MuseEngine:
 
     @staticmethod
     def _clean_model_text(text: str, limit: int = 240) -> str:
-        clean = re.sub(r"\s+", " ", text or "").strip()
+        # Strip Muse internal widget markup before persisting errors or account notes.
+        clean = re.sub(r"\[\[hatch_widget:[^\]]*\]\]", "", text or "")
+        clean = re.sub(r"\[\[hatch_widge.*$", "", clean)
+        clean = re.sub(r"\s+", " ", clean).strip()
         return clean[:limit]
 
     _QUOTA_EXHAUSTED_RE = re.compile(
@@ -2310,7 +2526,7 @@ class MuseEngine:
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
             r"(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|"
-            r"(?:已按|正在按|我(?:来|直接)?按|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)(?!提示词|文案|脚本|大纲|分镜|清单|列表)(?![^。！？!?\n]{0,16}[？?])|"
+            r"(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)(?!提示词|文案|脚本|大纲|分镜|清单|列表)(?![^。！？!?\n]{0,16}[？?])|"
             r"(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|"
             r"(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|"
             r"(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|"

@@ -1003,8 +1003,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
                 continue;
             }
-            let settled = (!is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0)
-                || (txt_stable >= 15 && elapsed > 30.0);
+            let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
                 let clean = clean_text(&cur_txt, 240);
                 if is_quota_exhausted(&cur_txt) {

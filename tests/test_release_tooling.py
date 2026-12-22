@@ -1,0 +1,83 @@
+"""Offline unit tests for tools/release.py version synchronization and highlight checks."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import release
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "web").mkdir(parents=True)
+        (tmp / "rust-worker").mkdir(parents=True)
+        (tmp / "desktop" / "src-tauri").mkdir(parents=True)
+
+        (tmp / "version.json").write_text(json.dumps({
+            "version": "2.0.2",
+            "updated_at": "2026-12-22",
+            "highlights": ["2.0.2：old"],
+            "highlights_en": ["2.0.2: old"],
+            "highlights_vi": ["2.0.2: old"],
+        }), encoding="utf-8")
+        (tmp / "web" / "package.json").write_text(json.dumps({"name": "admin", "version": "2.0.2"}), encoding="utf-8")
+        (tmp / "desktop" / "src-tauri" / "tauri.conf.json").write_text(
+            json.dumps({"productName": "Muse2API", "version": "2.0.2"}), encoding="utf-8"
+        )
+        (tmp / "rust-worker" / "Cargo.toml").write_text(
+            '[package]\nname = "muse-noise-worker"\nversion = "2.0.2"\n[dependencies]\nserde = { version = "1" }\n',
+            encoding="utf-8",
+        )
+        (tmp / "desktop" / "src-tauri" / "Cargo.toml").write_text(
+            '[package]\nname = "muse2api-desktop"\nversion = "2.0.2"\n[dependencies]\ntauri = { version = "2" }\n',
+            encoding="utf-8",
+        )
+
+        # 1. Bump updates all 5 package versions without touching dependency versions.
+        release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
+        assert release.check_versions("2.0.3", root=tmp) == "2.0.3"
+        assert 'serde = { version = "1" }' in (tmp / "rust-worker" / "Cargo.toml").read_text(encoding="utf-8")
+        assert 'tauri = { version = "2" }' in (tmp / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+
+        # 2. Missing highlights for bumped version fails check cleanly.
+        try:
+            release.check_version_highlights("2.0.3", root=tmp)
+        except SystemExit as exc:
+            assert "must start with '2.0.3'" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit when highlights are stale")
+
+        # 3. Forbidden punctuation in highlights is caught.
+        v_data = json.loads((tmp / "version.json").read_text(encoding="utf-8"))
+        v_data["highlights"] = ["2.0.3：ok"]
+        v_data["highlights_en"] = ["2.0.3: ok"]
+        v_data["highlights_vi"] = ["2.0.3: bad \u2014 dash"]
+        (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
+        try:
+            release.check_version_highlights("2.0.3", root=tmp)
+        except SystemExit as exc:
+            assert "forbidden" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on forbidden punctuation")
+
+        v_data["highlights_vi"] = ["2.0.3: ok"]
+        (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
+        release.check_version_highlights("2.0.3", root=tmp)
+
+        # 4. Version drift across any file is caught.
+        (tmp / "web" / "package.json").write_text(json.dumps({"name": "admin", "version": "2.0.2"}), encoding="utf-8")
+        try:
+            release.check_versions("2.0.3", root=tmp)
+        except SystemExit as exc:
+            assert "Version mismatch" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on version mismatch")
+
+    print("PASS: release tooling version sync, dependency safety, and highlight checks")
+
+
+if __name__ == "__main__":
+    main()

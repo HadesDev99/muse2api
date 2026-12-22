@@ -37,6 +37,13 @@ export function fmtTime(ts?: number | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
+export function fmtShortDateTime(ts?: number | null): string {
+  if (!ts) return ""
+  const d = new Date(ts * 1000)
+  const p = (v: number) => String(v).padStart(2, "0")
+  return `${p(d.getDate())}/${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 export function fmtCooldownLeft(sec?: number | null): string {
   const s = Math.max(0, Number(sec) || 0)
   if (s < 60) return "<1m"

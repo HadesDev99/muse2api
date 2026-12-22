@@ -188,6 +188,8 @@ def _write_json(path: str, obj) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
         try:
             os.chmod(tmp, 0o600)
         except OSError:

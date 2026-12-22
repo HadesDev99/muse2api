@@ -29,8 +29,11 @@ export interface AccountQuota {
   plan?: string | null
   weekly_used_pct?: number | null
   weekly_reset?: string | null
+  weekly_reset_at?: number | null
+  quota_status?: string | null
   extra_used_pct?: number | null
   extra_left?: string | null
+  source?: string | null
   checked_at?: number | null
 }
 

@@ -43,7 +43,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { ApiFn } from "@/lib/api"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, PoolStats } from "@/lib/types"
-import { fmtCooldownLeft, fmtTime } from "@/lib/utils"
+import { fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
 
 interface PoolTabProps {
   accounts: Account[]
@@ -208,13 +208,19 @@ export function PoolTab({
   const handleQuota = async (a: Account) => {
     setQuotaBusyId(a.id)
     try {
-      const q = await api<{ found?: boolean; plan?: string; weekly_used_pct?: number; extra_left?: string }>(
-        `/admin/accounts/${encodeURIComponent(a.id)}/quota`,
-        { method: "POST" }
-      )
+      const q = await api<{
+        found?: boolean
+        plan?: string
+        weekly_used_pct?: number
+        weekly_reset?: string
+        weekly_reset_at?: number
+        extra_left?: string
+      }>(`/admin/accounts/${encodeURIComponent(a.id)}/quota`, { method: "POST" })
       if (q.found) {
+        const resetLabel = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : (q.weekly_reset || "")
+        const resetPart = resetLabel ? `, ${tr("quota_reset", { t: resetLabel })}` : ""
         const extra = q.extra_left ? `, +${q.extra_left}` : ""
-        toast.success(`${q.plan || "Plan"}, ${tr("quota_used", { pct: q.weekly_used_pct ?? "?" })}${extra}`)
+        toast.success(`${q.plan || "Plan"}, ${tr("quota_used", { pct: q.weekly_used_pct ?? "?" })}${resetPart}${extra}`)
       } else {
         toast.warning(tr("quota_unchecked"))
       }
@@ -312,9 +318,12 @@ export function PoolTab({
     const plan = (q.plan || "").replace(/\s*plan\s*$/i, "").trim() || "Plan"
     const label = pct != null ? `${plan} ${pct}%` : plan
 
+    const resetShort = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : (q.weekly_reset || "")
+    const resetFull = q.weekly_reset_at ? fmtTime(q.weekly_reset_at) : (q.weekly_reset || "")
+
     const tipLines = [`${q.plan || plan}`]
     if (pct != null) tipLines.push(tr("quota_used", { pct }))
-    if (q.weekly_reset) tipLines.push(`Reset: ${q.weekly_reset}`)
+    if (resetFull) tipLines.push(tr("quota_reset", { t: resetFull }))
     if (q.extra_left) tipLines.push(`Extra: ${q.extra_left}`)
     if (q.checked_at) tipLines.push(fmtTime(q.checked_at))
 
@@ -328,6 +337,11 @@ export function PoolTab({
           </TooltipTrigger>
           <TooltipContent>{tipLines.join("\n")}</TooltipContent>
         </Tooltip>
+        {resetShort && (
+          <div className="font-mono text-[10px] text-muted-foreground whitespace-nowrap" title={resetFull}>
+            {tr("quota_reset", { t: resetShort })}
+          </div>
+        )}
         {q.extra_left && (
           <div className="font-mono text-[10px] text-muted-foreground">+{q.extra_left}</div>
         )}

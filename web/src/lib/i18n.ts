@@ -169,6 +169,7 @@ const VI = {
 
   quota_unchecked: "Chưa kiểm tra",
   quota_used: "Đã dùng {pct}%",
+  quota_reset: "Reset {t}",
   quota_video_24h: "Video 24h: {n}",
 
   ago_never: "Chưa dùng",
@@ -564,6 +565,7 @@ const EN: Record<TextKey, string> = {
 
   quota_unchecked: "Unchecked",
   quota_used: "{pct}% used",
+  quota_reset: "Resets {t}",
   quota_video_24h: "24h video: {n}",
 
   ago_never: "Never",
@@ -945,6 +947,7 @@ const ZH: Record<TextKey, string> = {
 
   quota_unchecked: "未查",
   quota_used: "已用 {pct}%",
+  quota_reset: "重置 {t}",
   quota_video_24h: "24h视频: {n}",
 
   ago_never: "从未",
@@ -1205,20 +1208,108 @@ export function fmtAgo(ts: number | null | undefined, lang: Lang): string {
 
 const HAN_RE = /[\u3400-\u9fff]/
 
+function stripWidgetMarkup(raw: string): string {
+  return raw
+    .replace(/\[\[hatch_widget:[^\]]*\]\]/g, "")
+    .replace(/\[\[hatch_widge.*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+function formatVmTag(stateRaw: string | undefined, lang: Lang): string {
+  const st = (stateRaw || "").trim().toUpperCase()
+  if (!st || st === "RUNNING") return ""
+  if (st === "UNKNOWN" || st === "IDLE" || st === "STOPPED" || st === "SUSPENDED" || st === "PAUSED" || stateRaw === "待机") {
+    return lang === "vi" ? " (VM chờ)" : lang === "en" ? " (VM standby)" : "（VM 待机）"
+  }
+  if (st === "DISABLED" || stateRaw === "已禁用") {
+    return lang === "vi" ? " (VM đang tắt)" : lang === "en" ? " (VM disabled)" : "（VM 已禁用）"
+  }
+  return ` (VM: ${st})`
+}
+
+function summarizeModelText(raw: string, lang: Lang): string {
+  const txt = stripWidgetMarkup(raw)
+  if (!txt) return ""
+  const low = txt.toLowerCase()
+  if (/近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly/i.test(txt) && /额度|限额|上限|耗尽|用完|用尽|quota|limit/i.test(txt)) {
+    return lang === "vi" ? "Hết hạn mức video 7 ngày" : lang === "en" ? "7-day video limit reached" : "近7天视频额度已达上限"
+  }
+  if (/滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily/i.test(txt) && /额度|限额|上限|耗尽|用完|用尽|quota|limit/i.test(txt)) {
+    return lang === "vi" ? "Hết hạn mức video 24h" : lang === "en" ? "24h video limit reached" : "24h视频额度已达上限"
+  }
+  if (/视频额度已达上限|视频额度已耗尽|额度已用完|额度已耗尽|已达上限|quota\s*(?:is\s*)?(?:exhausted|reached)|limit\s*reached/i.test(txt)) {
+    return lang === "vi" ? "Hết hạn mức video" : lang === "en" ? "Video quota reached" : "视频额度已达上限"
+  }
+  if (/等待生成超时|生成超时|timed\s*out|timeout/i.test(low) || /等待生成超时|生成超时/.test(txt)) {
+    return lang === "vi" ? "Quá thời gian tạo" : lang === "en" ? "Generation timed out" : "生成超时"
+  }
+  if (/地区不可用|国家.*不支持|地区.*不支持|region.*unavailable|country.*not\s*available/i.test(txt)) {
+    return lang === "vi" ? "IP/khu vực không được hỗ trợ" : lang === "en" ? "Region/IP not supported" : "当前地区/IP不可用"
+  }
+  if (/过载|503|暂时不可用|service\s*unavailable|overloaded/i.test(txt)) {
+    return lang === "vi" ? "Máy chủ Muse quá tải (503)" : lang === "en" ? "Muse server overloaded (503)" : "Muse 服务过载 (503)"
+  }
+  if (/(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)/i.test(txt)) {
+    return lang === "vi"
+      ? "Muse chỉ phản hồi xác nhận, chưa trả file"
+      : lang === "en"
+        ? "Muse acknowledged without returning a media file"
+        : "模型仅回复确认文本，未产出媒体文件"
+  }
+  return txt.length > 120 ? `${txt.slice(0, 120)}...` : txt
+}
+
 const SERVER_EXACT_VI: Record<string, string> = {
   "代理已修改，请重新测试": "Proxy đã thay đổi, cần kiểm tra lại",
   "代理配置已保存，账号浏览器状态待测试": "Đã lưu proxy, cần kiểm tra trình duyệt",
   "代理已从代理池移除": "Proxy đã bị gỡ khỏi pool",
   "账号不存在": "Tài khoản không tồn tại",
+  "该账号没有 cookie": "Tài khoản chưa có Cookie",
+  "账号无有效 cookie": "Tài khoản chưa có Cookie hợp lệ",
+  "账号正在执行任务或检测，请稍后再试": "Tài khoản đang chạy tác vụ, thử lại sau",
   "账号正在执行任务或检测，请稍后再修改代理": "Tài khoản đang chạy tác vụ, thử lại sau",
   "代理池条目不存在": "Không tìm thấy proxy trong pool",
   "代理条目不存在": "Không tìm thấy proxy",
+  "会话有效": "Phiên hợp lệ",
+  "会话有效；额度读取失败": "Phiên hợp lệ, chưa đọc được hạn mức",
   "会话有效，可正常生成": "Phiên hợp lệ",
+  "已更新 cookie": "Đã cập nhật Cookie",
+  "已手动解除视频冷却": "Đã gỡ tạm nghỉ video",
   "Muse 会话认证失败": "Xác thực phiên Muse thất bại",
   "Muse 会话检查通过（未配置代理）": "Phiên Muse hợp lệ (mạng mặc định)",
   "代理出口与 Muse 会话检查通过；生成能力请使用账号测试和实际任务验证": "Proxy và phiên Muse hợp lệ",
   "代理可连接，但 Muse 会话认证失败，请重新导入 Cookie": "Proxy thông nhưng phiên Muse lỗi, hãy nhập lại Cookie",
   "代理出口检测失败，请检查代理地址、认证和网络": "Kiểm tra đầu ra proxy thất bại",
+  "代理出口检测未成功，请检查代理连接或认证": "Kiểm tra đầu ra proxy thất bại, kiểm tra kết nối hoặc xác thực",
+  "账号代理浏览器连接失败，请检查节点或认证；未回退直连": "Trình duyệt không kết nối được qua proxy, kiểm tra node hoặc xác thực",
+  "账号代理认证失败 (HTTP 407)，请检查代理用户名和密码": "Sai tài khoản/mật khẩu proxy (HTTP 407)",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 唤醒": "Sai tài khoản/mật khẩu proxy (HTTP 407), chưa đánh thức được VM",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 状态确认": "Sai tài khoản/mật khẩu proxy (HTTP 407), chưa kiểm tra được VM",
+  "账号代理认证失败 (HTTP 407)，One-Tap 免密续签中止": "Sai tài khoản/mật khẩu proxy (HTTP 407), dừng gia hạn One-Tap",
+  "会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie": "Phiên đã hết hạn (HTTP 401), cần đăng nhập lại hoặc cập nhật Cookie",
+  "会话认证失败 (/api/hatch/invite HTTP 401)，请在官网确认登录后重新导入 cookie": "Phiên đã hết hạn (HTTP 401), cần đăng nhập lại hoặc cập nhật Cookie",
+  "会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie": "Phiên đã hết hạn (HTTP 401), cần đăng nhập lại hoặc cập nhật Cookie",
+  "等待生成超时，未出现新的生成结果": "Hết thời gian chờ nhưng chưa có file kết quả",
+  "排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限": "Hết thời gian chờ hàng đợi, chưa bắt đầu tạo",
+  "生成时限已到（不含排队时间），已停止等待": "Hết thời gian tạo, đã dừng chờ",
+  "生成准备超时（不含排队时间），尚未发送本次提示词": "Quá thời gian chuẩn bị, chưa gửi được prompt",
+  "等待空闲账号超时，当前所有账号均处于繁忙中": "Tất cả tài khoản đều đang bận, quá thời gian chờ",
+  "所有可用账号均已尝试，无更多备用账号": "Đã thử tất cả tài khoản khả dụng, không còn tài khoản dự phòng",
+  "没有可用账号": "Chưa có tài khoản khả dụng",
+  "没有可用账号，请先在管理页面导入 cookie": "Chưa có tài khoản khả dụng, hãy đăng nhập hoặc nhập Cookie",
+  "没有可用的生成账号，请检查账号池": "Không có tài khoản khả dụng, kiểm tra danh sách tài khoản",
+  "暂无未冷却的可用视频账号，请稍后再试或导入新账号": "Tất cả tài khoản video đều đang tạm nghỉ, thử lại sau hoặc thêm tài khoản",
+  "服务重启中断了任务，请重新提交": "Tác vụ bị ngắt do máy chủ khởi động lại, hãy gửi lại",
+  "另一路并行生成已先出片，本路已取消": "Đã hủy vì luồng song song khác hoàn tất trước",
+  "客户端已断开连接，终止生成任务": "Kết nối phía gọi đã đóng, đã dừng tác vụ",
+  "Muse 未建立生成会话 (history 404)": "Muse chưa tạo được phiên sinh media (404)",
+  "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）": "Muse không khởi tạo được luồng tạo video, đã dừng sớm",
+  "页面网关连接超时 (Connecting...)，正在自动切换账号": "Quá thời gian kết nối cổng Muse, đang tự chuyển tài khoản",
+  "muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效": "Trang Muse tải quá thời gian chờ, chưa xác nhận lỗi phiên",
+  "额度面板未读到有效数据；旧缓存未覆盖": "Không đọc được hạn mức từ Muse, giữ nguyên dữ liệu cũ",
+  "额度面板未读到有效用量；旧缓存未覆盖": "Không đọc được hạn mức từ Muse, giữ nguyên dữ liệu cũ",
+  "等待助手回复超时": "Quá thời gian chờ Muse phản hồi",
   "正在启动临时浏览器…": "Đang khởi động trình duyệt tạm...",
   "等待用户在浏览器画面中完成 Muse 登录…": "Chờ đăng nhập Muse trên màn hình...",
   "正在保存账号凭证到账号池…": "Đang lưu Cookie...",
@@ -1232,7 +1323,13 @@ const SERVER_EXACT_VI: Record<string, string> = {
   "远端提交读取失败": "Không đọc được commit từ xa",
   "远端版本文件读取失败": "Không đọc được phiên bản từ xa",
   "未解析到任何 cookie，请检查格式": "Không phân tích được cookie, kiểm tra lại định dạng",
+  "未解析到 cookie": "Không phân tích được cookie",
   "已有自动导入任务正在运行，请等待完成或先停止": "Đang có tác vụ tự động nhập chạy",
+  "One-Tap 免密卡片不可用或已失效，请在官网重新登录一次": "One-Tap đã hết hiệu lực, hãy đăng nhập lại Muse",
+  "One-Tap 免密续签需二次验证 (2FA)": "Gia hạn One-Tap yêu cầu xác minh 2FA",
+  "账号需在官网确认重新激活 (reactivation_required)": "Tài khoản cần xác nhận kích hoạt lại trên muse.ai",
+  "One-Tap 免密续签未下发新 hatch_sess": "Gia hạn One-Tap không cấp được phiên mới",
+  "账号缺少 __Host-hatch_one_tap 免密凭据，无法自动免密续签": "Thiếu cookie One-Tap, không thể tự gia hạn 30 ngày",
 }
 
 const SERVER_EXACT_EN: Record<string, string> = {
@@ -1240,15 +1337,51 @@ const SERVER_EXACT_EN: Record<string, string> = {
   "代理配置已保存，账号浏览器状态待测试": "Proxy saved, browser check pending",
   "代理已从代理池移除": "Proxy removed from pool",
   "账号不存在": "Account not found",
+  "该账号没有 cookie": "Account has no cookies",
+  "账号无有效 cookie": "Account has no valid cookies",
+  "账号正在执行任务或检测，请稍后再试": "Account is busy, retry later",
   "账号正在执行任务或检测，请稍后再修改代理": "Account is busy, retry later",
   "代理池条目不存在": "Pool proxy not found",
   "代理条目不存在": "Proxy not found",
+  "会话有效": "Session valid",
+  "会话有效；额度读取失败": "Session valid, quota read failed",
   "会话有效，可正常生成": "Session valid",
+  "已更新 cookie": "Cookies updated",
+  "已手动解除视频冷却": "Video cooldown cleared",
   "Muse 会话认证失败": "Muse session authentication failed",
   "Muse 会话检查通过（未配置代理）": "Muse session valid (default network)",
   "代理出口与 Muse 会话检查通过；生成能力请使用账号测试和实际任务验证": "Proxy egress and Muse session verified",
   "代理可连接，但 Muse 会话认证失败，请重新导入 Cookie": "Proxy reachable, Muse session failed",
   "代理出口检测失败，请检查代理地址、认证和网络": "Proxy egress check failed",
+  "代理出口检测未成功，请检查代理连接或认证": "Proxy egress check failed, verify proxy and credentials",
+  "账号代理浏览器连接失败，请检查节点或认证；未回退直连": "Browser proxy connection failed, check node or auth",
+  "账号代理认证失败 (HTTP 407)，请检查代理用户名和密码": "Proxy auth failed (HTTP 407), check username/password",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 唤醒": "Proxy auth failed (HTTP 407) during VM wake",
+  "账号代理认证失败 (HTTP 407)，未完成 VM 状态确认": "Proxy auth failed (HTTP 407) during VM check",
+  "账号代理认证失败 (HTTP 407)，One-Tap 免密续签中止": "Proxy auth failed (HTTP 407), One-Tap renewal stopped",
+  "会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie": "Session expired (HTTP 401), sign in again or update cookies",
+  "会话认证失败 (/api/hatch/invite HTTP 401)，请在官网确认登录后重新导入 cookie": "Session expired (HTTP 401), sign in again or update cookies",
+  "会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie": "Session expired (HTTP 401), sign in again or update cookies",
+  "等待生成超时，未出现新的生成结果": "Generation timed out with no output media",
+  "排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限": "Queue timeout reached before generation started",
+  "生成时限已到（不含排队时间），已停止等待": "Generation time limit reached",
+  "生成准备超时（不含排队时间），尚未发送本次提示词": "Preparation timed out before sending prompt",
+  "等待空闲账号超时，当前所有账号均处于繁忙中": "All accounts are busy, wait timed out",
+  "所有可用账号均已尝试，无更多备用账号": "All available accounts tried, no fallback left",
+  "没有可用账号": "No available accounts",
+  "没有可用账号，请先在管理页面导入 cookie": "No available accounts, import cookies first",
+  "没有可用的生成账号，请检查账号池": "No accounts available for generation",
+  "暂无未冷却的可用视频账号，请稍后再试或导入新账号": "All video accounts are cooling down, retry later or add accounts",
+  "服务重启中断了任务，请重新提交": "Interrupted by server restart, please resubmit",
+  "另一路并行生成已先出片，本路已取消": "Cancelled because parallel attempt finished first",
+  "客户端已断开连接，终止生成任务": "Client disconnected, task stopped",
+  "Muse 未建立生成会话 (history 404)": "Muse did not create generation session (404)",
+  "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）": "Muse did not start video thread, aborted early",
+  "页面网关连接超时 (Connecting...)，正在自动切换账号": "Muse gateway timed out, switching account",
+  "muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效": "Muse page load timed out, session not confirmed invalid",
+  "额度面板未读到有效数据；旧缓存未覆盖": "Could not read quota from Muse, kept previous cache",
+  "额度面板未读到有效用量；旧缓存未覆盖": "Could not read quota from Muse, kept previous cache",
+  "等待助手回复超时": "Timed out waiting for Muse reply",
   "正在启动临时浏览器…": "Starting temporary browser...",
   "等待用户在浏览器画面中完成 Muse 登录…": "Waiting for Muse login...",
   "正在保存账号凭证到账号池…": "Saving cookies...",
@@ -1262,39 +1395,71 @@ const SERVER_EXACT_EN: Record<string, string> = {
   "远端提交读取失败": "Failed to fetch remote commits",
   "远端版本文件读取失败": "Failed to fetch remote version",
   "未解析到任何 cookie，请检查格式": "No cookies parsed, check format",
+  "未解析到 cookie": "No cookies parsed",
   "已有自动导入任务正在运行，请等待完成或先停止": "An auto-import job is already running",
+  "One-Tap 免密卡片不可用或已失效，请在官网重新登录一次": "One-Tap credential expired, sign in on muse.ai",
+  "One-Tap 免密续签需二次验证 (2FA)": "One-Tap renewal requires 2FA",
+  "账号需在官网确认重新激活 (reactivation_required)": "Account requires reactivation on muse.ai",
+  "One-Tap 免密续签未下发新 hatch_sess": "One-Tap renewal returned no new session",
+  "账号缺少 __Host-hatch_one_tap 免密凭据，无法自动免密续签": "Missing One-Tap cookie for 30-day auto renewal",
 }
 
+const WRAPPER_PREFIXES: Array<[RegExp, Record<Lang, string>]> = [
+  [/^保活未确认（保留账号状态）:\s*(.+)$/, { vi: "Gia hạn chưa xác nhận (giữ trạng thái cũ)", en: "Keep-alive unconfirmed (status kept)", zh: "保活未确认（保留账号状态）" }],
+  [/^测试未确认（保留账号状态）:\s*(.+)$/, { vi: "Kiểm tra chưa xác nhận (giữ trạng thái cũ)", en: "Check unconfirmed (status kept)", zh: "测试未确认（保留账号状态）" }],
+  [/^保活认证失败:\s*(.+)$/, { vi: "Xác thực gia hạn lỗi", en: "Keep-alive auth failed", zh: "保活认证失败" }],
+  [/^额度查询失败:\s*(.+)$/, { vi: "Lỗi kiểm tra hạn mức", en: "Quota check failed", zh: "额度查询失败" }],
+  [/^代理异常:\s*(.+)$/, { vi: "Lỗi proxy", en: "Proxy error", zh: "代理异常" }],
+  [/^任务异常:\s*(.+)$/, { vi: "Lỗi tác vụ", en: "Task error", zh: "任务异常" }],
+  [/^额度受限:\s*(.+)$/, { vi: "Giới hạn hạn mức", en: "Quota limited", zh: "额度受限" }],
+  [/^过载期间任务超时:\s*(.+)$/, { vi: "Quá thời gian khi Muse quá tải", en: "Timed out during overload", zh: "过载期间任务超时" }],
+  [/^生成失败:\s*(.+)$/, { vi: "Tạo thất bại", en: "Generation failed", zh: "生成失败" }],
+]
+
 const SERVER_PATTERNS_VI: Array<[RegExp, string]> = [
-  [/^会话有效\s*[\u00b7,]\s*自动保活\s*\(VM:\s*(.*?)\)$/, "Phiên hợp lệ, tự gia hạn (VM: $1)"],
-  [/^会话正常\s*\(VM:\s*(.*?)\)$/, "Phiên bình thường (VM: $1)"],
   [/^缺少核心 cookie：(.*?)，该账号可能无法生成$/, "Thiếu cookie cốt lõi: $1"],
   [/^已添加账号:\s*(.*)$/, "Đã thêm: $1"],
   [/^已更新账号:\s*(.*)$/, "Đã cập nhật: $1"],
-  [/^保活认证失败:\s*(.*)$/, "Xác thực gia hạn lỗi: $1"],
-  [/^额度查询失败:\s*(.*)$/, "Lỗi kiểm tra hạn mức: $1"],
-  [/^代理异常:\s*(.*)$/, "Lỗi proxy: $1"],
-  [/^任务异常:\s*(.*)$/, "Lỗi tác vụ: $1"],
-  [/^生成失败:\s*(.*)$/, "Tạo thất bại: $1"],
+  [/^账号代理请求(?:\s+\S+)?\s*失败\s*\(([^)]+)\).*$/, "Lỗi kết nối qua proxy ($1), kiểm tra node hoặc xác thực"],
+  [/^经账号代理唤醒或确认 VM 失败\s*\(([^)]+)\).*$/, "Không đánh thức được VM qua proxy ($1)"],
+  [/^(\S+)\s+网络请求失败\s*\(([^)]+)\).*$/, "Lỗi mạng khi gọi $1 ($2)"],
+  [/^额度接口未返回有效用量\s*\((HTTP \d+)\)$/, "API hạn mức không trả dữ liệu hợp lệ ($1)"],
+  [/^(\/api\/\S+)\s+HTTP\s+(\d+)[：:]\s*.*$/, "Muse trả về $2 tại $1, chưa kết luận lỗi Cookie"],
+  [/^(\/api\/\S+)\s+HTTP\s+200\s+未返回\s+assigned\s+会话（status=([^）]+)）.*$/, "Muse chưa cấp workspace (status=$2), đã giữ Cookie mới"],
+  [/^(\/api\/\S+)\s+HTTP\s+200\s+返回非\s*JSON.*$/, "Muse trả phản hồi không hợp lệ tại $1, chưa xác nhận phiên"],
+  [/^Noise\s*(?:对话)?轮询断连(?:\s*\(([^)]+)\))?(?::\s*(.*))?$/, "Mất kết nối phiên tới máy chủ Muse"],
+  [/^Noise\s*(?:对话)?重连失败:\s*(.*)$/, "Không kết nối lại được tới máy chủ Muse"],
+  [/^会话已被 muse\.ai 登出.*$/, "Phiên đã bị Muse đăng xuất, cần đăng nhập lại"],
+  [/^全部视频账号均在额度冷却中.*预计最早\s*([^\s，,]+)\s*恢复.*$/, "Tất cả tài khoản video đang tạm nghỉ, sớm nhất hồi lúc $1"],
+  [/^指定账号\s*(.*?)\s*不存在或已禁用$/, "Tài khoản $1 không tồn tại hoặc đang tắt"],
   [/^检测到人工验证（(.+)），请打开画面手动完成$/, "Cần xác minh tay ($1)"],
   [/^页面提示错误（(.+)），已暂停避免重复提交$/, "Lỗi trang ($1), đã tạm dừng"],
   [/^代理\s*(.*?)\s*已达上限（(\d+)\/(\d+)\s*个账号），已阻止绑定$/, "Proxy $1 đạt giới hạn ($2/$3)"],
+  [/^One-Tap\s+免密续签被拒\s*\((HTTP \d+)\)$/, "Gia hạn One-Tap bị từ chối ($1)"],
+  [/^One-Tap\s+免密续签不可用\s*\(([^)]+)\)$/, "Gia hạn One-Tap không khả dụng ($1)"],
 ]
 
 const SERVER_PATTERNS_EN: Array<[RegExp, string]> = [
-  [/^会话有效\s*[\u00b7,]\s*自动保活\s*\(VM:\s*(.*?)\)$/, "Session valid, auto keep-alive (VM: $1)"],
-  [/^会话正常\s*\(VM:\s*(.*?)\)$/, "Session valid (VM: $1)"],
   [/^缺少核心 cookie：(.*?)，该账号可能无法生成$/, "Missing required cookie: $1"],
   [/^已添加账号:\s*(.*)$/, "Added: $1"],
   [/^已更新账号:\s*(.*)$/, "Updated: $1"],
-  [/^保活认证失败:\s*(.*)$/, "Keep-alive auth failed: $1"],
-  [/^额度查询失败:\s*(.*)$/, "Quota check failed: $1"],
-  [/^代理异常:\s*(.*)$/, "Proxy error: $1"],
-  [/^任务异常:\s*(.*)$/, "Task error: $1"],
-  [/^生成失败:\s*(.*)$/, "Generation failed: $1"],
+  [/^账号代理请求(?:\s+\S+)?\s*失败\s*\(([^)]+)\).*$/, "Proxy request failed ($1), check proxy or auth"],
+  [/^经账号代理唤醒或确认 VM 失败\s*\(([^)]+)\).*$/, "Failed to wake/check VM via proxy ($1)"],
+  [/^(\S+)\s+网络请求失败\s*\(([^)]+)\).*$/, "Network request to $1 failed ($2)"],
+  [/^额度接口未返回有效用量\s*\((HTTP \d+)\)$/, "Quota API returned no valid usage ($1)"],
+  [/^(\/api\/\S+)\s+HTTP\s+(\d+)[：:]\s*.*$/, "Muse returned $2 on $1, cookie not confirmed invalid"],
+  [/^(\/api\/\S+)\s+HTTP\s+200\s+未返回\s+assigned\s+会话（status=([^）]+)）.*$/, "Workspace not assigned yet (status=$2), rotated cookie saved"],
+  [/^(\/api\/\S+)\s+HTTP\s+200\s+返回非\s*JSON.*$/, "Invalid non-JSON response on $1, session unconfirmed"],
+  [/^Noise\s*(?:对话)?轮询断连(?:\s*\(([^)]+)\))?(?::\s*(.*))?$/, "Lost connection to Muse VM session"],
+  [/^Noise\s*(?:对话)?重连失败:\s*(.*)$/, "Failed to reconnect to Muse VM session"],
+  [/^会话已被 muse\.ai 登出.*$/, "Signed out by Muse, please sign in again"],
+  [/^全部视频账号均在额度冷却中.*预计最早\s*([^\s，,]+)\s*恢复.*$/, "All video accounts cooling down, earliest recovery at $1"],
+  [/^指定账号\s*(.*?)\s*不存在或已禁用$/, "Account $1 not found or disabled"],
   [/^检测到人工验证（(.+)），请打开画面手动完成$/, "Human verification required ($1)"],
   [/^页面提示错误（(.+)），已暂停避免重复提交$/, "Page error ($1), paused"],
   [/^代理\s*(.*?)\s*已达上限（(\d+)\/(\d+)\s*个账号），已阻止绑定$/, "Proxy $1 at capacity ($2/$3)"],
+  [/^One-Tap\s+免密续签被拒\s*\((HTTP \d+)\)$/, "One-Tap renewal rejected ($1)"],
+  [/^One-Tap\s+免密续签不可用\s*\(([^)]+)\)$/, "One-Tap renewal unavailable ($1)"],
 ]
 
 const SERVER_EN_EXACT_VI: Record<string, string> = {
@@ -1305,6 +1470,8 @@ const SERVER_EN_EXACT_VI: Record<string, string> = {
   "Admin password already configured": "Mật khẩu quản trị đã được thiết lập",
   "Too many failed attempts, try again later": "Thử sai quá nhiều lần, vui lòng thử lại sau",
   "Cross-origin request blocked": "Yêu cầu khác nguồn bị chặn",
+  "ws handshake timed out": "Quá thời gian bắt tay kết nối tới máy chủ Muse",
+  "chat/stream retries exhausted": "Thử kết nối luồng Muse nhiều lần đều thất bại",
 }
 
 const SERVER_EN_EXACT_ZH: Record<string, string> = {
@@ -1315,29 +1482,159 @@ const SERVER_EN_EXACT_ZH: Record<string, string> = {
   "Admin password already configured": "管理员密码已设置",
   "Too many failed attempts, try again later": "失败次数过多，请稍后再试",
   "Cross-origin request blocked": "已拦截跨源请求",
+  "ws handshake timed out": "WebSocket 握手超时",
+  "chat/stream retries exhausted": "流式连接多次重试均失败",
 }
 
-export function translateServerMessage(raw: string | null | undefined, lang: Lang): string {
-  if (!raw) return ""
-  const trimmed = raw.trim()
+const SERVER_EN_EXACT_EN: Record<string, string> = {
+  "ws handshake timed out": "Muse WebSocket handshake timed out",
+  "chat/stream retries exhausted": "Muse stream retries exhausted",
+}
+
+function translateStructuredMessage(trimmed: string, lang: Lang, depth: number): string {
+  // 1. Keepalive / session status notes (both legacy VM: UNKNOWN / middot and new clean format)
+  const kaAuto = trimmed.match(
+    /^会话有效\s*[\u00b7,，]\s*(?:(免密续签30天)\s*[\u00b7,，]\s*)?自动保活(?:\s*(?:\(VM:\s*([^)]+)\)|（VM\s*[:：]?\s*([^）]+)）))?$/
+  )
+  if (kaAuto) {
+    const hasOt = Boolean(kaAuto[1])
+    const vmTag = formatVmTag(kaAuto[2] || kaAuto[3], lang)
+    if (lang === "vi") {
+      return `${hasOt ? "Phiên hợp lệ, gia hạn One-Tap 30d" : "Phiên hợp lệ, tự gia hạn"}${vmTag}`
+    }
+    if (lang === "en") {
+      return `${hasOt ? "Session valid, One-Tap 30d renewed" : "Session valid, auto keep-alive"}${vmTag}`
+    }
+    return `${hasOt ? "会话有效，免密续签30天，自动保活" : "会话有效，自动保活"}${vmTag}`
+  }
+
+  const kaManual = trimmed.match(
+    /^会话正常(?:\s*[\u00b7,，]\s*(免密续签30天))?(?:\s*(?:\(VM:\s*([^)]+)\)|（VM\s*[:：]?\s*([^）]+)）))?$/
+  )
+  if (kaManual) {
+    const hasOt = Boolean(kaManual[1])
+    const vmTag = formatVmTag(kaManual[2] || kaManual[3], lang)
+    if (lang === "vi") {
+      return `${hasOt ? "Phiên bình thường, gia hạn One-Tap 30d" : "Phiên bình thường"}${vmTag}`
+    }
+    if (lang === "en") {
+      return `${hasOt ? "Session valid, One-Tap 30d renewed" : "Session valid"}${vmTag}`
+    }
+    return `${hasOt ? "会话正常，免密续签30天" : "会话正常"}${vmTag}`
+  }
+
+  // 2. Video quota / timeout cooldown notes (legacy emoji + raw Chinese prose and new compact form)
+  const cool = trimmed.match(
+    /^(?:⏳\s*)?视频(额度|超时)冷却至\s*([0-9:]+)\s*（24h已出\s*(\d+)\s*条）(?:\s*[:：]\s*(.+))?$/
+  )
+  if (cool) {
+    const kind = cool[1]
+    const wake = cool[2]
+    const cnt = cool[3]
+    const rawReason = cool[4] || ""
+    const reason = rawReason ? summarizeModelText(rawReason, lang) : ""
+    if (lang === "vi") {
+      const head = kind === "超时"
+        ? `Tạm nghỉ timeout đến ${wake} (24h: ${cnt})`
+        : `Tạm nghỉ video đến ${wake} (24h: ${cnt})`
+      return reason ? `${head}: ${reason}` : head
+    }
+    if (lang === "en") {
+      const head = kind === "超时"
+        ? `Timeout cooldown until ${wake} (24h: ${cnt})`
+        : `Video cooldown until ${wake} (24h: ${cnt})`
+      return reason ? `${head}: ${reason}` : head
+    }
+    const head = `视频${kind}冷却至 ${wake}（24h已出 ${cnt} 条）`
+    return reason ? `${head}: ${reason}` : head
+  }
+
+  // 3. Quota exhausted / Service busy / Model returned text only (summarize raw Muse prose cleanly)
+  const quotaExh = trimmed.match(/^账号视频\/媒体额度已耗尽[:：]\s*(.+)$/)
+  if (quotaExh) {
+    return summarizeModelText(quotaExh[1], lang)
+  }
+
+  const busy = trimmed.match(/^Muse\s+媒体服务暂时不可用（上游过载\/503）[^:：]*(?:[:：]\s*(.+))?$/)
+  if (busy) {
+    return lang === "vi"
+      ? "Dịch vụ tạo media của Muse đang quá tải (503), thử lại sau"
+      : lang === "en"
+        ? "Muse media service overloaded (503), retry later"
+        : "Muse 媒体服务暂时不可用（上游过载/503）"
+  }
+
+  const textOnly = trimmed.match(/^模型未生成媒体，仅返回文本[:：]\s*(.+)$/)
+  if (textOnly) {
+    const inner = summarizeModelText(textOnly[1], lang)
+    if (lang === "vi") {
+      if (inner.startsWith("Hết hạn mức") || inner.startsWith("IP/khu vực") || inner.startsWith("Máy chủ Muse") || inner.startsWith("Muse chỉ phản hồi")) {
+        return inner
+      }
+      return `Muse chỉ trả về chữ, không có file: ${inner}`
+    }
+    if (lang === "en") {
+      if (inner.includes("limit reached") || inner.includes("quota reached") || inner.includes("not supported") || inner.includes("overloaded") || inner.startsWith("Muse acknowledged")) {
+        return inner
+      }
+      return `Muse returned text only: ${inner}`
+    }
+    return `模型未生成媒体，仅返回文本: ${inner}`
+  }
+
+  // 4. Outer wrappers with nested inner errors (recursive translation, capped depth)
+  if (depth < 2) {
+    for (const [re, labels] of WRAPPER_PREFIXES) {
+      const m = trimmed.match(re)
+      if (m) {
+        const inner = translateStructuredMessage(m[1].trim(), lang, depth + 1)
+        const label = labels[lang]
+        // Avoid redundant "Task error: Muse returned text only..." when inner is already self-explanatory
+        if (re.source.startsWith("^任务异常") && inner && !HAN_RE.test(inner) && lang !== "zh") {
+          return inner
+        }
+        return `${label}: ${inner}`
+      }
+    }
+  }
+
+  // 5. Known English exact strings & proxy_err technical codes
   if (lang === "vi" && Object.prototype.hasOwnProperty.call(SERVER_EN_EXACT_VI, trimmed)) {
-    return sanitizeDisplayText(SERVER_EN_EXACT_VI[trimmed])
+    return SERVER_EN_EXACT_VI[trimmed]
   }
   if (lang === "zh" && Object.prototype.hasOwnProperty.call(SERVER_EN_EXACT_ZH, trimmed)) {
-    return sanitizeDisplayText(SERVER_EN_EXACT_ZH[trimmed])
+    return SERVER_EN_EXACT_ZH[trimmed]
   }
+  if (lang === "en" && Object.prototype.hasOwnProperty.call(SERVER_EN_EXACT_EN, trimmed)) {
+    return SERVER_EN_EXACT_EN[trimmed]
+  }
+  const pxErr = trimmed.match(/^proxy_err:\s*(.+)$/i)
+  if (pxErr) {
+    if (lang === "vi") return `Lỗi đường truyền proxy (${pxErr[1].trim()})`
+    if (lang === "zh") return `代理链路异常 (${pxErr[1].trim()})`
+    return `Proxy transport error (${pxErr[1].trim()})`
+  }
+
   if (lang === "zh" || !HAN_RE.test(trimmed)) {
-    return sanitizeDisplayText(trimmed)
+    return trimmed
   }
+
   const exact = lang === "vi" ? SERVER_EXACT_VI : SERVER_EXACT_EN
   if (Object.prototype.hasOwnProperty.call(exact, trimmed)) {
-    return sanitizeDisplayText(exact[trimmed])
+    return exact[trimmed]
   }
   const patterns = lang === "vi" ? SERVER_PATTERNS_VI : SERVER_PATTERNS_EN
   for (const [re, rep] of patterns) {
     if (re.test(trimmed)) {
-      return sanitizeDisplayText(trimmed.replace(re, rep))
+      return trimmed.replace(re, rep)
     }
   }
-  return sanitizeDisplayText(trimmed)
+  return trimmed
+}
+
+export function translateServerMessage(raw: string | null | undefined, lang: Lang): string {
+  if (!raw) return ""
+  const cleaned = stripWidgetMarkup(raw)
+  if (!cleaned) return ""
+  return sanitizeDisplayText(translateStructuredMessage(cleaned, lang, 0))
 }

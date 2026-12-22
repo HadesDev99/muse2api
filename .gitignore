@@ -37,6 +37,8 @@ data/admin_auth.json
 data/wireguard/
 data/tasks.json
 data/muse2api.db*
+*.accounts.backup.json
+data/*.accounts.backup.json
 data/.installed_sha
 data/debug-*.json
 data/tmp*

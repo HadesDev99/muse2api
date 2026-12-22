@@ -12,6 +12,11 @@ on:
           - windows
           - macos
           - both
+      publish_release:
+        description: "Publish GitHub Release and latest.json from CI (set false when tools/release.py merges local macOS + CI Windows)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -115,7 +120,7 @@ jobs:
   release:
     name: Publish GitHub Release & Updater Manifest
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.publish_release != false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

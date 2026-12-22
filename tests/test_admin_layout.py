@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from cdp import CDP
+from cdp import CDP, CDPError
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--html", default=str(ROOT / "admin.html"))
@@ -263,23 +263,28 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
         def wait(expr):
             end = time.monotonic() + 15
             while time.monotonic() < end:
-                if page.js(expr):
-                    return
+                try:
+                    if page.js(expr):
+                        return
+                except CDPError:
+                    pass
                 time.sleep(0.1)
             raise AssertionError("Condition failed: " + expr)
 
         wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
 
         for lang in (["vi"] if args.probe_only else ["vi", "en", "zh"]):
+            page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
             if lang != "vi":
-                page.js(f"localStorage.setItem('muse2api_lang','{lang}');location.reload()")
-                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
+                page.js(f"window.__reloading=true;localStorage.setItem('muse2api_lang','{lang}');location.reload()")
+                wait("!window.__reloading && document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
 
             network.clear()
             visible_text = page.js("document.body.innerText")
             check("\u00b7" not in visible_text, f"{lang}: middot leaked into rendered UI")
             check("\u2014" not in visible_text, f"{lang}: em-dash leaked into rendered UI")
             check("\u2013" not in visible_text, f"{lang}: en-dash leaked into rendered UI")
+            wait("!!document.querySelector('[data-testid=\"update-banner\"]')")
             check(bool(page.js("!!document.querySelector('[data-testid=\"update-banner\"]')")), f"{lang}: update banner hidden")
 
             # Lazy video check in Media tab

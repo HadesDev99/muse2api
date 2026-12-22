@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections import deque
 import heapq
 import json
+import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -13,6 +15,7 @@ import uuid
 
 from proxy import public_proxy
 
+log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
 
 # 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
@@ -158,40 +161,80 @@ def _write(path: str, obj, compact: bool = False):
                 json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
             else:
                 json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
-def _open_db(db_path: str) -> sqlite3.Connection:
+def _sqlite_journal_mode() -> str:
+    raw = (os.environ.get("MUSE2API_SQLITE_JOURNAL_MODE") or "DELETE").strip().upper()
+    return raw if raw in ("DELETE", "WAL", "TRUNCATE", "PERSIST") else "DELETE"
+
+
+def _quarantine_corrupt_db(db_path: str) -> str:
+    """Move a corrupt SQLite database and any leftover journal files aside before recreating."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    moved = f"{db_path}.corrupt-{stamp}"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        src = db_path + suffix
+        if os.path.exists(src):
+            try:
+                os.replace(src, moved + suffix)
+            except OSError:
+                pass
+    return moved
+
+
+def _open_db(db_path: str) -> tuple[sqlite3.Connection, str]:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    mode = _sqlite_journal_mode()
     conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS tasks ("
-        "id TEXT PRIMARY KEY, "
-        "status TEXT NOT NULL, "
-        "created_at INTEGER NOT NULL, "
-        "updated_at INTEGER NOT NULL, "
-        "payload TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS accounts ("
-        "id TEXT PRIMARY KEY, "
-        "seq INTEGER NOT NULL, "
-        "payload TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS meta ("
-        "key TEXT PRIMARY KEY, "
-        "value TEXT NOT NULL)"
-    )
-    conn.commit()
-    return conn
+    try:
+        # Default DELETE + FULL commits straight into the main .db file with fsync and zero
+        # -wal/-shm sidecar files, preventing VirtioFS/Docker bind-mount WAL detachment or crash loss.
+        conn.execute(f"PRAGMA journal_mode={mode}")
+        if mode == "WAL":
+            conn.execute("PRAGMA wal_autocheckpoint=100")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        else:
+            conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS tasks ("
+            "id TEXT PRIMARY KEY, "
+            "status TEXT NOT NULL, "
+            "created_at INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL, "
+            "payload TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS accounts ("
+            "id TEXT PRIMARY KEY, "
+            "seq INTEGER NOT NULL, "
+            "payload TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta ("
+            "key TEXT PRIMARY KEY, "
+            "value TEXT NOT NULL)"
+        )
+        conn.commit()
+    except Exception:
+        conn.close()
+        raise
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+    return conn, mode
 
 
 class Store:
@@ -202,7 +245,9 @@ class Store:
         self._dirty_account_ids: set[str] = set()
         self._dirty_task_ids: set[str] = set()
         self._db_path = getattr(cfg, "sqlite_path", "") or os.path.join(cfg.data_dir, "muse2api.db")
-        self._db: sqlite3.Connection = _open_db(self._db_path)
+        self._accounts_backup_path = f"{os.path.splitext(self._db_path)[0]}.accounts.backup.json"
+        self._db: sqlite3.Connection | None = None
+        self._journal_mode: str = "DELETE"
 
         # Indexed account pool structures for O(1) lookup and O(log N) selection at 100k+ accounts.
         self._accounts_by_id: dict[str, dict] = {}
@@ -224,17 +269,41 @@ class Store:
         self._accounts_list_ref: list[dict] | None = None
         self._accounts_len_snap: int = -1
 
-        meta_keys = {r[0] for r in self._db.execute("SELECT key FROM meta").fetchall()}
-        acc_rows = self._db.execute("SELECT payload FROM accounts ORDER BY seq ASC").fetchall()
-        if acc_rows or "accounts_imported" in meta_keys:
-            self.accounts: list[dict] = [json.loads(r[0]) for r in acc_rows]
+        try:
+            self._db, self._journal_mode = _open_db(self._db_path)
+            meta_keys = {r[0] for r in self._db.execute("SELECT key FROM meta").fetchall()}
+            acc_rows = self._db.execute("SELECT payload FROM accounts ORDER BY seq ASC").fetchall()
+        except sqlite3.DatabaseError as exc:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            moved = _quarantine_corrupt_db(self._db_path)
+            log.error("SQLite database corrupt (%s), moved to %s and recovering from backup", exc, moved)
+            self._db, self._journal_mode = _open_db(self._db_path)
+            meta_keys = set()
+            acc_rows = []
+
+        if acc_rows:
+            self.accounts = [json.loads(r[0]) for r in acc_rows]
             if "accounts_imported" not in meta_keys:
                 with self._db:
                     self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('accounts_imported', '1')")
         else:
-            self.accounts = _read(cfg.accounts_file, [])
-            if self.accounts:
-                self._db_replace_all_accounts()
+            backup_accs = _read(self._accounts_backup_path, None)
+            if isinstance(backup_accs, list):
+                if backup_accs:
+                    log.warning("Restoring %d accounts from %s into SQLite", len(backup_accs), self._accounts_backup_path)
+                    self.accounts = backup_accs
+                    self._db_replace_all_accounts()
+                else:
+                    self.accounts = []
+            elif "accounts_imported" in meta_keys:
+                self.accounts = []
+            else:
+                self.accounts = _read(cfg.accounts_file, [])
+                if self.accounts:
+                    self._db_replace_all_accounts()
             with self._db:
                 self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('accounts_imported', '1')")
 
@@ -246,7 +315,26 @@ class Store:
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
 
-        task_rows = self._db.execute("SELECT id, payload FROM tasks").fetchall()
+        if self.accounts and not os.path.isfile(self._accounts_backup_path):
+            self._write_accounts_backup()
+
+        try:
+            task_rows = self._db.execute("SELECT id, payload FROM tasks").fetchall()
+        except sqlite3.DatabaseError as exc:
+            log.error("SQLite tasks table corrupt (%s), rebuilding database while preserving accounts", exc)
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            _quarantine_corrupt_db(self._db_path)
+            self._db, self._journal_mode = _open_db(self._db_path)
+            if self.accounts:
+                self._db_replace_all_accounts()
+            with self._db:
+                self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('accounts_imported', '1')")
+                self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tasks_imported', '1')")
+            task_rows = []
+
         if task_rows or "tasks_imported" in meta_keys:
             self.tasks: dict[str, dict] = {r[0]: json.loads(r[1]) for r in task_rows}
             if "tasks_imported" not in meta_keys:
@@ -646,8 +734,17 @@ class Store:
         with self._db:
             self._db.executemany("DELETE FROM tasks WHERE id = ?", [(tid,) for tid in tids])
 
-    def flush(self):
-        """Force-flush any debounced account or task metadata changes to SQLite WAL."""
+    def _write_accounts_backup(self):
+        # shortcut: skip JSON mirror above 5000 accounts to avoid O(N) write amplification, upgrade to incremental backup if pool exceeds 5k
+        if len(self.accounts) > 5000:
+            return
+        try:
+            _write(self._accounts_backup_path, self.accounts, compact=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to write accounts backup %s: %s", self._accounts_backup_path, exc)
+
+    def flush(self, checkpoint: bool = False):
+        """Force-flush any debounced account or task metadata changes to SQLite."""
         with _LOCK:
             if self._dirty_account_ids:
                 self._db_upsert_accounts_batch(self._dirty_account_ids)
@@ -659,6 +756,13 @@ class Store:
                     self._db_upsert_tasks(dirty_tasks)
                 self._dirty_task_ids.clear()
                 self._last_task_disk_write = time.monotonic()
+            if checkpoint:
+                self._write_accounts_backup()
+                if getattr(self, "_journal_mode", "") == "WAL":
+                    try:
+                        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
 
     def _save_accounts(self, debounced: bool = False, account: dict | None = None):
         now_mono = time.monotonic()
@@ -694,6 +798,7 @@ class Store:
             self._accounts_len_snap = len(self.accounts)
             self._index_account(acc, now=now)
             self._db_upsert_account(acc, seq=seq)
+            self._write_accounts_backup()
             return acc
 
     @staticmethod
@@ -746,6 +851,7 @@ class Store:
             self._rebuild_account_index()
             with self._db:
                 self._db.execute("DELETE FROM accounts WHERE id = ?", (aid,))
+            self._write_accounts_backup()
             return True
 
     VIDEO_WINDOW_SEC = 86400
@@ -823,6 +929,26 @@ class Store:
             self._index_account(a, now=now)
             self._db_upsert_account(a)
 
+    @staticmethod
+    def _summarize_cooldown_reason(reason: str, mode: str = "quota") -> str:
+        """Turn verbose Muse replies into a short, clean reason for account notes."""
+        txt = re.sub(r"\[\[hatch_widget:[^\]]*\]\]", "", reason or "")
+        txt = re.sub(r"\[\[hatch_widge.*$", "", txt)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        for prefix in ("账号视频/媒体额度已耗尽:", "模型未生成媒体，仅返回文本:", "任务异常:", "额度受限:"):
+            if txt.startswith(prefix):
+                txt = txt[len(prefix):].strip()
+        low = txt.lower()
+        if mode == "timeout" or "等待生成超时" in txt or "timed out" in low or "timeout" in low:
+            return "生成超时"
+        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", txt, re.I):
+            return "近7天视频额度已达上限"
+        if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", txt, re.I):
+            return "24h视频额度已达上限"
+        if any(k in low for k in ("quota", "limit", "credits")) or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽")):
+            return "视频额度已达上限"
+        return txt[:80]
+
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
             self._ensure_index()
@@ -856,12 +982,14 @@ class Store:
                 else:
                     until = now + self.VIDEO_TIMEOUT_SHORT_COOLDOWN
 
+            short_reason = self._summarize_cooldown_reason(reason, mode)
             a["video_cooldown_until"] = int(until)
-            a["video_cooldown_reason"] = (reason or "")[:200]
+            a["video_cooldown_reason"] = short_reason
             wake_str = time.strftime("%H:%M", time.localtime(until))
             tag = "额度冷却" if mode == "quota" else "超时冷却"
             a["ok"] = True
-            a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
+            suffix = f": {short_reason}" if short_reason else ""
+            a["note"] = f"视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）{suffix}"
             a["checked_at"] = now
             self._index_account(a, now=now)
             self._db_upsert_account(a)
@@ -879,7 +1007,7 @@ class Store:
             a["video_quota_streak"] = 0
             a["video_timeout_streak"] = 0
             a["video_cooldown_cleared_at"] = now
-            if (a.get("note") or "").startswith("⏳ 视频"):
+            if (a.get("note") or "").startswith(("⏳ 视频", "视频额度冷却至", "视频超时冷却至")):
                 a["note"] = "已手动解除视频冷却"
             self._index_account(a, now=now)
             self._db_upsert_account(a)
@@ -939,11 +1067,15 @@ class Store:
                             until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
                                         min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN)) if rolling_wake > now else (fts + 2 * 3600)
                             if until > now:
+                                short_reason = self._summarize_cooldown_reason(
+                                    err_txt, "quota" if is_quota else "timeout",
+                                )
                                 a["video_cooldown_until"] = int(until)
-                                a["video_cooldown_reason"] = err_txt[:200]
+                                a["video_cooldown_reason"] = short_reason
                                 a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
                                 wake_str = time.strftime("%H:%M", time.localtime(until))
-                                a["note"] = f"⏳ 视频额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                                suffix = f": {short_reason}" if short_reason else ""
+                                a["note"] = f"视频额度冷却至 {wake_str}（24h已出 {len(merged)} 条）{suffix}"
                                 changed = True
             if changed:
                 self._db_replace_all_accounts()
@@ -1073,6 +1205,7 @@ class Store:
                     ce, a.get("expiry_anchor") or a.get("created_at"))
             self._index_account(a)
             self._db_upsert_account(a)
+            self._write_accounts_backup()
             return a
 
     def stats(self) -> dict:
