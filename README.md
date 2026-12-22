@@ -46,7 +46,13 @@ FastAPI Gateway (:18610) + SQLite WAL (data/muse2api.db)
 
 ## Triển khai nhanh
 
-### Cách 1: Docker Compose (Khuyên dùng)
+### Ứng dụng Desktop (macOS & Windows, cài 1 chạm)
+
+Tải trực tiếp bộ cài `.dmg` (macOS Apple Silicon) hoặc `.exe` / `.msi` (Windows x64) tại [GitHub Releases](https://github.com/HadesDev99/muse2api/releases/latest). Xem thêm hướng dẫn đóng gói và tự cập nhật tại [desktop/README.md](desktop/README.md).
+
+- **Video hướng dẫn cài đặt và sử dụng từ A đến Z (1080p, 4 phút 37 giây, có giọng đọc và phụ đề tiếng Việt)**: [Tải hoặc xem muse2api-tutorial-vi.mp4 (Release v2.0.1)](https://github.com/HadesDev99/muse2api/releases/download/v2.0.1/muse2api-tutorial-vi.mp4)
+
+### Cách 1: Docker Compose (Khuyên dùng cho máy chủ / VPS)
 
 Dockerfile đa tầng tự động biên dịch sẵn cả **`muse-noise-worker` (Rust)** lẫn **`wireproxy` (Go)** trong cùng một container.
 
@@ -366,9 +372,19 @@ node tests/test_admin_api_error_messages.mjs
 
 ## Cam kết bảo mật & Quyền riêng tư
 
-- **Lưu trữ cục bộ 100%**: Cookie tài khoản, cấu hình WireGuard/proxy, lịch sử tác vụ và tệp media đều nằm trong thư mục `data/` trên máy chủ của bạn, không gửi dữ liệu đo đạc hay qua bất kỳ máy chủ trung gian nào.
+- **Lưu trữ cục bộ 100%**: Cookie tài khoản, cấu hình WireGuard/proxy, lịch sử tác vụ và tệp media đều nằm trong thư mục `data/` trên máy của bạn, không gửi dữ liệu đo đạc hay qua bất kỳ máy chủ trung gian nào.
 - **Không đưa bí mật vào Git**: `.gitignore` đã chặn sẵn `.env`, `data/muse2api.db*`, `data/accounts.json`, `data/proxies.json`, `data/wireguard/`, `data/media/*` và `*.key` / `*.pem`.
-- **Tuân thủ mã nguồn mở**: Dự án phục vụ mục đích nghiên cứu kỹ thuật, tự động hóa vận hành và kiểm thử; không sử dụng cho mục đích vi phạm điều khoản nền tảng hoặc pháp luật hiện hành.
+
+---
+
+## Miễn trừ trách nhiệm (Disclaimer)
+
+- **Không liên kết thương hiệu**: Muse2API là dự án mã nguồn mở độc lập phát hành theo giấy phép MIT, không liên kết, không đại diện và không được tài trợ bởi muse.ai, OpenAI hay Anthropic. Mọi tên thương hiệu và nhãn hiệu thuộc quyền sở hữu của chủ sở hữu tương ứng.
+- **Mục đích học tập và nghiên cứu**: Mã nguồn, tài liệu và video hướng dẫn chỉ phục vụ mục đích học tập, nghiên cứu kỹ thuật, kiểm thử nội bộ và tự động hóa cá nhân. Dự án không khuyến khích hay hỗ trợ bất kỳ hành vi nào vi phạm Điều khoản dịch vụ (ToS) của nền tảng hoặc quy định pháp luật hiện hành.
+- **Cung cấp theo nguyên trạng (MIT "AS IS")**: Phần mềm được cung cấp theo nguyên trạng, không kèm bất kỳ cam kết hay bảo đảm nào (rõ ràng hay ngầm định). Người dùng hoàn toàn tự chịu trách nhiệm về tài khoản, dữ liệu, chi phí và mọi rủi ro phát sinh khi tải xuống, triển khai hoặc sử dụng công cụ.
+- **Dữ liệu minh họa**: Toàn bộ tài khoản, địa chỉ IP, cấu hình proxy và khóa API xuất hiện trong video hướng dẫn và tài liệu mẫu đều là dữ liệu giả lập sạch phục vụ trình bày.
+
+> *For educational and technical research purposes only. This is an independent open-source project under the MIT License and is not affiliated with, endorsed by, or sponsored by muse.ai, OpenAI, or Anthropic. Provided "AS IS" without warranty of any kind; users are solely responsible for compliance with applicable Terms of Service and laws.*
 
 ---
 
