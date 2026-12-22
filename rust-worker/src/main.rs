@@ -214,18 +214,38 @@ async fn prepare_items(
     Ok((items, hashes, uploaded))
 }
 
-async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
-    let Ok((200, _, body)) = conn.request("GET", "/health", &[], Duration::from_secs(8)).await else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return false;
-    };
+/// True only when Muse's `/health` payload confirms zero in-flight turns, subagents, or tool calls.
+/// Muse's newer runtime nests active subagents/tool_calls inside `runtime_work.active_count` while
+/// leaving top-level `active_turn_count: 0` and `active_subagent_count: null`.
+fn is_health_payload_idle(v: &Value) -> bool {
     if v.get("video_publication_in_flight").and_then(|x| x.as_bool()).unwrap_or(false) {
         return false;
     }
     if v.get("root_turn_active").and_then(|x| x.as_bool()).unwrap_or(false) {
         return false;
+    }
+    if let Some(rw) = v.get("runtime_work") {
+        if rw.get("active_count").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+            return false;
+        }
+        if rw.get("active_internal").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+            return false;
+        }
+        if rw.get("active_user_facing").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+            return false;
+        }
+        if let Some(items) = rw.get("items").and_then(|x| x.as_array()) {
+            if !items.is_empty() {
+                return false;
+            }
+        }
+        if let Some(ch) = rw.get("active_children") {
+            for ck in ["subagent", "tool_call", "tracked_subprocess"] {
+                if ch.get(ck).and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+                    return false;
+                }
+            }
+        }
     }
     for k in [
         "active_turn_count",
@@ -239,6 +259,16 @@ async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
         }
     }
     v.get("active_turn_count").and_then(|x| x.as_i64()) == Some(0)
+}
+
+async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
+    let Ok((200, _, body)) = conn.request("GET", "/health", &[], Duration::from_secs(8)).await else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    is_health_payload_idle(&v)
 }
 
 async fn download_candidate(
@@ -629,7 +659,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 } else if evn == "task.status" {
                     let st_val = pl.get("status").and_then(|v| v.as_str()).unwrap_or("");
                     let sub_cnt = pl.get("active_subagent_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
+                    let agent_id = pl.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let root_id = pl.get("root_agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    // Ignore subagent completion frames when root agent is about to assemble/deliver media.
+                    let is_subagent_ev = !agent_id.is_empty() && !root_id.is_empty() && agent_id != root_id;
+                    if !is_subagent_ev && matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
                         task_done_at = Some(Instant::now());
                     } else if st_val == "running" {
                         task_done_at = None;
@@ -684,8 +718,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                 "busy",
                                 format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
                             )));
+                        } else if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
+                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
                         } else {
-                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                            // Assistant went idle with non-refusal text (no file delivered): allow account retry.
+                            result = Some(Err(("generation", format!("模型未生成媒体，仅返回文本: {clean}"))));
                         }
                         break 'push;
                     }
@@ -977,8 +1014,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         "busy",
                         format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
                     )));
+                } else if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
+                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
                 } else {
-                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                    result = Some(Err(("generation", format!("模型未生成媒体，仅返回文本: {clean}"))));
                 }
                 break;
             }
@@ -1282,4 +1321,53 @@ async fn main() {
         .expect("bind muse-noise-worker failed");
     eprintln!("muse-noise-worker listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_health_idle_respects_runtime_work_subagents() {
+        let mid_video = json!({
+            "active_turn_count": 0,
+            "active_subagent_count": null,
+            "active_runtime_work_count": null,
+            "root_turn_active": false,
+            "runtime_work": {
+                "active_count": 2,
+                "active_internal": 2,
+                "active_user_facing": 0,
+                "active_children": {"subagent": 1, "tool_call": 1},
+                "items": [{"class": "subagent", "state": "waiting_for_tool_dispatch"}]
+            }
+        });
+        assert!(!is_health_payload_idle(&mid_video));
+
+        let follow_up = json!({
+            "active_turn_count": 0,
+            "root_turn_active": false,
+            "runtime_work": {
+                "active_count": 1,
+                "active_internal": 0,
+                "active_user_facing": 1,
+                "active_children": {"subagent": 0, "tool_call": 0},
+                "items": [{"class": "root_public_follow_up", "state": "running"}]
+            }
+        });
+        assert!(!is_health_payload_idle(&follow_up));
+
+        let truly_idle = json!({
+            "active_turn_count": 0,
+            "root_turn_active": false,
+            "runtime_work": {
+                "active_count": 0,
+                "active_internal": 0,
+                "active_user_facing": 0,
+                "active_children": {"subagent": 0, "tool_call": 0},
+                "items": []
+            }
+        });
+        assert!(is_health_payload_idle(&truly_idle));
+    }
 }

@@ -534,7 +534,7 @@ export function App() {
     setMobileNavOpen(false)
     if (tab === "proxies") void loadProxies()
     if (tab === "tasks") void loadTasks()
-    if (tab === "media") void loadMedia()
+    if (tab === "media" || tab === "play") void loadMedia()
   }
 
   if (authOK === null) {
@@ -880,15 +880,17 @@ export function App() {
               />
             )}
 
-            {activeTab === "play" && (
+            <div className={activeTab === "play" ? "" : "hidden"}>
               <PlaygroundTab
                 api={api}
+                media={media}
                 tr={tr}
+                onRefreshMedia={loadMedia}
                 onMediaCreated={async () => {
                   await Promise.all([loadMedia(), loadTasks()])
                 }}
               />
-            )}
+            </div>
 
             {activeTab === "docs" && <DocsTab baseUrl={baseUrl} tr={tr} />}
 

@@ -1212,24 +1212,44 @@ class NoiseClient:
             if c != 200:
                 return False
             h = json.loads(b.decode("utf-8", "replace"))
-            if h.get("video_publication_in_flight"):
-                return False
-            if h.get("root_turn_active"):
-                return False
-            for k in (
-                "active_turn_count",
-                "active_subagent_count",
-                "active_runtime_work_count",
-                "active_delivery_count",
-                "active_suspend_blocking_runtime_work",
-            ):
-                val = h.get(k)
-                if val is not None and int(val) > 0:
-                    return False
-            atc = h.get("active_turn_count")
-            return atc is not None and int(atc) == 0
+            return self._is_health_payload_idle(h)
         except Exception:
             return False
+
+    @staticmethod
+    def _is_health_payload_idle(h: dict) -> bool:
+        """True only when Muse /health shows zero active turns, subagents, or tool calls."""
+        if h.get("video_publication_in_flight"):
+            return False
+        if h.get("root_turn_active"):
+            return False
+        rw = h.get("runtime_work")
+        if isinstance(rw, dict):
+            for k in ("active_count", "active_internal", "active_user_facing"):
+                val = rw.get(k)
+                if val is not None and int(val) > 0:
+                    return False
+            items = rw.get("items")
+            if isinstance(items, list) and len(items) > 0:
+                return False
+            ch = rw.get("active_children")
+            if isinstance(ch, dict):
+                for ck in ("subagent", "tool_call", "tracked_subprocess"):
+                    val = ch.get(ck)
+                    if val is not None and int(val) > 0:
+                        return False
+        for k in (
+            "active_turn_count",
+            "active_subagent_count",
+            "active_runtime_work_count",
+            "active_delivery_count",
+            "active_suspend_blocking_runtime_work",
+        ):
+            val = h.get(k)
+            if val is not None and int(val) > 0:
+                return False
+        atc = h.get("active_turn_count")
+        return atc is not None and int(atc) == 0
 
     def _sleep_cancelable(self, seconds: float, stop_event=None) -> bool:
         if stop_event is not None:
@@ -1489,7 +1509,10 @@ class NoiseClient:
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
                             sub_cnt = int(pl.get("active_subagent_count") or 0)
-                            if st_val in ("completed", "failed", "idle") and sub_cnt == 0:
+                            ag_id = str(pl.get("agent_id") or "")
+                            root_id = str(pl.get("root_agent_id") or "")
+                            is_subagent_ev = bool(ag_id and root_id and ag_id != root_id)
+                            if not is_subagent_ev and st_val in ("completed", "failed", "idle") and sub_cnt == 0:
                                 task_done_at = time.monotonic()
                             elif st_val == "running":
                                 task_done_at = None
@@ -1523,7 +1546,10 @@ class NoiseClient:
                                 if self.engine._media_service_busy(last_asst_txt):
                                     raise MuseServiceBusyError(
                                         f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                                raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {clean}")
+                                refusal = self.engine._media_refusal_text(last_asst_txt, expect)
+                                if refusal:
+                                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                                raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
                             break
 
                     if task_done_at is not None and (time.monotonic() - task_done_at) >= 6.0:
@@ -1704,7 +1730,10 @@ class NoiseClient:
                         if self.engine._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                        raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {clean}")
+                        refusal = self.engine._media_refusal_text(cur_txt, expect)
+                        if refusal:
+                            raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                        raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
 
             raise MuseGenerationError("等待生成超时，未出现新的生成结果")
         finally:

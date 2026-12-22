@@ -114,6 +114,9 @@ class Handler(BaseHTTPRequestHandler):
                 ],
             }
             kind = "application/json"
+        elif path == "/v1/videos/fixture-fail-vid":
+            data = {"id": "fixture-fail-vid", "status": "failed", "error": "ProxyError: upstream dropped"}
+            kind = "application/json"
         elif path == "/admin/tasks":
             data = {
                 "tasks": [
@@ -159,18 +162,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        path = urlsplit(self.path).path
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        events.append({"method": "POST", "path": urlsplit(self.path).path, "body": body})
-        data = json.dumps(
-            {
-                "ok": True,
-                "proxy_reachable": True,
-                "session_ok": True,
-                "exit_ip": "198.51.100.7",
-                "workspace_status": "assigned",
-                "tested_saved_proxy": False,
-            }
-        ).encode()
+        events.append({"method": "POST", "path": path, "body": body})
+        if path == "/v1/videos":
+            data = json.dumps({"id": "fixture-fail-vid", "status": "processing"}).encode()
+        else:
+            data = json.dumps(
+                {
+                    "ok": True,
+                    "proxy_reachable": True,
+                    "session_ok": True,
+                    "exit_ip": "198.51.100.7",
+                    "workspace_status": "assigned",
+                    "tested_saved_proxy": False,
+                }
+            ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -298,6 +305,29 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             words = ["Queue", "Generate", "Total"] if lang == "en" else (["Chờ", "Tạo", "Tổng"] if lang == "vi" else ["排队", "生成", "总计"])
             for w in words:
                 check(w in tasks_text, f"{lang}: task duration missing {w}")
+
+            # Studio tab layout, state persistence across tab switch, and immediate error surfacing on failed video
+            page.js("document.querySelector('[data-nav=\"play\"]').click()")
+            wait("!!document.querySelector('[data-testid=\"studio-workspace\"]') && getComputedStyle(document.querySelector('[data-testid=\"studio-workspace\"]').parentElement).display !== 'none'")
+            page.js("(() => { const el = document.querySelector('#studio-prompt'); const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; setter.call(el, 'Studio persistence probe'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+            page.js("document.querySelector('[data-nav=\"pool\"]').click()")
+            wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
+            page.js("document.querySelector('[data-nav=\"play\"]').click()")
+            wait("document.querySelector('#studio-prompt')?.value === 'Studio persistence probe'")
+            if lang == "vi":
+                for sw in [1440, 390]:
+                    page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                    time.sleep(0.1)
+                    s_overflow = page.js("document.documentElement.scrollWidth")
+                    check(s_overflow <= sw + 1, f"Studio overflows viewport {sw}: {s_overflow}")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelector('[data-testid=\"studio-stage-canvas\"]').innerText.includes('ProxyError: upstream dropped')")
+                vid_posts = [e for e in events if e["path"] == "/v1/videos"]
+                check(len(vid_posts) == 1 and vid_posts[0]["body"].get("duration") == 5, f"Studio POST /v1/videos payload mismatch: {vid_posts}")
+                poll_hits = [n for n in network if n["path"] == "/v1/videos/fixture-fail-vid"]
+                check(len(poll_hits) == 1, f"Failed video should stop immediately after 1 poll, got {len(poll_hits)}")
 
             # Return to pool and check responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")

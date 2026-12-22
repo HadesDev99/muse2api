@@ -2309,7 +2309,8 @@ class MuseEngine:
         return bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
-            r"(?:开始|正在|已在|正在为你|已提交|已经开始)(?:为你)?(?:生成|制作|渲染|处理)|"
+            r"(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|"
+            r"(?:已按|正在按|我(?:来|直接)?按|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)(?!提示词|文案|脚本|大纲|分镜|清单|列表)(?![^。！？!?\n]{0,16}[？?])|"
             r"(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|"
             r"(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|"
             r"(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|"

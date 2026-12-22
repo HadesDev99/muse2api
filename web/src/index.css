@@ -85,3 +85,8 @@
     @apply bg-background text-foreground font-sans antialiased selection:bg-primary/15;
   }
 }
+
+.studio-stage-grid {
+  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 11%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}

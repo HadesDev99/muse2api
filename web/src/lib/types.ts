@@ -1,0 +1,256 @@
+export type Lang = "vi" | "en" | "zh"
+
+export type AdminTab =
+  | "pool"
+  | "proxies"
+  | "tasks"
+  | "media"
+  | "play"
+  | "docs"
+  | "settings"
+
+export interface AccountProxyInfo {
+  server: string
+  username?: string | null
+  has_password?: boolean
+}
+
+export interface AccountProxyStatus {
+  checked_at?: number | null
+  proxy_reachable?: boolean | null
+  session_ok?: boolean | null
+  exit_ip?: string | null
+  workspace_status?: string | null
+  message?: string | null
+}
+
+export interface AccountQuota {
+  found?: boolean
+  plan?: string | null
+  weekly_used_pct?: number | null
+  weekly_reset?: string | null
+  extra_used_pct?: number | null
+  extra_left?: string | null
+  checked_at?: number | null
+}
+
+export interface AccountInviteInfo {
+  invite_state?: string | null
+  code?: string | null
+  uses_remaining?: number | null
+  max_uses?: number | null
+  has_redeemed_invite_code?: boolean | null
+  invite_link?: string | null
+  checked_at?: number | null
+}
+
+export interface Account {
+  id: string
+  label: string
+  enabled: boolean
+  ok?: boolean | null
+  essential_ok?: boolean
+  cookie_count: number
+  proxy?: AccountProxyInfo | null
+  proxy_status?: AccountProxyStatus | null
+  note?: string | null
+  last_used?: number | null
+  expires_at?: number | null
+  expires_estimated?: boolean
+  vml_expires_at?: number | null
+  sess_expires_at?: number | null
+  onetap_expires_at?: number | null
+  one_tap_ready?: boolean
+  quota?: AccountQuota | null
+  invite?: AccountInviteInfo | null
+  video_24h_count?: number | null
+  video_next_slot_at?: number | null
+  video_cooldown_until?: number | null
+  video_cooldown_left?: number | null
+  video_cooldown_reason?: string | null
+}
+
+export interface PoolStats {
+  total?: number
+  healthy?: number
+  error?: number
+  disabled?: number
+}
+
+export interface AccountsResponse {
+  accounts: Account[]
+  stats: PoolStats
+}
+
+export interface GenerationQueueSettings {
+  queue_timeout: number
+}
+
+export interface StatusConfig {
+  site?: string
+  cdp_port?: number
+  image_timeout?: number
+  video_timeout?: number
+  host?: string
+  port?: number
+  public_base?: string
+}
+
+export interface AdminStatusResponse {
+  accounts?: Account[]
+  stats?: PoolStats
+  generation_queue?: GenerationQueueSettings
+  media_count?: number
+  browser_running: boolean
+  transport?: string
+  noise_available?: boolean
+  rust_worker?: boolean
+  rust_active_tasks?: number
+  warm_noise_conns?: number
+  max_concurrency?: number
+  base_url?: string
+  config?: StatusConfig
+}
+
+export interface ProxyPoolStatus {
+  ok?: boolean | null
+  exit_ip?: string | null
+  city?: string | null
+  country?: string | null
+  latency_ms?: number | null
+  error?: string | null
+  checked_at?: number | null
+}
+
+export interface ProxyPoolEntry {
+  id: string
+  name: string
+  kind: "wireguard" | "http" | "socks5" | string
+  server: string
+  username?: string | null
+  endpoint?: string | null
+  enabled?: boolean
+  running?: boolean
+  status?: ProxyPoolStatus | null
+  assigned_accounts?: Array<{ id: string; label: string }>
+}
+
+export interface ProxyPoolResponse {
+  proxies: ProxyPoolEntry[]
+  wireproxy_available?: boolean
+  port_range?: [number, number]
+  max_accounts_per_proxy?: number
+  stats?: {
+    total?: number
+    enabled?: number
+    healthy?: number
+    wireguard?: number
+    bound_accounts?: number
+  }
+  added_count?: number
+  ok_count?: number
+  tested_count?: number
+  assigned_count?: number
+  remaining_unassigned?: number
+  errors?: string[]
+  ok?: boolean
+  proxy?: ProxyPoolEntry
+}
+
+export interface TaskItem {
+  id: string
+  kind: "image" | "video" | string
+  prompt?: string
+  status: string
+  account?: string | null
+  attempt?: number
+  created_at?: number | null
+  elapsed?: number | null
+  queue_elapsed?: number | null
+  total_elapsed?: number | null
+  error?: string | null
+  result?: {
+    url?: string
+    bytes?: number
+  } | null
+}
+
+export interface MediaItem {
+  name: string
+  kind: "video" | "image" | string
+  url: string
+  thumbnail_url?: string | null
+  bytes?: number
+  mtime?: number
+}
+
+export interface RepoCommit {
+  sha: string
+  message: string
+  date?: string
+  url: string
+}
+
+export interface RepoStatus {
+  repo_url: string
+  repo_ref?: string
+  has_git?: boolean
+  local_version?: string
+  local_sha?: string
+  remote_version?: string
+  remote_sha?: string
+  remote_msg?: string
+  has_update?: boolean
+  up_to_date?: boolean | null
+  local_dirty?: boolean
+  check_error?: string
+  managed_deployment?: boolean
+  highlights?: string[]
+  highlights_en?: string[]
+  highlights_vi?: string[]
+  recent_commits?: RepoCommit[]
+}
+
+export interface AutoImportRow {
+  index: number
+  email: string
+  has_2fa?: boolean
+  existing_id?: string | null
+  proxy?: { server: string } | null
+  proxy_source?: string | null
+  status: string
+  updated?: boolean
+  message?: string | null
+  login_url?: string | null
+  screenshot_url?: string | null
+  http_test?: { ok: boolean; exit_ip?: string } | null
+  browser_test?: { ok: boolean; quota_found?: boolean; weekly_used_pct?: number } | null
+}
+
+export interface AutoImportJob {
+  job_id: string
+  status: string
+  counts?: {
+    total?: number
+    succeeded?: number
+    warning?: number
+    needs_human?: number
+    failed?: number
+    skipped?: number
+  }
+  rows?: AutoImportRow[]
+}
+
+export interface InviteRow {
+  id: string
+  label: string
+  enabled: boolean
+  invite_state?: string | null
+  code?: string | null
+  uses_remaining?: number | null
+  max_uses?: number | null
+  has_redeemed_invite_code?: boolean | null
+  invite_link?: string | null
+  checked_at?: number | null
+  error?: string | null
+}

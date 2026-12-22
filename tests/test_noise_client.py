@@ -380,6 +380,29 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
         }
         self.assertEqual(nc.NoiseClient._extract_done_text(pl), "HELLO PUSH")
 
+    def test_daemon_idle_checks_nested_runtime_work(self):
+        self.assertFalse(nc.NoiseClient._is_health_payload_idle({
+            "active_turn_count": 0,
+            "active_subagent_count": None,
+            "runtime_work": {
+                "active_count": 2,
+                "active_internal": 2,
+                "active_children": {"subagent": 1, "tool_call": 1},
+                "items": [{"class": "subagent"}],
+            },
+        }))
+        self.assertTrue(nc.NoiseClient._is_health_payload_idle({
+            "active_turn_count": 0,
+            "active_subagent_count": None,
+            "runtime_work": {
+                "active_count": 0,
+                "active_internal": 0,
+                "active_user_facing": 0,
+                "active_children": {"subagent": 0, "tool_call": 0},
+                "items": [],
+            },
+        }))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

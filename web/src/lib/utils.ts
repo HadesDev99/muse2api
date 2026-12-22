@@ -1,0 +1,58 @@
+import { clsx, type ClassValue } from "clsx"
+import { twMerge } from "tailwind-merge"
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs))
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  if (!text) throw new Error("Empty")
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  const ta = document.createElement("textarea")
+  ta.value = text
+  ta.style.position = "fixed"
+  ta.style.opacity = "0"
+  document.body.appendChild(ta)
+  ta.focus()
+  ta.select()
+  const ok = document.execCommand("copy")
+  ta.remove()
+  if (!ok) throw new Error("Copy failed")
+}
+
+export function fmtBytes(n?: number | null): string {
+  if (n == null || Number.isNaN(n)) return "0 B"
+  if (n < 1024) return `${n} B`
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1048576).toFixed(2)} MB`
+}
+
+export function fmtTime(ts?: number | null): string {
+  if (!ts) return ""
+  const d = new Date(ts * 1000)
+  const p = (v: number) => String(v).padStart(2, "0")
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+export function fmtCooldownLeft(sec?: number | null): string {
+  const s = Math.max(0, Number(sec) || 0)
+  if (s < 60) return "<1m"
+  const h = Math.floor(s / 3600)
+  const m = Math.ceil((s % 3600) / 60)
+  return h > 0 ? `${h}h${m}m` : `${m}m`
+}
+
+export function maskApiKey(k: string): string {
+  if (!k) return ""
+  return k.length <= 14 ? k : `${k.slice(0, 8)}••••••••••••${k.slice(-4)}`
+}
+
+export function sanitizeDisplayText(s: string): string {
+  return s
+    .replace(/\s*[\u00b7]\s*/g, ", ")
+    .replace(/\s*[\u2014\u2013]\s*/g, ", ")
+    .replace(/\s+\u002d\s+/g, ", ")
+}
