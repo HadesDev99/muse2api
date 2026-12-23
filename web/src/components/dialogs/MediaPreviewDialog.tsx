@@ -56,12 +56,20 @@ export function MediaPreviewDialog({ item, tr, onClose }: MediaPreviewDialogProp
 
   return (
     <Dialog open={Boolean(item)} onOpenChange={(open) => { if (!open) onClose() }}>
-      <DialogContent className="sm:max-w-4xl" data-testid="media-preview-dialog">
-        <DialogHeader>
-          <DialogTitle className="font-mono text-sm truncate">{item?.title || tr("preview_title")}</DialogTitle>
+      <DialogContent
+        className="flex flex-col sm:max-w-5xl xl:max-w-6xl max-h-[92dvh] overflow-hidden"
+        data-testid="media-preview-dialog"
+      >
+        <DialogHeader className="shrink-0">
+          <DialogTitle className="font-mono text-sm truncate" title={item?.title || tr("preview_title")}>
+            {item?.title || tr("preview_title")}
+          </DialogTitle>
         </DialogHeader>
 
-        <div className="flex items-center justify-center rounded-lg bg-black/40 p-2 min-h-[240px]" data-testid="media-player">
+        <div
+          className="flex min-h-[300px] flex-1 items-center justify-center overflow-hidden rounded-lg border bg-black/60 p-3"
+          data-testid="media-player"
+        >
           {item?.kind === "video" ? (
             <video
               ref={videoRef}
@@ -71,18 +79,18 @@ export function MediaPreviewDialog({ item, tr, onClose }: MediaPreviewDialogProp
               playsInline
               preload="auto"
               autoPlay
-              className="max-h-[72dvh] max-w-full rounded-md"
+              className="max-h-[76dvh] max-w-full rounded-md"
             />
           ) : item?.kind === "image" ? (
             <img
               src={item.url}
               alt={item.title}
-              className="max-h-[72dvh] max-w-full rounded-md object-contain"
+              className="max-h-[76dvh] max-w-full rounded-md object-contain"
             />
           ) : null}
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button type="button" variant="outline" size="sm" onClick={onClose}>
             {tr("btn_close")}
           </Button>

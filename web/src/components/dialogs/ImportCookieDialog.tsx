@@ -68,7 +68,7 @@ export function ImportCookieDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-2xl">
         <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>
@@ -77,16 +77,16 @@ export function ImportCookieDialog({
             </DialogTitle>
           </DialogHeader>
 
-          <div className="grid gap-3">
+          <div className="grid gap-3.5">
             <div className="grid gap-1.5">
               <Label htmlFor="import-cookie-text">{tr("label_cookie_text")}</Label>
               <Textarea
                 id="import-cookie-text"
-                rows={4}
+                rows={7}
                 value={raw}
                 onChange={(e) => setRaw(e.target.value)}
                 placeholder={tr("placeholder_cookie")}
-                className="font-mono text-xs"
+                className="font-mono text-[13px] leading-relaxed break-all"
                 autoFocus
               />
             </div>
@@ -102,7 +102,7 @@ export function ImportCookieDialog({
             </div>
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="pt-1">
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               {tr("btn_cancel")}
             </Button>

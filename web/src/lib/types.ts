@@ -99,6 +99,31 @@ export interface StatusConfig {
   public_base?: string
 }
 
+export interface TunnelStatus {
+  status: "stopped" | "downloading" | "starting" | "waiting_dns" | "running" | "error" | string
+  mode: "quick" | "domain" | string
+  public_url?: string
+  api_base_url?: string
+  hostname?: string
+  dns_ready?: boolean
+  cf_authenticated?: boolean
+  cf_login_status?: "idle" | "downloading" | "waiting" | "error" | string
+  cf_login_url?: string
+  cf_login_error?: string
+  allow_remote_admin?: boolean
+  auto_start?: boolean
+  local_target?: string
+  binary_installed?: boolean
+  binary_path?: string
+  binary_source?: "env" | "managed" | "system" | "missing" | string
+  download_bytes?: number
+  download_total?: number
+  connected_at?: number | null
+  pid?: number | null
+  error?: string
+  logs?: string[]
+}
+
 export interface AdminStatusResponse {
   accounts?: Account[]
   stats?: PoolStats
@@ -112,6 +137,7 @@ export interface AdminStatusResponse {
   warm_noise_conns?: number
   max_concurrency?: number
   base_url?: string
+  tunnel?: TunnelStatus
   config?: StatusConfig
 }
 

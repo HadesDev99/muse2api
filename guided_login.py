@@ -20,7 +20,7 @@ import urllib.request
 from urllib.parse import urlparse
 import uuid
 
-from proxy import HTTPProxyRelay, proxy_capacity_error, public_proxy
+from proxy import HTTPProxyRelay, MAX_ACCOUNTS_PER_PROXY, proxy_capacity_error, public_proxy
 
 log = logging.getLogger("muse2api.guided_login")
 
@@ -784,6 +784,7 @@ class GuidedLoginManager:
         mode: str = "login",
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
+        max_accounts_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
@@ -891,6 +892,7 @@ class GuidedLoginManager:
                 mode=session_mode,
                 initial_cookies=seed_cookies if session_mode == "browse" else None,
                 initial_cookies_exp=seed_exp if session_mode == "browse" else None,
+                max_accounts_per_proxy=max_accounts_per_proxy,
             )
         )
         self._tasks[session_id] = task
@@ -923,6 +925,7 @@ class GuidedLoginManager:
         account_id: str = "",
         proxy: dict[str, Any] | None = None,
         save_proxy: bool = False,
+        max_accounts_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
     ) -> tuple[dict[str, Any], bool]:
         if save_proxy and proxy:
             existing_acc = store.get_account(account_id) if account_id else None
@@ -932,6 +935,7 @@ class GuidedLoginManager:
                     list(store.accounts),
                     proxy,
                     exclude_account_id=account_id or None,
+                    limit=max_accounts_per_proxy,
                 )
                 if err:
                     raise ValueError(err)
@@ -976,6 +980,7 @@ class GuidedLoginManager:
         mode: str = "login",
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
+        max_accounts_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
     ) -> None:
         session = self._sessions[session_id]
         session_mode = "browse" if mode == "browse" else "login"
@@ -1244,6 +1249,7 @@ class GuidedLoginManager:
                 account_id=account_id,
                 proxy=proxy,
                 save_proxy=save_proxy,
+                max_accounts_per_proxy=max_accounts_per_proxy,
             )
             session["status"] = "succeeded"
             session["account_id"] = acc.get("id")

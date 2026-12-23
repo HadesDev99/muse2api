@@ -154,6 +154,9 @@ class Config:
         or shutil.which("wireproxy")
         or ("wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy")
     )
+    cloudflared_bin: str = field(
+        default_factory=lambda: _env("MUSE2API_CLOUDFLARED_BIN", "").strip()
+    )
 
     # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
     download_temp_ttl: int = field(

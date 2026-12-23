@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   CheckCircle2,
   Copy,
@@ -17,6 +17,7 @@ import type { ConfirmState, TextPromptState } from "@/components/ConfirmDialog"
 import { StatCard } from "@/components/StatCard"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
@@ -60,6 +61,36 @@ export function ProxiesTab({
   const [testingAll, setTestingAll] = useState(false)
   const [assigning, setAssigning] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [maxLimitInput, setMaxLimitInput] = useState(String(maxAccountsPerProxy))
+  const [savingLimit, setSavingLimit] = useState(false)
+
+  useEffect(() => {
+    setMaxLimitInput(String(maxAccountsPerProxy))
+  }, [maxAccountsPerProxy])
+
+  const trimmedLimit = maxLimitInput.trim()
+  const parsedLimit = /^\d+$/.test(trimmedLimit) ? Number(trimmedLimit) : NaN
+  const limitValid = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 1000
+  const limitDirty = limitValid && parsedLimit !== maxAccountsPerProxy
+
+  const handleSaveMaxLimit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!limitValid || savingLimit) return
+    setSavingLimit(true)
+    try {
+      const r = await api<ProxyPoolResponse>("/admin/proxies/settings", {
+        method: "PUT",
+        body: { max_accounts_per_proxy: parsedLimit },
+      })
+      onApplied(r)
+      toast.success(tr("toast_proxy_limit_saved", { n: r.max_accounts_per_proxy ?? parsedLimit }))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+      setMaxLimitInput(String(maxAccountsPerProxy))
+    } finally {
+      setSavingLimit(false)
+    }
+  }
 
   const handleTestAll = async () => {
     setTestingAll(true)
@@ -94,7 +125,7 @@ export function ProxiesTab({
     try {
       const r = await api<ProxyPoolResponse>("/admin/proxies/auto-assign", {
         method: "POST",
-        body: { only_unassigned: true, allow_sharing: false },
+        body: { only_unassigned: true, allow_sharing: true },
       })
       onApplied(r)
       await onRefreshPool()
@@ -182,6 +213,35 @@ export function ProxiesTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <form
+              onSubmit={(e) => void handleSaveMaxLimit(e)}
+              className="flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1"
+              data-testid="proxy-max-limit-form"
+            >
+              <label htmlFor="proxy-max-limit-input" className="text-xs text-muted-foreground whitespace-nowrap">
+                {tr("label_max_acc_per_proxy")}
+              </label>
+              <Input
+                id="proxy-max-limit-input"
+                data-testid="proxy-max-limit-input"
+                type="number"
+                min={1}
+                max={1000}
+                step={1}
+                value={maxLimitInput}
+                onChange={(e) => setMaxLimitInput(e.target.value)}
+                className="h-6 w-16 px-1.5 font-mono text-xs text-center"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                size="xs"
+                data-testid="proxy-max-limit-save"
+                disabled={savingLimit || !limitDirty}
+              >
+                {tr("btn_save")}
+              </Button>
+            </form>
             <Button type="button" size="sm" onClick={onOpenAddProxy}>
               <Plus className="size-3.5" />
               {tr("btn_add_proxy")}
@@ -190,7 +250,15 @@ export function ProxiesTab({
               <Zap className="size-3.5" />
               {tr("btn_test_all")}
             </Button>
-            <Button type="button" variant="outline" size="sm" disabled={assigning} onClick={() => void handleAutoAssign()}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={assigning}
+              onClick={() => void handleAutoAssign()}
+              title={tr("btn_auto_assign_hint", { n: maxAccountsPerProxy })}
+              data-testid="btn-auto-assign"
+            >
               <Link2 className="size-3.5" />
               {tr("btn_auto_assign")}
             </Button>

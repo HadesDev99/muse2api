@@ -113,7 +113,7 @@ export function TextPromptDialog({
 
   return (
     <Dialog open={Boolean(state)} onOpenChange={(open) => { if (!open && !busy) onClose() }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={state?.multiline ? "sm:max-w-lg" : "sm:max-w-md"}>
         <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>{state?.title}</DialogTitle>
@@ -126,8 +126,8 @@ export function TextPromptDialog({
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
                 placeholder={state.placeholder}
-                rows={4}
-                className="font-mono text-xs"
+                rows={5}
+                className="font-mono text-[13px] leading-relaxed"
                 autoFocus
               />
             ) : (

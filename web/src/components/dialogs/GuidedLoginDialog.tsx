@@ -205,7 +205,7 @@ export function GuidedLoginDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg" data-testid="guided-login-dialog">
+      <DialogContent className="sm:max-w-2xl" data-testid="guided-login-dialog">
         <form onSubmit={(e) => void handleStart(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>
@@ -214,11 +214,11 @@ export function GuidedLoginDialog({
             </DialogTitle>
           </DialogHeader>
 
-          <div className="grid gap-3">
+          <div className="grid gap-3.5">
             <div className="grid gap-1.5">
               <Label>{tr("label_target_account")}</Label>
               <Select value={accountId} onValueChange={handleAccountChange} disabled={Boolean(sessionId)}>
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -252,7 +252,7 @@ export function GuidedLoginDialog({
                 onValueChange={(v) => setProxyMode(v as "default" | "account" | "proxy")}
                 disabled={Boolean(sessionId)}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -274,12 +274,12 @@ export function GuidedLoginDialog({
             )}
 
             {proxyMode === "proxy" && (
-              <div className="grid gap-2.5 rounded-lg border bg-muted/25 p-3">
+              <div className="grid gap-3 rounded-lg border bg-muted/25 p-3.5">
                 {enabledProxies.length > 0 && (
                   <div className="grid gap-1.5">
                     <Label>{tr("label_pool_pick")}</Label>
                     <Select value={poolId} onValueChange={handlePickPool} disabled={Boolean(sessionId)}>
-                      <SelectTrigger className="w-full">
+                      <SelectTrigger className="w-full min-w-0 bg-background">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -307,7 +307,7 @@ export function GuidedLoginDialog({
                       setPoolId("__manual__")
                     }}
                     placeholder="socks5://user:pass@host:1080"
-                    className="font-mono text-xs"
+                    className="font-mono text-[13px] bg-background"
                     disabled={Boolean(sessionId)}
                   />
                 </div>
@@ -357,10 +357,10 @@ export function GuidedLoginDialog({
             )}
 
             {loginUrl && (
-              <div className="grid gap-2 rounded-lg border bg-muted/40 p-3">
+              <div className="grid gap-2.5 rounded-lg border bg-muted/40 p-3.5">
                 <Label>{tr("label_login_url")}</Label>
-                <div className="flex items-center gap-1.5">
-                  <Input value={loginUrl} readOnly className="font-mono text-xs h-8" />
+                <div className="flex items-center gap-2">
+                  <Input value={loginUrl} readOnly className="min-w-0 flex-1 font-mono text-[13px] h-8.5 bg-background" />
                   <Button
                     type="button"
                     variant="outline"
@@ -380,12 +380,12 @@ export function GuidedLoginDialog({
                     </a>
                   </Button>
                 </div>
-                {statusLine && <div className="text-xs text-muted-foreground">{statusLine}</div>}
+                {statusLine && <div className="text-[13px] text-muted-foreground">{statusLine}</div>}
               </div>
             )}
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="pt-1">
             {sessionId && (
               <Button type="button" variant="destructive" size="sm" onClick={() => void handleCancelSession()}>
                 {tr("btn_cancel_session")}

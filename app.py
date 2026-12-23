@@ -41,6 +41,7 @@ import hmac
 import json
 import logging
 import os
+import posixpath
 import random
 import re
 import queue
@@ -81,6 +82,7 @@ from proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManag
                         guess_timezone, is_proxy_quality_eligible)
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
+from tunnel import TunnelManager
 
 import sys
 log = logging.getLogger("muse2api")
@@ -204,10 +206,63 @@ app.add_middleware(CORSMiddleware,
                    expose_headers=["*"],
                    max_age=600)
 
+class _TunnelAccessGuardMiddleware:
+    """Block non-API routes arriving over the built-in Cloudflare Tunnel unless remote admin is enabled."""
+
+    def __init__(self, asgi_app, manager: TunnelManager):
+        self.asgi_app = asgi_app
+        self.manager = manager
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type in ("http", "websocket") and self.manager.should_block_remote_admin():
+            raw_path = scope.get("path") or "/"
+            norm_path = posixpath.normpath(raw_path)
+            if raw_path.endswith("/") and not norm_path.endswith("/"):
+                norm_path += "/"
+            allowed = (
+                ".." not in raw_path.split("/")
+                and (
+                    norm_path == "/v1"
+                    or norm_path.startswith("/v1/")
+                    or norm_path in ("/healthz", "/readyz")
+                )
+            )
+            if not allowed:
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in (scope.get("headers") or ())
+                }
+                if self.manager.is_tunneled_request(headers):
+                    if scope_type == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
+                        return
+                    body = json.dumps({
+                        "error": {
+                            "message": "Remote admin access is disabled while tunnel API-only mode is active.",
+                            "type": "permission_error",
+                        }
+                    }).encode("utf-8")
+                    await send({
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                            (b"cache-control", b"no-store"),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.asgi_app(scope, receive, send)
+
+
 store = Store(CFG)
 engine = MuseEngine(CFG)
 proxy_pool = ProxyPoolManager(CFG)
+tunnel_mgr = TunnelManager(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+app.add_middleware(_TunnelAccessGuardMiddleware, manager=tunnel_mgr)
 
 
 class ConcurrencyLock:
@@ -317,6 +372,10 @@ class AccountPoolManager:
                     raise MuseQuotaExhaustedError("All video accounts are cooling down, retry later or add accounts")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
+
+    def busy_snapshot(self) -> set[str]:
+        with self.cond:
+            return set(self.busy_accounts)
 
     def release(self, account_id: str | None):
         if not account_id:
@@ -481,7 +540,12 @@ _ADMIN_AUTH_WINDOW = 600
 
 
 def _admin_client_ip(request: Request) -> str:
-    return (request.client.host if request.client else "") or "unknown"
+    host = (request.client.host if request.client else "") or "unknown"
+    if host in ("127.0.0.1", "::1", "localhost") and tunnel_mgr.is_active():
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return f"cf:{cf_ip[:64]}"
+    return host
 
 
 def _check_admin_rate_limit(ip: str) -> None:
@@ -840,6 +904,71 @@ def _format_keepalive_note(vm_state: str | None, one_tap_renewed: bool = False, 
     return f"Session valid{ot_tag}{vm_tag}"
 
 
+_QUOTA_REFRESH_LOCK = threading.Lock()
+_QUOTA_REFRESH_INFLIGHT: set[str] = set()
+_QUOTA_REFRESH_SEM = threading.Semaphore(8)
+
+
+def _schedule_quota_refresh(aid: str, *, min_interval: float = 60.0) -> None:
+    """Refresh weekly_used_pct and weekly_reset_at asynchronously over HTTP without blocking."""
+    acc = store.get_account(aid)
+    if not acc or not acc.get("enabled", True):
+        return
+    ck = acc.get("cookies")
+    if not isinstance(ck, dict) or not ck.get("hatch_sess"):
+        return
+    if min_interval > 0:
+        q = acc.get("quota")
+        if isinstance(q, dict) and (time.time() - int(q.get("checked_at") or 0)) < min_interval:
+            return
+    proxy = dict(acc.get("proxy") or {}) or None
+    if proxy and proxy.get("server"):
+        pe = proxy_pool.find_by_server(str(proxy["server"]))
+        if pe is not None and not is_proxy_quality_eligible(pe):
+            return
+    if not _QUOTA_REFRESH_SEM.acquire(blocking=False):
+        return
+    with _QUOTA_REFRESH_LOCK:
+        if aid in _QUOTA_REFRESH_INFLIGHT:
+            _QUOTA_REFRESH_SEM.release()
+            return
+        _QUOTA_REFRESH_INFLIGHT.add(aid)
+
+    cookies_snap = dict(ck)
+    exp_snap = dict(acc.get("cookies_exp") or {})
+
+    def _run():
+        try:
+            res = engine.fetch_quota_http(cookies_snap, exp_snap, proxy=proxy, timeout=8.0)
+            q_new = res.get("quota")
+            if isinstance(q_new, dict) and q_new.get("found"):
+                store.update_quota(aid, q_new)
+            if res.get("rotated") and isinstance(res.get("cookies"), dict):
+                # Merge only cookies actually rotated by this response so stale snapshot values cannot overwrite newer sessions.
+                delta_ck = {
+                    k: v for k, v in res["cookies"].items()
+                    if v and cookies_snap.get(k) != v
+                }
+                if delta_ck:
+                    raw_exp = res.get("cookies_exp") or {}
+                    delta_exp = {k: raw_exp[k] for k in delta_ck if k in raw_exp}
+                    _persist_session_cookies(aid, delta_ck, delta_exp)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Background HTTP quota refresh skipped for %s: %s", aid, exc)
+        finally:
+            with _QUOTA_REFRESH_LOCK:
+                _QUOTA_REFRESH_INFLIGHT.discard(aid)
+            _QUOTA_REFRESH_SEM.release()
+
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        with _QUOTA_REFRESH_LOCK:
+            _QUOTA_REFRESH_INFLIGHT.discard(aid)
+        _QUOTA_REFRESH_SEM.release()
+        raise
+
+
 def _fetch_account_quota_http(aid: str, cookies: dict, cookies_exp: dict | None,
                               proxy: dict | None = None, timeout: float = 12.0) -> dict:
     """Fetch quota + exact resetsAt over HTTP and persist quota (plus any rotated cookies)."""
@@ -923,6 +1052,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         cur_exp = expires
         last_exc = None
         leased_id = None
+        tried_ids: set[str] = set()
         slot_acquired = False
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
@@ -934,10 +1064,14 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     return
                 if attempt > 0:
                     if leased_id:
+                        tried_ids.add(leased_id)
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
                     try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        alt = ACCOUNT_POOL.acquire(
+                            rotate=True, force_rotate=True, timeout=timeout,
+                            extra_exclude=tried_ids or None,
+                        )
                     except Exception:
                         break
                     if not alt or alt["id"] == cur_id:
@@ -950,8 +1084,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     cur_exp = alt.get("cookies_exp")
                     log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
-                    leased_id = cur_id
+                    # Prefer cur_id if idle; if busy (e.g. running a video), immediately lease another idle account.
+                    alt = ACCOUNT_POOL.acquire(preferred_id=cur_id, rotate=False, timeout=timeout)
+                    leased_id = alt["id"]
+                    if leased_id != cur_id:
+                        cur_id = leased_id
+                        cur_cookies = alt["cookies"]
+                        cur_exp = alt.get("cookies_exp")
 
                 yielded = False
                 try:
@@ -976,6 +1115,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, True, "")
                         _sync_cookies(cur_id)
+                        _schedule_quota_refresh(cur_id, min_interval=180.0)
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -1216,7 +1356,11 @@ class ProxyPoolPatchRequest(BaseModel):
 
 class ProxyPoolAutoAssignRequest(BaseModel):
     only_unassigned: bool = True
-    allow_sharing: bool = False
+    allow_sharing: bool = True
+
+
+class ProxyPoolSettingsRequest(BaseModel):
+    max_accounts_per_proxy: int = Field(ge=1, le=1000)
 
 
 class GuidedLoginStartRequest(BaseModel):
@@ -2177,6 +2321,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if kind == "video":
                     store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
+                _schedule_quota_refresh(cur_acc["id"], min_interval=60.0 if kind == "video" else 180.0)
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
@@ -2223,6 +2368,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         else:
             clean_err = engine._clean_model_text(str(exc), 160)
             store.mark(cur_acc["id"], True, f"Quota limited: {clean_err}")
+        _schedule_quota_refresh(cur_acc["id"], min_interval=0.0)
         try:
             engine.reset_thread()
         except Exception:
@@ -2751,6 +2897,16 @@ _SSE_HEADERS = {
 }
 
 
+def _pick_chat_account() -> dict | None:
+    """Pick an idle account for chat endpoints so chat never queues behind a busy video account."""
+    busy = ACCOUNT_POOL.busy_snapshot()
+    if busy:
+        acc = store.pick_account(rotate=True, exclude_ids=busy, record_use=False)
+        if acc:
+            return acc
+    return store.pick_account(rotate=True, record_use=False)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
@@ -2782,7 +2938,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
+    acc = _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
@@ -2962,7 +3118,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = store.pick_account(rotate=True)
+    acc = _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
@@ -3114,7 +3270,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(400, "messages is empty")
 
     model = resolve_model(req.model, default="muse-spark")
-    acc = store.pick_account(rotate=True)
+    acc = _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
@@ -3285,6 +3441,7 @@ def admin_status(_=Depends(auth)):
         "max_concurrency": getattr(CFG, "max_concurrency", 0),
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
+        "tunnel": tunnel_mgr.status(),
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
@@ -3323,7 +3480,12 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
     with ACCOUNT_POOL.cond:
         if proxy:
-            err = proxy_capacity_error(store.accounts, proxy, adding=len(pending))
+            err = proxy_capacity_error(
+                store.accounts,
+                proxy,
+                adding=len(pending),
+                limit=proxy_pool.max_accounts_per_proxy,
+            )
             if err:
                 raise HTTPException(409, err)
         for label, ck, exp in pending:
@@ -3381,7 +3543,12 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 _assert_proxy_server_eligible(proxy.get("server"))
             prev_server = (existing.get("proxy") or {}).get("server")
             if proxy and proxy.get("server") != prev_server:
-                cap_err = proxy_capacity_error(store.accounts, proxy, exclude_account_id=aid)
+                cap_err = proxy_capacity_error(
+                    store.accounts,
+                    proxy,
+                    exclude_account_id=aid,
+                    limit=proxy_pool.max_accounts_per_proxy,
+                )
                 if cap_err:
                     raise HTTPException(409, cap_err)
             if proxy != (existing.get("proxy") or {}):
@@ -3652,7 +3819,12 @@ async def reset_account_vm(
                     raise HTTPException(404, "Pool proxy not found")
                 prev_srv = (effective_proxy or {}).get("server")
                 if resolved.get("server") != prev_srv:
-                    cap_err = proxy_capacity_error(store.accounts, resolved, exclude_account_id=aid)
+                    cap_err = proxy_capacity_error(
+                        store.accounts,
+                        resolved,
+                        exclude_account_id=aid,
+                        limit=proxy_pool.max_accounts_per_proxy,
+                    )
                     if cap_err:
                         raise HTTPException(409, cap_err)
                 effective_proxy = resolved
@@ -3983,7 +4155,7 @@ def _proxies_payload() -> dict:
         "proxies": items,
         "wireproxy_available": proxy_pool.wireproxy_available(),
         "port_range": [CFG.wg_port_start, CFG.wg_port_end],
-        "max_accounts_per_proxy": MAX_ACCOUNTS_PER_PROXY,
+        "max_accounts_per_proxy": proxy_pool.max_accounts_per_proxy,
         "stats": {
             "total": len(items),
             "enabled": sum(1 for p in items if p.get("enabled", True)),
@@ -4136,6 +4308,15 @@ async def test_all_pool_proxies(auto_disable: bool = True, _=Depends(auth)):
     return await asyncio.to_thread(_run)
 
 
+@app.put("/admin/proxies/settings")
+def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
+    try:
+        proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
+    except ProxyPoolError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True, **_proxies_payload()}
+
+
 @app.post("/admin/proxies/auto-assign")
 def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_factory=ProxyPoolAutoAssignRequest), _=Depends(auth)):
     with ACCOUNT_POOL.cond:
@@ -4143,6 +4324,7 @@ def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_fact
             store,
             only_unassigned=req.only_unassigned,
             allow_sharing=req.allow_sharing,
+            exclude_account_ids=ACCOUNT_POOL.busy_accounts,
         )
         for item in res["assigned"]:
             engine._last_http_renew.pop(item["account_id"], None)
@@ -4506,7 +4688,69 @@ async def export_invites(
 
 # ------------------------- 管理：接入信息 / API Key -------------------------
 def _public_base() -> str:
-    return (CFG.public_base or "").rstrip("/")
+    if CFG.public_base:
+        return CFG.public_base.rstrip("/")
+    return tunnel_mgr.active_public_url()
+
+
+class TunnelConfigRequest(BaseModel):
+    mode: Literal["quick", "domain"] | None = None
+    hostname: str | None = None
+    allow_remote_admin: bool | None = None
+    auto_start: bool | None = None
+
+
+@app.get("/admin/tunnel")
+def admin_get_tunnel(_=Depends(auth)):
+    return tunnel_mgr.status()
+
+
+@app.put("/admin/tunnel/config")
+def admin_update_tunnel_config(req: TunnelConfigRequest, _=Depends(auth)):
+    try:
+        return tunnel_mgr.update_config(
+            mode=req.mode,
+            hostname=req.hostname,
+            allow_remote_admin=req.allow_remote_admin,
+            auto_start=req.auto_start,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/admin/tunnel/start")
+async def admin_start_tunnel(req: TunnelConfigRequest | None = Body(default=None), _=Depends(auth)):
+    payload = req or TunnelConfigRequest()
+    try:
+        return await asyncio.to_thread(
+            tunnel_mgr.start,
+            mode=payload.mode,
+            hostname=payload.hostname,
+            allow_remote_admin=payload.allow_remote_admin,
+            auto_start=payload.auto_start,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/admin/tunnel/stop")
+async def admin_stop_tunnel(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.stop)
+
+
+@app.post("/admin/tunnel/cf-login")
+async def admin_tunnel_cf_login(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.start_cf_login)
+
+
+@app.post("/admin/tunnel/cf-login/cancel")
+async def admin_tunnel_cf_login_cancel(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.cancel_cf_login)
+
+
+@app.post("/admin/tunnel/cf-logout")
+async def admin_tunnel_cf_logout(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.logout_cf)
 
 
 @app.get("/admin/apikey")
@@ -4721,12 +4965,16 @@ async def guided_login_start(
             _assert_proxy_server_eligible(effective_proxy.get("server"))
             should_save_proxy = bool(payload.save_proxy)
 
+    max_per_proxy = proxy_pool.max_accounts_per_proxy
     if should_save_proxy and effective_proxy:
         with ACCOUNT_POOL.cond:
             prev_server = (existing.get("proxy") or {}).get("server") if existing else None
             if prev_server != effective_proxy.get("server"):
                 cap_err = proxy_capacity_error(
-                    store.accounts, effective_proxy, exclude_account_id=account_id or None
+                    store.accounts,
+                    effective_proxy,
+                    exclude_account_id=account_id or None,
+                    limit=max_per_proxy,
                 )
                 if cap_err:
                     raise HTTPException(409, cap_err)
@@ -4741,6 +4989,7 @@ async def guided_login_start(
             configured_chromium=CFG.chromium,
             proxy=effective_proxy,
             save_proxy=should_save_proxy,
+            max_accounts_per_proxy=max_per_proxy,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
@@ -5319,7 +5568,7 @@ REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
 REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
-    "app.py", "auto_import.py", "engine.py", "noise_client.py", "rust_bridge.py", "store.py", "cdp.py", "config.py", "proxy.py", "proxy_pool.py",
+    "app.py", "auto_import.py", "engine.py", "noise_client.py", "rust_bridge.py", "store.py", "cdp.py", "config.py", "proxy.py", "proxy_pool.py", "tunnel.py",
     "guided_login.py", "guided_login.html",
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
@@ -5538,6 +5787,10 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
         def _delayed_restart():
             time.sleep(0.5)
             try:
+                tunnel_mgr.stop_all()
+            except Exception:
+                pass
+            try:
                 engine.stop()
             except Exception:
                 pass
@@ -5602,6 +5855,10 @@ async def _startup():
         await asyncio.to_thread(proxy_pool.start_all)
     except Exception as exc:  # noqa: BLE001
         log.warning("【代理池】启动初始化异常: %s", exc)
+    try:
+        await asyncio.to_thread(tunnel_mgr.start_if_configured)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[tunnel] Auto-start error: %s", exc)
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     if not CFG.api_key:
@@ -5615,6 +5872,7 @@ async def _startup():
 
 @app.on_event("shutdown")
 def _shutdown():
+    tunnel_mgr.stop_all()
     rust_bridge.stop()
     close_warm_connections()
     store.flush(checkpoint=True)

@@ -103,7 +103,7 @@ export function UpdateDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && upgrading) return; onOpenChange(next) }}>
-      <DialogContent className="sm:max-w-xl" data-testid="update-dialog">
+      <DialogContent className="sm:max-w-2xl" data-testid="update-dialog">
         <DialogHeader>
           <DialogTitle>
             <span>{tr("upd_dialog_title")}</span>
@@ -114,23 +114,23 @@ export function UpdateDialog({
           </DialogTitle>
         </DialogHeader>
 
-        <div className="grid gap-3 text-xs">
-          <div className="grid grid-cols-2 gap-2 rounded-lg border bg-muted/30 p-3">
+        <div className="grid gap-3.5 text-[13px]">
+          <div className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-3.5">
             <div>
-              <div className="text-muted-foreground">{tr("upd_installed")}</div>
-              <div className="mt-0.5 font-mono font-medium">
+              <div className="text-xs text-muted-foreground">{tr("upd_installed")}</div>
+              <div className="mt-1 font-mono text-sm font-medium">
                 {`v${localVer}`}
                 {!isDesktop && status?.local_sha ? ` (${status.local_sha})` : ""}
               </div>
             </div>
             <div>
-              <div className="text-muted-foreground">{tr("upd_remote")}</div>
-              <div className="mt-0.5 font-mono font-medium">
+              <div className="text-xs text-muted-foreground">{tr("upd_remote")}</div>
+              <div className="mt-1 font-mono text-sm font-medium">
                 {remoteVer ? `v${remoteVer}` : tr("expiry_unknown")}
                 {!isDesktop && status?.remote_sha ? ` (${status.remote_sha})` : ""}
               </div>
             </div>
-            <div className="col-span-2 pt-1 border-t">
+            <div className="col-span-2 pt-2 border-t text-xs">
               <span className="text-muted-foreground">{tr("upd_source")}: </span>
               <a
                 href={repoUrl}
@@ -146,25 +146,25 @@ export function UpdateDialog({
           </div>
 
           {desktopError && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-600 dark:text-amber-400">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-amber-600 dark:text-amber-400">
               {desktopError}
             </div>
           )}
 
           {!isDesktop && status?.check_error && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-600 dark:text-amber-400">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-amber-600 dark:text-amber-400">
               {translateServerMessage(status.check_error, lang)}
             </div>
           )}
 
           {!isDesktop && status?.managed_deployment && (
-            <div className="rounded-lg border bg-muted/40 px-3 py-2 text-muted-foreground">
+            <div className="rounded-lg border bg-muted/40 px-3.5 py-2.5 text-muted-foreground leading-relaxed">
               {tr("upd_managed_note")}
             </div>
           )}
 
           {upgrading && isDesktop && (
-            <div className="space-y-1.5 rounded-lg border bg-muted/30 p-3">
+            <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5">
               <div className="flex items-center justify-between text-xs">
                 <span>
                   {desktopProgress?.phase === "installing"
@@ -179,7 +179,7 @@ export function UpdateDialog({
                   </span>
                 )}
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                 <div
                   className="h-full bg-primary transition-all"
                   style={{ width: `${desktopProgress?.phase === "installing" ? 100 : pct ?? 20}%` }}
@@ -191,7 +191,7 @@ export function UpdateDialog({
           {isDesktop && desktopUpdate?.body ? (
             <div className="grid gap-1.5">
               <div className="font-medium">{tr("upd_highlights")}</div>
-              <div className="max-h-40 overflow-y-auto rounded-lg border bg-muted/20 p-3 text-muted-foreground whitespace-pre-line">
+              <div className="max-h-60 overflow-y-auto rounded-lg border bg-muted/20 p-3.5 text-muted-foreground leading-relaxed whitespace-pre-line">
                 {desktopUpdate.body}
               </div>
             </div>
@@ -199,7 +199,7 @@ export function UpdateDialog({
             highlights.length > 0 && (
               <div className="grid gap-1.5">
                 <div className="font-medium">{tr("upd_highlights")}</div>
-                <ul className="list-disc pl-4 space-y-1 text-muted-foreground">
+                <ul className="list-disc pl-5 space-y-1.5 text-muted-foreground leading-relaxed">
                   {highlights.map((h, i) => (
                     <li key={i}>{translateServerMessage(h, lang)}</li>
                   ))}
@@ -213,17 +213,19 @@ export function UpdateDialog({
               <div className="font-medium">{tr("upd_commits")}</div>
               <div className="rounded-lg border divide-y">
                 {status.recent_commits.slice(0, 5).map((c) => (
-                  <div key={c.sha} className="flex items-center gap-2 px-3 py-1.5">
+                  <div key={c.sha} className="flex min-w-0 items-center gap-2.5 px-3.5 py-2">
                     <a
                       href={c.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="font-mono text-blue-500 hover:underline shrink-0"
+                      className="font-mono text-xs text-blue-500 hover:underline shrink-0"
                     >
                       {c.sha}
                     </a>
-                    <span className="truncate flex-1">{c.message}</span>
-                    <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                    <span className="truncate flex-1" title={c.message}>
+                      {c.message}
+                    </span>
+                    <span className="font-mono text-xs text-muted-foreground shrink-0">
                       {(c.date || "").slice(0, 10)}
                     </span>
                   </div>

@@ -1074,6 +1074,7 @@ class AutoImportManager:
         allow_sharing: bool,
     ) -> tuple[dict[str, str] | None, bool, str | None, str | None]:
         """Return (proxy_cfg, save_proxy, source_label, error_message)."""
+        max_per_proxy = getattr(proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY)
         if cred.proxy:
             pool_entry = (
                 proxy_pool.find_by_server(str(cred.proxy.get("server") or ""))
@@ -1086,6 +1087,7 @@ class AutoImportManager:
                 accounts,
                 cred.proxy,
                 exclude_account_id=str(existing["id"]) if existing else None,
+                limit=max_per_proxy,
             )
             if err:
                 return None, False, "inline", err
@@ -1105,11 +1107,11 @@ class AutoImportManager:
             picked = proxy_pool.pick_proxy(
                 accounts,
                 allow_sharing=allow_sharing,
-                max_per_proxy=MAX_ACCOUNTS_PER_PROXY,
+                max_per_proxy=max_per_proxy,
             )
             if not picked:
                 msg = (
-                    f"All pool proxies are at capacity (max {MAX_ACCOUNTS_PER_PROXY} accounts each)"
+                    f"All pool proxies are at capacity (max {max_per_proxy} accounts each)"
                     if allow_sharing
                     else "No free proxy slots, stopped"
                 )
@@ -1222,6 +1224,9 @@ class AutoImportManager:
                         start_url=start_url,
                         site_host=site_host,
                         on_tick=ctrl.tick,
+                        max_accounts_per_proxy=getattr(
+                            proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY
+                        ),
                     )
                     sid = str(session["session_id"])
                     job.current_session_id = sid

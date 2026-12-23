@@ -11,6 +11,7 @@ import {
   Moon,
   Package,
   Play,
+  Radio,
   Settings,
   Sun,
   Users,
@@ -64,6 +65,7 @@ import type {
   RepoStatus,
   StatusConfig,
   TaskItem,
+  TunnelStatus,
 } from "@/lib/types"
 
 const KEY_STORE = "muse2api_key"
@@ -103,6 +105,7 @@ export function App() {
   const [realApiKey, setRealApiKey] = useState("")
   const [queueSettings, setQueueSettings] = useState<GenerationQueueSettings | null>(null)
   const [statusConfig, setStatusConfig] = useState<StatusConfig | null>(null)
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null)
 
   const [proxies, setProxies] = useState<ProxyPoolEntry[]>([])
   const [proxyStats, setProxyStats] = useState<NonNullable<ProxyPoolResponse["stats"]>>({})
@@ -235,11 +238,28 @@ export function App() {
     try {
       const d = await api<{ api_key?: string; base_url?: string }>("/admin/apikey")
       setRealApiKey(d.api_key || "")
-      if (d.base_url) setBaseUrl(d.base_url)
+      if (typeof d.base_url === "string") setBaseUrl(d.base_url)
     } catch {
       // Ignore
     }
   }, [api])
+
+  const loadTunnel = useCallback(async () => {
+    try {
+      const d = await api<TunnelStatus>("/admin/tunnel")
+      if (d && typeof d.mode === "string") setTunnelStatus(d)
+    } catch {
+      // Ignore
+    }
+  }, [api])
+
+  const handleTunnelChange = useCallback(
+    (next: TunnelStatus) => {
+      setTunnelStatus(next)
+      void loadApikey()
+    },
+    [loadApikey]
+  )
 
   const loadStatus = useCallback(async (): Promise<boolean> => {
     try {
@@ -248,7 +268,8 @@ export function App() {
       if (d.generation_queue) setQueueSettings(d.generation_queue)
       if (d.config) setStatusConfig(d.config)
       setMediaCount(d.media_count ?? 0)
-      if (d.base_url) setBaseUrl(d.base_url)
+      if (typeof d.base_url === "string") setBaseUrl(d.base_url)
+      if (d.tunnel && typeof d.tunnel.mode === "string") setTunnelStatus(d.tunnel)
 
       if (d.rust_worker) {
         const active = Number(d.rust_active_tasks || 0)
@@ -400,6 +421,7 @@ export function App() {
     setTasks([])
     setMedia([])
     setRealApiKey("")
+    setTunnelStatus(null)
     setAuthOK(false)
     toast.success(tr("auth_logged_out"))
   }
@@ -535,6 +557,7 @@ export function App() {
     if (tab === "proxies") void loadProxies()
     if (tab === "tasks") void loadTasks()
     if (tab === "media" || tab === "play") void loadMedia()
+    if (tab === "settings") void loadTunnel()
   }
 
   if (authOK === null) {
@@ -684,6 +707,33 @@ export function App() {
             }`}
           />
         </div>
+
+        {(tunnelStatus?.status === "running" || tunnelStatus?.status === "waiting_dns") && (
+          <button
+            type="button"
+            onClick={() => switchTab("settings")}
+            data-testid="sidebar-tunnel-pill"
+            className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition-colors cursor-pointer ${
+              tunnelStatus.status === "running"
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15"
+            }`}
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <Radio className="size-3.5 shrink-0" />
+              <span className="truncate">
+                {tunnelStatus.status === "running"
+                  ? tr("tunnel_sidebar_on")
+                  : tr("tunnel_sidebar_dns")}
+              </span>
+            </span>
+            <span
+              className={`size-2 rounded-full shrink-0 ${
+                tunnelStatus.status === "running" ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+          </button>
+        )}
 
         <div className="flex items-center justify-between px-1 text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">
@@ -901,6 +951,8 @@ export function App() {
                 passwordConfigured={passwordConfigured}
                 queueSettings={queueSettings}
                 statusConfig={statusConfig}
+                tunnel={tunnelStatus}
+                lang={lang}
                 api={api}
                 tr={tr}
                 onKeyRotated={(newKey) => {
@@ -919,6 +971,7 @@ export function App() {
                 onQueueSaved={async () => {
                   await loadStatus()
                 }}
+                onTunnelChange={handleTunnelChange}
                 onConfirm={setConfirmState}
               />
             )}

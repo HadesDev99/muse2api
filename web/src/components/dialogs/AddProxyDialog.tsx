@@ -136,7 +136,7 @@ export function AddProxyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>
             <span>{tr("dlg_add_proxy_title")}</span>
@@ -157,7 +157,7 @@ export function AddProxyDialog({
           </TabsList>
 
           <TabsContent value="wg">
-            <form onSubmit={(e) => void handleAddWg(e)} className="grid gap-3 pt-1">
+            <form onSubmit={(e) => void handleAddWg(e)} className="grid gap-4 pt-2">
               <div className="flex items-center gap-2">
                 <input
                   ref={fileRef}
@@ -189,11 +189,11 @@ export function AddProxyDialog({
                 <Label htmlFor="wg-conf-text">{tr("label_wg_text")}</Label>
                 <Textarea
                   id="wg-conf-text"
-                  rows={5}
+                  rows={8}
                   value={wgText}
                   onChange={(e) => setWgText(e.target.value)}
                   placeholder={"[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = 1.2.3.4:51820"}
-                  className="font-mono text-xs"
+                  className="font-mono text-[13px] leading-relaxed"
                 />
               </div>
 
@@ -219,7 +219,7 @@ export function AddProxyDialog({
           </TabsContent>
 
           <TabsContent value="url">
-            <form onSubmit={(e) => void handleAddUrls(e)} className="grid gap-3 pt-1">
+            <form onSubmit={(e) => void handleAddUrls(e)} className="grid gap-4 pt-2">
               <div className="grid gap-1.5">
                 <div className="flex items-center gap-1.5">
                   <Label htmlFor="proxy-urls">{tr("label_proxy_urls")}</Label>
@@ -227,11 +227,11 @@ export function AddProxyDialog({
                 </div>
                 <Textarea
                   id="proxy-urls"
-                  rows={4}
+                  rows={6}
                   value={urlText}
                   onChange={(e) => setUrlText(e.target.value)}
                   placeholder={"http://127.0.0.1:7890\nus-home | socks5://user:pass@1.2.3.4:1080"}
-                  className="font-mono text-xs"
+                  className="font-mono text-[13px] leading-relaxed"
                 />
               </div>
 

@@ -12,7 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, InviteRow, Lang } from "@/lib/types"
@@ -162,20 +162,23 @@ export function InviteDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" data-testid="invite-dialog">
-        <DialogHeader>
-          <DialogTitle>{tr("dlg_invite_title")}</DialogTitle>
+      <DialogContent
+        className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(88dvh,56rem)] max-h-[88dvh] overflow-hidden"
+        data-testid="invite-dialog"
+      >
+        <DialogHeader className="shrink-0">
+          <DialogTitle className="text-lg">{tr("dlg_invite_title")}</DialogTitle>
         </DialogHeader>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" size="xs" disabled={busyBatch} onClick={() => void runBatch(false)}>
-            <RefreshCw className={`size-3 ${busyBatch ? "animate-spin" : ""}`} />
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button type="button" size="sm" disabled={busyBatch} onClick={() => void runBatch(false)}>
+            <RefreshCw className={`size-3.5 ${busyBatch ? "animate-spin" : ""}`} />
             {tr("btn_fetch_missing")}
           </Button>
           <Button
             type="button"
             variant="outline"
-            size="xs"
+            size="sm"
             disabled={busyBatch}
             onClick={() =>
               onConfirm({
@@ -192,7 +195,7 @@ export function InviteDialog({
           <Button
             type="button"
             variant="outline"
-            size="xs"
+            size="sm"
             onClick={() => {
               const codes = availRows.map((r) => r.code).filter(Boolean).join("\n")
               if (!codes) return
@@ -201,43 +204,46 @@ export function InviteDialog({
                 .catch(() => toast.error(tr("toast_copy_fail")))
             }}
           >
-            <Copy className="size-3" />
+            <Copy className="size-3.5" />
             {tr("btn_copy_avail")}
           </Button>
-          <Button type="button" variant="outline" size="xs" onClick={() => void handleExport("txt")}>
-            <Download className="size-3" />
+          <Button type="button" variant="outline" size="sm" onClick={() => void handleExport("txt")}>
+            <Download className="size-3.5" />
             {tr("btn_export_txt")}
           </Button>
-          <Button type="button" variant="outline" size="xs" onClick={() => void handleExport("csv")}>
-            <Download className="size-3" />
+          <Button type="button" variant="outline" size="sm" onClick={() => void handleExport("csv")}>
+            <Download className="size-3.5" />
             {tr("btn_export_csv")}
           </Button>
-          <label className="ml-auto flex items-center gap-2 text-xs cursor-pointer">
+          <label className="ml-auto flex items-center gap-2 text-[13px] cursor-pointer">
             <Checkbox checked={onlyAvail} onCheckedChange={(v) => setOnlyAvail(v === true)} />
             <span>{tr("opt_only_avail")}</span>
           </label>
         </div>
 
-        <div className="text-xs text-muted-foreground tabular-nums">
+        <div className="shrink-0 text-[13px] text-muted-foreground tabular-nums">
           {tr("invite_summary", { total: rows.length, avail: availRows.length, rem: totalRem })}
         </div>
 
-        <div className="max-h-[48dvh] overflow-auto rounded-lg border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{tr("col_account")}</TableHead>
+        <div
+          data-slot="table-container"
+          className="min-h-0 min-w-0 flex-1 overflow-auto rounded-lg border"
+        >
+          <table data-slot="table" className="w-full caption-bottom text-[13px]">
+            <TableHeader className="sticky top-0 z-10 bg-muted [&_tr]:border-b-0 [&_th]:h-10 [&_th]:px-3.5 [&_th]:text-xs [&_th]:shadow-[inset_0_-1px_0_var(--border)]">
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="min-w-[240px]">{tr("col_account")}</TableHead>
                 <TableHead>{tr("col_code")}</TableHead>
                 <TableHead>{tr("col_remaining")}</TableHead>
                 <TableHead>{tr("col_status")}</TableHead>
                 <TableHead>{tr("col_redeemed")}</TableHead>
-                <TableHead>{tr("col_actions")}</TableHead>
+                <TableHead className="text-right">{tr("col_actions")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {!visibleRows.length ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                  <TableCell colSpan={6} className="py-12 text-center text-muted-foreground">
                     {tr("empty_filtered")}
                   </TableCell>
                 </TableRow>
@@ -247,23 +253,27 @@ export function InviteDialog({
                   const cached = Boolean(r.checked_at || r.invite_state || r.code)
                   return (
                     <TableRow key={r.id}>
-                      <TableCell>
-                        <div className="font-medium">{r.label}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground">{r.id}</div>
+                      <TableCell className="px-3.5 py-2.5">
+                        <div className="max-w-[400px] truncate font-medium text-foreground" title={r.label}>
+                          {r.label}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">{r.id}</div>
                       </TableCell>
-                      <TableCell className="font-mono">
+                      <TableCell className="px-3.5 py-2.5 font-mono whitespace-nowrap">
                         {r.code ? (
-                          <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{r.code}</code>
+                          <code className="rounded bg-muted px-2 py-0.5 text-[13px] font-semibold tracking-wider text-foreground">
+                            {r.code}
+                          </code>
                         ) : (
                           <span className="text-muted-foreground">{tr("ai_none")}</span>
                         )}
                       </TableCell>
-                      <TableCell className="font-mono tabular-nums">
+                      <TableCell className="px-3.5 py-2.5 font-mono tabular-nums whitespace-nowrap">
                         {r.uses_remaining != null && r.max_uses != null
                           ? `${r.uses_remaining}/${r.max_uses}`
                           : ""}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
                         {r.error ? (
                           <Badge variant="destructive" title={translateServerMessage(r.error, lang)}>
                             {tr("status_bad")}
@@ -276,15 +286,15 @@ export function InviteDialog({
                           <Badge variant="warning">{tr("invite_unread")}</Badge>
                         )}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
                         {r.has_redeemed_invite_code === true
                           ? tr("yes")
                           : r.has_redeemed_invite_code === false
                             ? tr("no")
                             : ""}
                       </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-1.5">
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1.5">
                           {r.code && (
                             <Button
                               type="button"
@@ -315,10 +325,10 @@ export function InviteDialog({
                 })
               )}
             </TableBody>
-          </Table>
+          </table>
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
             {tr("btn_close")}
           </Button>

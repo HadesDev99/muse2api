@@ -33,8 +33,12 @@ wheels/
 # Runtime & User Data
 data/accounts.json
 data/proxies.json
+data/proxy-settings.json
 data/admin_auth.json
 data/wireguard/
+data/tunnel.json
+data/tunnel-cf/
+data/bin/
 data/tasks.json
 data/muse2api.db*
 *.accounts.backup.json

@@ -42,7 +42,7 @@ accounts = [
 ]
 events = []
 network = []
-server_state = {"mode": "update"}
+server_state = {"mode": "update", "max_accounts_per_proxy": 5}
 feature_errors = []
 
 
@@ -72,12 +72,35 @@ class Handler(BaseHTTPRequestHandler):
                 "proxies": [],
                 "wireproxy_available": True,
                 "port_range": [18801, 18820],
-                "max_accounts_per_proxy": 5,
+                "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
                 "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
             }
             kind = "application/json"
         elif path == "/admin/apikey":
             data = {"api_key": "fixture-only", "base_url": "http://127.0.0.1:18610/v1"}
+            kind = "application/json"
+        elif path == "/admin/tunnel":
+            data = {
+                "status": "stopped",
+                "mode": "quick",
+                "public_url": "",
+                "api_base_url": "",
+                "hostname": "",
+                "dns_ready": False,
+                "cf_authenticated": False,
+                "cf_login_status": "idle",
+                "cf_login_url": "",
+                "cf_login_error": "",
+                "allow_remote_admin": False,
+                "auto_start": False,
+                "local_target": "http://127.0.0.1:18610",
+                "binary_installed": True,
+                "binary_source": "system",
+                "download_bytes": 0,
+                "download_total": 0,
+                "error": "",
+                "logs": [],
+            }
             kind = "application/json"
         elif path in ["/admin/update/check", "/admin/repo/status"]:
             known = server_state["mode"] != "unknown"
@@ -174,6 +197,84 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(
                 {"id": "fixture-img-1", "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
             ).encode()
+        elif path == "/admin/tunnel/start":
+            data = json.dumps({
+                "status": "running",
+                "mode": body.get("mode", "quick"),
+                "public_url": "https://fixture-demo-1.trycloudflare.com",
+                "api_base_url": "https://fixture-demo-1.trycloudflare.com/v1",
+                "hostname": body.get("hostname", ""),
+                "dns_ready": True,
+                "cf_authenticated": False,
+                "cf_login_status": "idle",
+                "cf_login_url": "",
+                "cf_login_error": "",
+                "allow_remote_admin": bool(body.get("allow_remote_admin", False)),
+                "auto_start": bool(body.get("auto_start", False)),
+                "local_target": "http://127.0.0.1:18610",
+                "binary_installed": True,
+                "binary_source": "system",
+                "download_bytes": 0,
+                "download_total": 0,
+                "error": "",
+                "logs": ["INF Quick tunnel ready"],
+            }).encode()
+        elif path == "/admin/tunnel/stop":
+            data = json.dumps({
+                "status": "stopped",
+                "mode": "quick",
+                "public_url": "",
+                "api_base_url": "",
+                "hostname": "",
+                "dns_ready": False,
+                "cf_authenticated": False,
+                "cf_login_status": "idle",
+                "cf_login_url": "",
+                "cf_login_error": "",
+                "allow_remote_admin": False,
+                "auto_start": False,
+                "local_target": "http://127.0.0.1:18610",
+                "binary_installed": True,
+                "binary_source": "system",
+                "download_bytes": 0,
+                "download_total": 0,
+                "error": "",
+                "logs": [],
+            }).encode()
+        elif path == "/admin/tunnel/cf-login":
+            data = json.dumps({
+                "status": "stopped",
+                "mode": "domain",
+                "public_url": "",
+                "api_base_url": "",
+                "hostname": "",
+                "dns_ready": False,
+                "cf_authenticated": False,
+                "cf_login_status": "waiting",
+                "cf_login_url": "https://dash.cloudflare.com/argotunnel?aud=&callback=fixture",
+                "cf_login_error": "",
+                "allow_remote_admin": False,
+                "auto_start": False,
+                "local_target": "http://127.0.0.1:18610",
+                "binary_installed": True,
+                "binary_source": "system",
+                "download_bytes": 0,
+                "download_total": 0,
+                "error": "",
+                "logs": [],
+            }).encode()
+        elif path == "/admin/proxies/auto-assign":
+            data = json.dumps({
+                "ok": True,
+                "assigned": [],
+                "assigned_count": 0,
+                "remaining_unassigned": 0,
+                "proxies": [],
+                "wireproxy_available": True,
+                "port_range": [18801, 18820],
+                "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
+                "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
+            }).encode()
         else:
             data = json.dumps(
                 {
@@ -185,6 +286,27 @@ class Handler(BaseHTTPRequestHandler):
                     "tested_saved_proxy": False,
                 }
             ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_PUT(self):
+        path = urlsplit(self.path).path
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        events.append({"method": "PUT", "path": path, "body": body})
+        if path == "/admin/proxies/settings":
+            server_state["max_accounts_per_proxy"] = int(body.get("max_accounts_per_proxy", 5))
+            data = json.dumps({
+                "ok": True,
+                "proxies": [],
+                "wireproxy_available": True,
+                "port_range": [18801, 18820],
+                "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
+                "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
+            }).encode()
+        else:
+            data = json.dumps({"ok": True}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -390,6 +512,58 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     and img_posts[0]["body"].get("extra") == "cinematic",
                     f"Studio POST /v1/images/tasks payload mismatch: {img_posts}",
                 )
+
+            # Proxies tab: max accounts per proxy setting + balanced auto-assign
+            page.js("document.querySelector('[data-nav=\"proxies\"]').click()")
+            wait("!!document.querySelector('[data-testid=\"proxy-max-limit-input\"]')")
+            proxies_text = page.js("document.body.innerText")
+            check("1:1" not in (page.js("document.querySelector('[data-testid=\"btn-auto-assign\"]')?.innerText") or ""), f"{lang}: Auto Assign button still says 1:1")
+            check("\u00b7" not in proxies_text and "\u2014" not in proxies_text and "\u2013" not in proxies_text, f"{lang}: forbidden dash/middot in Proxies tab")
+            if lang == "vi":
+                for sw in [1440, 390]:
+                    page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                    time.sleep(0.1)
+                    p_overflow = page.js("document.documentElement.scrollWidth")
+                    check(p_overflow <= sw + 1, f"Proxies tab overflows viewport {sw}: {p_overflow}")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"proxy-max-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '8'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"proxy-max-limit-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"proxy-max-limit-save\"]').click()")
+                wait("document.querySelector('[data-testid=\"proxy-max-limit-save\"]').disabled")
+                put_hits = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/proxies/settings"]
+                check(len(put_hits) == 1 and put_hits[0]["body"] == {"max_accounts_per_proxy": 8}, f"Proxy settings PUT mismatch: {put_hits}")
+                page.js("document.querySelector('[data-testid=\"btn-auto-assign\"]').click()")
+                wait("true")
+                end = time.monotonic() + 3
+                while not any(e["path"] == "/admin/proxies/auto-assign" for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
+                aa_hits = [e for e in events if e["path"] == "/admin/proxies/auto-assign"]
+                check(len(aa_hits) == 1 and aa_hits[0]["body"] == {"only_unassigned": True, "allow_sharing": True}, f"Auto Assign POST payload mismatch: {aa_hits}")
+
+            # Settings tab: verify Tunnel setup UI, start/stop flow, zero dashes/CJK, and responsive width
+            page.js("document.querySelector('[data-nav=\"settings\"]').click()")
+            wait("!!document.querySelector('[data-testid=\"tunnel-card\"]')")
+            settings_text = page.js("document.querySelector('[data-testid=\"tunnel-card\"]').innerText")
+            check("\u00b7" not in settings_text and "\u2014" not in settings_text and "\u2013" not in settings_text, f"{lang}: forbidden dash/middot in tunnel card")
+            check(not re.search(r"[\u3400-\u9fff]", settings_text), f"{lang}: CJK leaked into tunnel card")
+            if lang == "vi":
+                for sw in [1440, 390]:
+                    page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                    time.sleep(0.1)
+                    t_overflow = page.js("document.documentElement.scrollWidth")
+                    check(t_overflow <= sw + 1, f"Settings Tunnel overflows viewport {sw}: {t_overflow}")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                page.js("document.querySelector('[data-testid=\"tunnel-start-btn\"]').click()")
+                wait("document.querySelector('[data-testid=\"tunnel-live-url-input\"]')?.value === 'https://fixture-demo-1.trycloudflare.com/v1'")
+                check(bool(page.js("!!document.querySelector('[data-testid=\"sidebar-tunnel-pill\"]')")), "Sidebar tunnel active pill missing when running")
+                page.js("document.querySelector('[data-testid=\"tunnel-stop-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"tunnel-start-btn\"]')")
+                # Verify Domain tab and 1-click Cloudflare Login link
+                page.js("(() => { const el = document.querySelector('[data-testid=\"tunnel-mode-domain\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
+                wait("!!document.querySelector('[data-testid=\"tunnel-cf-login-btn\"]')")
+                page.js("document.querySelector('[data-testid=\"tunnel-cf-login-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"tunnel-cf-open-link\"]')")
 
             # Return to pool and check responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")

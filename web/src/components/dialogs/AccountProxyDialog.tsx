@@ -172,7 +172,7 @@ export function AccountProxyDialog({
 
   return (
     <Dialog open={Boolean(account)} onOpenChange={(open) => { if (!open && !busy) onClose() }}>
-      <DialogContent className="sm:max-w-lg" data-testid="proxy-dialog">
+      <DialogContent className="sm:max-w-2xl" data-testid="proxy-dialog">
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -182,9 +182,12 @@ export function AccountProxyDialog({
         >
           <DialogHeader>
             <DialogTitle>
-              <span>{tr("dlg_proxy_title")}</span>
+              <span className="shrink-0">{tr("dlg_proxy_title")}</span>
               {account && (
-                <span className="font-mono text-xs font-normal text-muted-foreground">
+                <span
+                  className="truncate font-mono text-xs font-normal text-muted-foreground"
+                  title={account.label}
+                >
                   ({account.label})
                 </span>
               )}
@@ -192,11 +195,11 @@ export function AccountProxyDialog({
             </DialogTitle>
           </DialogHeader>
 
-          <div className="grid gap-3">
+          <div className="grid gap-3.5">
             <div className="grid gap-1.5">
               <Label>{tr("label_conn_mode")}</Label>
               <Select value={mode} onValueChange={(v) => setMode(v as "default" | "proxy")} disabled={busy}>
-                <SelectTrigger className="w-full" data-testid="proxy-mode-select">
+                <SelectTrigger className="w-full min-w-0" data-testid="proxy-mode-select">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -212,7 +215,7 @@ export function AccountProxyDialog({
                   <div className="grid gap-1.5">
                     <Label>{tr("label_pool_pick")}</Label>
                     <Select value={poolId} onValueChange={handlePickPool} disabled={busy}>
-                      <SelectTrigger className="w-full">
+                      <SelectTrigger className="w-full min-w-0">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -243,7 +246,7 @@ export function AccountProxyDialog({
                       setTestResult(null)
                     }}
                     placeholder="socks5://user:password@proxy.example.com:1080"
-                    className="font-mono text-xs"
+                    className="font-mono text-[13px]"
                     disabled={busy}
                     required
                     spellCheck={false}
@@ -297,7 +300,7 @@ export function AccountProxyDialog({
             )}
 
             {error && (
-              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 whitespace-pre-line">
+              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-red-500 whitespace-pre-line">
                 {error}
               </div>
             )}
@@ -306,7 +309,7 @@ export function AccountProxyDialog({
               <div
                 role="status"
                 data-testid="proxy-test-result"
-                className={`rounded-lg border px-3 py-2 text-xs whitespace-pre-line font-mono ${
+                className={`rounded-lg border px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-line font-mono ${
                   testResult.ok
                     ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                     : "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
@@ -317,7 +320,7 @@ export function AccountProxyDialog({
             )}
           </div>
 
-          <DialogFooter className="gap-2 sm:justify-between">
+          <DialogFooter className="gap-2 pt-1 sm:justify-between">
             <div className="flex items-center gap-2">
               {mode === "proxy" && (
                 <Button

@@ -3,6 +3,7 @@ import { Copy, Eye, EyeOff, KeyRound, Lock, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
 import { InfoHint } from "@/components/InfoHint"
+import { TunnelCard } from "@/components/TunnelCard"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -10,7 +11,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import type { ApiFn } from "@/lib/api"
 import type { TextKey } from "@/lib/i18n"
-import type { GenerationQueueSettings, StatusConfig } from "@/lib/types"
+import type { GenerationQueueSettings, Lang, StatusConfig, TunnelStatus } from "@/lib/types"
 import { copyToClipboard, maskApiKey } from "@/lib/utils"
 
 interface SettingsTabProps {
@@ -19,11 +20,14 @@ interface SettingsTabProps {
   passwordConfigured: boolean
   queueSettings: GenerationQueueSettings | null
   statusConfig: StatusConfig | null
+  tunnel: TunnelStatus | null
+  lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onKeyRotated: (newKey: string) => void
   onPasswordChanged: () => void
   onQueueSaved: () => Promise<void> | void
+  onTunnelChange: (next: TunnelStatus) => void
   onConfirm: (cfg: ConfirmState) => void
 }
 
@@ -33,11 +37,14 @@ export function SettingsTab({
   passwordConfigured,
   queueSettings,
   statusConfig,
+  tunnel,
+  lang,
   api,
   tr,
   onKeyRotated,
   onPasswordChanged,
   onQueueSaved,
+  onTunnelChange,
   onConfirm,
 }: SettingsTabProps) {
   const [showKey, setShowKey] = useState(false)
@@ -114,6 +121,15 @@ export function SettingsTab({
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <TunnelCard
+        tunnel={tunnel}
+        passwordConfigured={passwordConfigured}
+        lang={lang}
+        api={api}
+        tr={tr}
+        onTunnelChange={onTunnelChange}
+      />
+
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">

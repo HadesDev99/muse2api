@@ -29,6 +29,10 @@ class PatchClient(QueryClient):
         body = json.dumps(json_data).encode() if json_data is not None else b""
         return await self.request("PATCH", path, body=body, headers={"content-type": "application/json"})
 
+    async def put(self, path, json_data=None):
+        body = json.dumps(json_data).encode() if json_data is not None else b""
+        return await self.request("PUT", path, body=body, headers={"content-type": "application/json"})
+
 
 def _make_key(seed: int) -> str:
     raw = bytes([(seed + i) % 256 for i in range(32)])
@@ -291,6 +295,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
         self.client = PatchClient(app.app, {"Authorization": "Bearer proxy-pool-test-key"})
         self._orig_entries = list(app.proxy_pool.entries)
         self._orig_accounts = list(app.store.accounts)
+        self._orig_max_per_proxy = app.proxy_pool.max_accounts_per_proxy
         app.proxy_pool.entries = []
         app.store.accounts = [
             {
@@ -306,6 +311,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
     def tearDown(self):
         app.proxy_pool.stop_all()
         app.proxy_pool.entries = self._orig_entries
+        app.proxy_pool.set_max_accounts_per_proxy(self._orig_max_per_proxy)
         app.store.accounts = self._orig_accounts
 
     def test_full_http_and_wireguard_routes(self):
@@ -551,6 +557,87 @@ class ProxyPoolRouteTests(unittest.TestCase):
         r2 = app._reconcile_all_disabled_proxies()
         self.assertEqual(len(r2["migrated_accounts"]), 1)
         self.assertEqual(app.store.get_account("acc_busy")["proxy"]["server"], "http://198.51.100.51:3128")
+
+    def test_configurable_max_accounts_per_proxy_and_balanced_auto_assign(self):
+        async def _run():
+            # Reject invalid limits
+            r_zero = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 0})
+            self.assertEqual(r_zero.status_code, 422)
+            r_huge = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 1001})
+            self.assertEqual(r_huge.status_code, 422)
+            with self.assertRaises(ProxyPoolError):
+                app.proxy_pool.set_max_accounts_per_proxy(True)
+
+            # Set limit to 2 and verify persistence across ProxyPoolManager reload
+            r_set = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 2})
+            self.assertEqual(r_set.status_code, 200)
+            self.assertEqual(r_set.json()["max_accounts_per_proxy"], 2)
+            reloaded = ProxyPoolManager(app.CFG)
+            self.assertEqual(reloaded.max_accounts_per_proxy, 2)
+
+            # 2 healthy proxies + 6 enabled accounts (1 busy) -> assigns 4 evenly (2 each), skips busy, leaves 2
+            r1 = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "us-1", "server": "http://198.51.100.61:3128", "verify": False},
+            )
+            r2 = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "us-2", "server": "http://198.51.100.62:3128", "verify": False},
+            )
+            p1, p2 = r1.json()["proxy"], r2.json()["proxy"]
+            app.proxy_pool.get_entry(p1["id"])["status"] = {"ok": True, "quality_ok": True, "country": "US", "latency_ms": 30}
+            app.proxy_pool.get_entry(p2["id"])["status"] = {"ok": True, "quality_ok": True, "country": "US", "latency_ms": 60}
+
+            app.store.accounts = [
+                {"id": f"a{i}", "label": f"A{i}", "enabled": True, "cookies": {"hatch_sess": f"s{i}"}, "proxy": {}, "proxy_status": {}}
+                for i in range(6)
+            ]
+            app.ACCOUNT_POOL.busy_accounts.add("a0")
+            try:
+                with patch.object(app.store, "_write_accounts_backup", wraps=app.store._write_accounts_backup) as mock_bk:
+                    r_assign = await self.client.post("/admin/proxies/auto-assign", json_data={})
+            finally:
+                app.ACCOUNT_POOL.busy_accounts.discard("a0")
+
+            self.assertEqual(r_assign.status_code, 200)
+            self.assertEqual(mock_bk.call_count, 1)
+            body = r_assign.json()
+            self.assertEqual(body["assigned_count"], 4)
+            self.assertEqual(body["remaining_unassigned"], 2)
+            self.assertEqual(body["max_accounts_per_proxy"], 2)
+            self.assertEqual(app.store.get_account("a0")["proxy"], {})
+            c1 = sum(1 for a in app.store.accounts if (a.get("proxy") or {}).get("server") == p1["server"])
+            c2 = sum(1 for a in app.store.accounts if (a.get("proxy") or {}).get("server") == p2["server"])
+            self.assertEqual((c1, c2), (2, 2))
+
+            # Manual bind to a full proxy (2/2) is rejected with 409
+            r_full = await self.client.patch("/admin/accounts/a0", json_data={"proxy_pool_id": p1["id"]})
+            self.assertEqual(r_full.status_code, 409)
+            self.assertIn("2/2", json.dumps(r_full.json()))
+
+            # Raising limit to 3 lets a0 bind and auto-assign fills the remaining unassigned account
+            r_raise = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 3})
+            self.assertEqual(r_raise.status_code, 200)
+            r_bind = await self.client.patch("/admin/accounts/a0", json_data={"proxy_pool_id": p1["id"]})
+            self.assertEqual(r_bind.status_code, 200)
+            r_assign2 = await self.client.post("/admin/proxies/auto-assign", json_data={})
+            self.assertEqual(r_assign2.json()["assigned_count"], 1)
+            self.assertEqual(r_assign2.json()["remaining_unassigned"], 0)
+
+            # Lowering limit back to 1 preserves existing bindings and blocks further auto-assign
+            r_lower = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 1})
+            self.assertEqual(r_lower.status_code, 200)
+            bound_after = sum(1 for a in app.store.accounts if (a.get("proxy") or {}).get("server"))
+            self.assertEqual(bound_after, 6)
+
+            # AutoImportManager._resolve_proxy respects the dynamic limit
+            from auto_import import AutoImportManager, parse_import_lines
+            cred = parse_import_lines("new@example.com|Pw1!")[0][0]
+            _, _, _, err = AutoImportManager._resolve_proxy(cred, None, app.proxy_pool, app.store.accounts, "pool", True)
+            self.assertIsNotNone(err)
+            self.assertIn("max 1 accounts each", err)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

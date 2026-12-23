@@ -241,7 +241,7 @@ class AnthropicMessagesTests(unittest.TestCase):
         with patch.object(app.store, "pick_account", wraps=app.store.pick_account) as mock_pick:
             res = asyncio.run(asgi_post("/v1/messages", self._payload(), {"x-api-key": "anthropic-test-key"}))
         self.assertEqual(res["status"], 200)
-        mock_pick.assert_called_once_with(rotate=True)
+        mock_pick.assert_called_once_with(rotate=True, record_use=False)
 
     # ---- Streaming tests ----
 

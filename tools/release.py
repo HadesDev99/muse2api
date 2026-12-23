@@ -51,6 +51,7 @@ RELEASE_PYTHON_TESTS = (
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",
+    "test_tunnel.py",
     "test_reset_vm.py",
     "test_admin_password_auth.py",
     "test_auto_import.py",
@@ -226,7 +227,8 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
     bad = [
         p for p in tracked
         if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
-        or Path(p).name in (".env", "accounts.json", "proxies.json", "admin_auth.json")
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
+        or p.startswith(("data/tunnel-cf/", "data/bin/"))
     ]
     if bad:
         raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")

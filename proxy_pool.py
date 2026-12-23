@@ -29,6 +29,9 @@ from proxy import (
     split_proxy_url,
 )
 
+MIN_ACCOUNTS_PER_PROXY = 1
+MAX_ACCOUNTS_PER_PROXY_LIMIT = 1000
+
 log = logging.getLogger("muse2api.proxy_pool")
 
 MUSE_SUPPORTED_COUNTRIES = frozenset({"US", "CA", "GB", "AU", "JP", "SG"})
@@ -272,10 +275,43 @@ class ProxyPoolManager:
         self.cfg = cfg
         self._lock = threading.RLock()
         self.entries: list[dict] = _read_json(cfg.proxies_file, [])
+        self._settings_file = os.path.join(cfg.data_dir, "proxy-settings.json")
+        self._max_accounts_per_proxy: int = self._load_max_accounts_per_proxy()
         self._procs: dict[str, subprocess.Popen] = {}
         self._log_handles: dict[str, object] = {}
         suffix = hashlib.md5(cfg.data_dir.encode("utf-8")).hexdigest()[:8]
         self._runtime_dir = os.path.join(tempfile.gettempdir(), f"muse2api-wg-{suffix}")
+
+    def _load_max_accounts_per_proxy(self) -> int:
+        raw = _read_json(self._settings_file, {})
+        if isinstance(raw, dict):
+            val = raw.get("max_accounts_per_proxy")
+            if isinstance(val, int) and not isinstance(val, bool) and MIN_ACCOUNTS_PER_PROXY <= val <= MAX_ACCOUNTS_PER_PROXY_LIMIT:
+                return val
+        return MAX_ACCOUNTS_PER_PROXY
+
+    @property
+    def max_accounts_per_proxy(self) -> int:
+        with self._lock:
+            return self._max_accounts_per_proxy
+
+    def set_max_accounts_per_proxy(self, value: int) -> int:
+        if isinstance(value, bool):
+            raise ProxyPoolError(
+                f"max_accounts_per_proxy must be between {MIN_ACCOUNTS_PER_PROXY} and {MAX_ACCOUNTS_PER_PROXY_LIMIT}"
+            )
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise ProxyPoolError("max_accounts_per_proxy must be an integer") from None
+        if not (MIN_ACCOUNTS_PER_PROXY <= n <= MAX_ACCOUNTS_PER_PROXY_LIMIT):
+            raise ProxyPoolError(
+                f"max_accounts_per_proxy must be between {MIN_ACCOUNTS_PER_PROXY} and {MAX_ACCOUNTS_PER_PROXY_LIMIT}"
+            )
+        with self._lock:
+            self._max_accounts_per_proxy = n
+            _write_json(self._settings_file, {"max_accounts_per_proxy": n})
+            return n
 
     def wireproxy_available(self) -> bool:
         default_bin = "wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy"
@@ -941,12 +977,13 @@ class ProxyPoolManager:
         )
 
     def pick_proxy(self, accounts: list[dict], *, allow_sharing: bool = False,
-                   max_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
+                   max_per_proxy: int | None = None,
                    exclude_account_id: str | None = None,
                    extra_used_servers: set[str] | None = None,
                    exclude_servers: set[str] | None = None) -> dict | None:
         """Select the best enabled, quality-eligible pool proxy under the per-proxy cap."""
-        cap = max(1, int(max_per_proxy)) if allow_sharing else 1
+        limit = self.max_accounts_per_proxy if max_per_proxy is None else int(max_per_proxy)
+        cap = max(1, limit) if allow_sharing else 1
         excluded = {str(s).strip() for s in (exclude_servers or ()) if s}
         usage: dict[str, int] = {}
         for e in self.entries:
@@ -984,41 +1021,95 @@ class ProxyPoolManager:
         }
 
     def auto_assign(self, store, only_unassigned: bool = True,
-                    allow_sharing: bool = False,
-                    max_per_proxy: int = MAX_ACCOUNTS_PER_PROXY) -> dict:
-        enabled_accounts = [a for a in list(store.accounts) if a.get("enabled", True)]
+                    allow_sharing: bool = True,
+                    max_per_proxy: int | None = None,
+                    exclude_account_ids: set[str] | None = None) -> dict:
+        limit = max(1, self.max_accounts_per_proxy if max_per_proxy is None else int(max_per_proxy))
+        cap = limit if allow_sharing else 1
+        excluded_ids = set(exclude_account_ids or ())
+        accounts_snap = list(store.accounts)
+        enabled_accounts = [
+            a for a in accounts_snap
+            if a.get("enabled", True) and a.get("id") not in excluded_ids
+        ]
         targets = [
             a for a in enabled_accounts
             if not only_unassigned or not (a.get("proxy") or {}).get("server")
         ]
 
+        # Build server usage counts and eligible proxy snapshots once to avoid O(M*P*N) scans.
+        usage: dict[str, int] = {}
+        for a in accounts_snap:
+            ap = a.get("proxy")
+            if isinstance(ap, dict):
+                srv = str(ap.get("server") or "").strip()
+                if srv:
+                    usage[srv] = usage.get(srv, 0) + 1
+
+        eligible: list[tuple[dict, dict, int, int, int]] = []
+        with self._lock:
+            for e in self.entries:
+                if not is_proxy_quality_eligible(e):
+                    continue
+                srv = str(e.get("server") or "").strip()
+                if not srv:
+                    continue
+                cfg = self.resolve_proxy_config(e["id"])
+                if not cfg:
+                    continue
+                st = e.get("status") or {}
+                rank = 0 if st.get("ok") is True else 1
+                lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
+                created_at = int(e.get("created_at") or 0)
+                eligible.append((e, cfg, rank, lat, created_at))
+
         assigned: list[dict] = []
+        batch_updates: list[tuple[str, dict]] = []
         for acc in targets:
-            picked = self.pick_proxy(
-                list(store.accounts),
-                allow_sharing=allow_sharing,
-                max_per_proxy=max_per_proxy,
-                exclude_account_id=None if only_unassigned else acc["id"],
-            )
-            if not picked:
+            old_srv = "" if only_unassigned else str((acc.get("proxy") or {}).get("server") or "").strip()
+            best = None
+            best_key = None
+            for e, cfg, rank, lat, created_at in eligible:
+                srv = cfg["server"]
+                eff_used = usage.get(srv, 0) - (1 if (not only_unassigned and srv == old_srv) else 0)
+                if eff_used >= cap:
+                    continue
+                key = (eff_used if allow_sharing else 0, rank, lat, created_at)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best = (e, cfg)
+            if best is None:
                 break
-            cfg = picked["config"]
-            store.update_account(
+            chosen_entry, cfg = best
+            new_srv = cfg["server"]
+            if not only_unassigned and old_srv:
+                usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
+            usage[new_srv] = usage.get(new_srv, 0) + 1
+            batch_updates.append((
                 acc["id"],
-                proxy=cfg,
-                synced_at=0,
-                last_keepalive=0,
-                checked_at=0,
-                proxy_status={},
-                ok=None,
-            )
+                {
+                    "proxy": cfg,
+                    "synced_at": 0,
+                    "last_keepalive": 0,
+                    "checked_at": 0,
+                    "proxy_status": {},
+                    "ok": None,
+                },
+            ))
             assigned.append({
                 "account_id": acc["id"],
                 "account_label": acc.get("label") or acc["id"],
-                "proxy_id": picked["id"],
-                "proxy_name": picked["name"],
-                "server": cfg["server"],
+                "proxy_id": chosen_entry["id"],
+                "proxy_name": chosen_entry.get("name") or chosen_entry.get("server") or "",
+                "server": new_srv,
             })
+
+        if batch_updates:
+            if callable(getattr(type(store), "bulk_update_accounts", None)):
+                store.bulk_update_accounts(batch_updates)
+            else:
+                for aid, fields in batch_updates:
+                    store.update_account(aid, **fields)
 
         rem = sum(
             1 for a in store.accounts
@@ -1028,5 +1119,5 @@ class ProxyPoolManager:
             "assigned": assigned,
             "assigned_count": len(assigned),
             "remaining_unassigned": rem,
-            "max_accounts_per_proxy": MAX_ACCOUNTS_PER_PROXY,
+            "max_accounts_per_proxy": limit,
         }

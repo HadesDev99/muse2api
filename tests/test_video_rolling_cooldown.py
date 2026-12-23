@@ -196,4 +196,255 @@ with tempfile.TemporaryDirectory() as home:
     assert app.MuseEngine._streaming_quota_ready("当前视频额度已用完，请稍后再试。")
     print("PASS: 7d escalation (6h/12h/24h), anti-inversion scheduling, and streaming fail-fast")
 
+    # 10. Separate schedulers: Image/Chat uses weekly token quota, Video uses rolling 7d + 24h video counts.
+    app.store.clear_video_cooldown(a1["id"])
+    app.store.clear_video_cooldown(a2["id"])
+    app.store.clear_video_cooldown(a3["id"])
+    a4 = app.store.add_account({"hatch_sess": "four", "hatch_vml": "four",
+                                "hatch_native_auth_device": "four"}, "four")
+    now = int(time.time())
+    for a in app.store.accounts:
+        a["ok"] = True
+        a["video_timestamps"] = []
+        a["video_quota_streak"] = 0
+        a["last_used"] = 10.0
+
+    # a1: token week expiring in 6h (65% used), 6 videos 3d ago (v7d=6, v24=0)
+    # a2: token week resets in 5d (0% used), 12 videos 3d ago (v7d=12, v24=0)
+    # a3: token week resets in 5d (70% used, oldest last_used), 0 videos (v7d=0, v24=0)
+    # a4: token week resets in 4d (95% used), 3 videos 2d ago (v7d=3, v24=0)
+    app.store.update_account(a1["id"], quota={"found": True, "weekly_used_pct": 65, "weekly_reset_at": now + 6 * 3600})
+    app.store.update_account(a2["id"], quota={"found": True, "weekly_used_pct": 0, "weekly_reset_at": now + 5 * 86400})
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 70, "weekly_reset_at": now + 5 * 86400})
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 95, "weekly_reset_at": now + 4 * 86400})
+    app.store.get_account(a1["id"])["video_timestamps"] = [now - 3 * 86400 + i * 60 for i in range(6)]
+    app.store.get_account(a2["id"])["video_timestamps"] = [now - 3 * 86400 + i * 60 for i in range(12)]
+    app.store.get_account(a3["id"])["video_timestamps"] = []
+    app.store.get_account(a4["id"])["video_timestamps"] = [now - 2 * 86400 + i * 60 for i in range(3)]
+    app.store.get_account(a3["id"])["last_used"] = 1.0
+
+    # Image drains token-expiring-soon a1 first, then lowest weekly % (a2 0% > a3 70% > a4 95%).
+    p_img_exp = app.store.pick_account(kind="image", record_use=False)
+    assert p_img_exp["id"] == a1["id"], f"expected expiring-soon a1 first for image, got {p_img_exp['id']}"
+    p_img_low = app.store.pick_account(kind="image", exclude_ids={a1["id"]}, record_use=False)
+    assert p_img_low["id"] == a2["id"], f"expected 0%-weekly a2 for image, got {p_img_low['id']}"
+    p_img_mid = app.store.pick_account(kind="image", exclude_ids={a1["id"], a2["id"]}, record_use=False)
+    assert p_img_mid["id"] == a3["id"], f"expected 70%-weekly a3 ahead of 95% a4, got {p_img_mid['id']}"
+
+    # Image ranks >=98% WITH extra_left (tier 1) ahead of >=98% WITHOUT extra_left (tier 2),
+    # and treats exhausted extra_left (extra_used_pct=100 or "0 tokens left") as tier 2.
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 100, "weekly_reset_at": now + 4 * 86400, "extra_left": "2B tokens left"})
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 100, "weekly_reset_at": now + 4 * 86400})
+    p_img_extra = app.store.pick_account(kind="image", exclude_ids={a1["id"], a2["id"]}, record_use=False)
+    assert p_img_extra["id"] == a4["id"], f"extra_left account a4 must beat exhausted a3, got {p_img_extra['id']}"
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 100, "weekly_reset_at": now + 4 * 86400, "extra_used_pct": 100, "extra_left": "0 tokens left"})
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 95, "weekly_reset_at": now + 4 * 86400})
+    p_img_dry_extra = app.store.pick_account(kind="image", exclude_ids={a1["id"], a2["id"]}, record_use=False)
+    assert p_img_dry_extra["id"] == a3["id"], f"95% a3 (tier 1) must beat dry 100%/0-left a4 (tier 2), got {p_img_dry_extra['id']}"
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 70, "weekly_reset_at": now + 5 * 86400})
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 95, "weekly_reset_at": now + 4 * 86400})
+
+    # Stale weekly_reset_at in the past treats a4 (cached 99%) as freshly reset 0% for image.
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 99, "weekly_reset_at": now - 60})
+    app.store.get_account(a4["id"])["last_used"] = 0.5
+    p_fresh = app.store.pick_account(kind="image", exclude_ids={a1["id"]}, record_use=False)
+    assert p_fresh["id"] == a4["id"], f"past weekly_reset_at must treat a4 as 0% fresh, got {p_fresh['id']}"
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 95, "weekly_reset_at": now + 4 * 86400})
+
+    # Video ignores token weekly_reset_at and strictly balances by rolling (v7d, v24): a3 (0) < a4 (3) < a1 (6) < a2 (12).
+    p_v1 = app.store.pick_account(kind="video", record_use=False)
+    assert p_v1["id"] == a3["id"], f"video must pick lowest v7d (a3=0), not token-expiring a1: got {p_v1['id']}"
+    p_v2 = app.store.pick_account(kind="video", exclude_ids={a3["id"]}, record_use=False)
+    assert p_v2["id"] == a4["id"], f"video must pick next lowest v7d (a4=3), got {p_v2['id']}"
+    p_v3 = app.store.pick_account(kind="video", exclude_ids={a3["id"], a4["id"]}, record_use=False)
+    assert p_v3["id"] == a1["id"], f"video must pick a1 (v7d=6) ahead of a2 (v7d=12), got {p_v3['id']}"
+
+    # Video v24 tie-break: equal v7d=5 prefers fewer 24h videos (a1 v24=0 beats a3 v24=5).
+    app.store.get_account(a1["id"])["video_timestamps"] = [now - 3 * 86400 + i * 60 for i in range(5)]
+    app.store.get_account(a3["id"])["video_timestamps"] = [now - 600 + i * 10 for i in range(5)]
+    app.store.get_account(a4["id"])["video_timestamps"] = [now - 3 * 86400 + i * 60 for i in range(10)]
+    p_tie = app.store.pick_account(kind="video", record_use=False)
+    assert p_tie["id"] == a1["id"], f"equal v7d=5 must prefer v24=0 (a1) over v24=5 (a3), got {p_tie['id']}"
+
+    # Video 24h soft cap: a3 at 18 videos today (high_24h=1) yields to a2 with v7d=20, v24=0 (high_24h=0).
+    app.store.get_account(a3["id"])["video_timestamps"] = [now - 1800 + i * 30 for i in range(app.store.VIDEO_24H_EXPIRING_CAP)]
+    app.store.get_account(a2["id"])["video_timestamps"] = [now - 4 * 86400 + i * 60 for i in range(20)]
+    p_cap = app.store.pick_account(kind="video", exclude_ids={a1["id"], a4["id"]}, record_use=False)
+    assert p_cap["id"] == a2["id"], f"high_24h=1 a3 must yield to v24=0 a2, got {p_cap['id']}"
+
+    # Zero cross-blocking: Image/Chat 100% weekly token (even without extra_left) NEVER blocks or penalizes Video.
+    app.store.get_account(a3["id"])["video_timestamps"] = []
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 100, "weekly_reset_at": now + 3 * 86400})
+    p_vid_no_cross = app.store.pick_account(kind="video", record_use=False)
+    assert p_vid_no_cross["id"] == a3["id"], f"100% weekly token on a3 must not cross-block video (v7d=0), got {p_vid_no_cross['id']}"
+    # Meanwhile Image still avoids 100% a3 and picks low-% a2/a1 instead.
+    p_img_skips_100 = app.store.pick_account(kind="image", record_use=False)
+    assert p_img_skips_100["id"] != a3["id"], f"image must still avoid 100% a3, got {p_img_skips_100['id']}"
+
+    # Zero cross-blocking: active video cooldown NEVER blocks Image/Chat, and Image/Chat success preserves video cooldown note.
+    app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
+    cool_note_before = app.store.get_account(a1["id"])["note"]
+    p_img_while_cool = app.store.pick_account(kind="image", record_use=False)
+    assert p_img_while_cool["id"] == a1["id"], f"video cooldown on a1 must not block image, got {p_img_while_cool['id']}"
+    app.store.mark(a1["id"], True, "")
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"])), "image success must not clear video cooldown"
+    assert app.store.get_account(a1["id"])["note"] == cool_note_before, "image success must preserve video cooldown note"
+    app.store.clear_video_cooldown(a1["id"])
+
+    # Zero cross-blocking: Chat never blocks behind an account busy running a video.
+    app.ACCOUNT_POOL.busy_accounts.add(a1["id"])
+    try:
+        picked_chat = app._pick_chat_account()
+        assert picked_chat and picked_chat["id"] != a1["id"], f"chat pre-pick must skip busy video account a1, got {picked_chat}"
+        used_chat_acc: list[str] = []
+        with (
+            patch.object(app, "_renew_and_persist", return_value=None),
+            patch.object(app, "_sync_cookies"),
+            patch.object(app.engine, "start"),
+            patch.object(app.engine, "close_current_page"),
+            patch.object(
+                app.engine,
+                "chat_stream",
+                side_effect=lambda ck, p, exp, to, account_id=None, **kw: (used_chat_acc.append(account_id) or iter(["ok"])),
+            ),
+        ):
+            chunks = list(app.safe_chat_stream(app.store.get_account(a1["id"])["cookies"], "hi", None, 2, a1["id"]))
+        assert chunks == ["ok"] and used_chat_acc and used_chat_acc[0] != a1["id"], (chunks, used_chat_acc)
+    finally:
+        app.ACCOUNT_POOL.busy_accounts.discard(a1["id"])
+    print("PASS: zero cross-blocking between image/chat and video (quota, cooldown, busy accounts)")
+
+    # 11. 7-day timestamp retention, list_accounts video_7d_count, and 7d task history backfill.
+    app.store.get_account(a1["id"])["video_timestamps"] = [now - 8 * 86400, now - 3 * 86400, now - 1200]
+    app.store.record_video_success(a1["id"])
+    ts_after = app.store.get_account(a1["id"])["video_timestamps"]
+    assert len(ts_after) == 3 and ts_after[0] == now - 3 * 86400, f"expected 7d retention pruning >7d only, got {ts_after}"
+    listed = {x["id"]: x for x in app.store.list_accounts()}
+    assert listed[a1["id"]]["video_7d_count"] == 3 and listed[a1["id"]]["video_24h_count"] == 2, listed[a1["id"]]
+
+    # seed_video_history_from_tasks backfills completed videos from 4 days ago into 7d count without inflating 24h count.
+    app.store.tasks = {
+        "vid_4d_ago": {
+            "id": "vid_4d_ago",
+            "kind": "video",
+            "status": "completed",
+            "account": a1["id"],
+            "created_at": now - 4 * 86400,
+            "updated_at": now - 4 * 86400 + 60,
+        }
+    }
+    app.store.seed_video_history_from_tasks()
+    listed2 = {x["id"]: x for x in app.store.list_accounts()}
+    assert listed2[a1["id"]]["video_7d_count"] == 4 and listed2[a1["id"]]["video_24h_count"] == 2, listed2[a1["id"]]
+    print("PASS: 7-day video timestamp retention, video_7d_count, and 7d task backfill")
+
+    # 12. Rolling 7-day video cooldown (independent of token weekly_reset_at) and async HTTP quota refresh.
+    # Case A: oldest video in 7d rolls off in 2h (<6h) -> early unlock in 2h+5m even if token week resets in 5d.
+    app.store.clear_video_cooldown(a2["id"])
+    app.store.update_account(a2["id"], quota={"found": True, "weekly_used_pct": 40, "weekly_reset_at": now + 5 * 86400})
+    oldest_2h_left = now - (7 * 86400 - 2 * 3600)
+    app.store.get_account(a2["id"])["video_timestamps"] = [oldest_2h_left, now - 3 * 86400, now - 1800]
+    u_early = app.store.mark_video_cooldown(a2["id"], "7-day video limit reached", mode="quota")
+    assert abs((u_early - now) - (2 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_early - now)
+
+    # Case B: >=15 tracked 7d videos whose oldest rolls off in 18h -> wakes at 18h+5m (not 6h probe, not token weekly_reset_at).
+    app.store.clear_video_cooldown(a3["id"])
+    app.store.update_account(a3["id"], quota={"found": True, "weekly_used_pct": 10, "weekly_reset_at": now + 5 * 86400})
+    oldest_18h_left = now - (7 * 86400 - 18 * 3600)
+    app.store.get_account(a3["id"])["video_timestamps"] = [oldest_18h_left + i * 60 for i in range(app.store.VIDEO_7D_TRACKED_MIN)]
+    u_tracked = app.store.mark_video_cooldown(a3["id"], "7-day video limit reached", mode="quota")
+    assert abs((u_tracked - now) - (18 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_tracked - now)
+
+    # Case C: <15 tracked 7d videos with oldest far away -> escalates 6h -> 12h -> 24h regardless of token weekly_reset_at.
+    app.store.clear_video_cooldown(a4["id"])
+    app.store.update_account(a4["id"], quota={"found": True, "weekly_used_pct": 20, "weekly_reset_at": now + 4 * 86400})
+    app.store.get_account(a4["id"])["video_timestamps"] = [now - 2 * 86400, now - 86400]
+    u_s1 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
+    u_s2 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
+    u_s3 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
+    assert 6 * 3600 - 30 <= (u_s1 - now) <= 6 * 3600 + 30, (u_s1 - now)
+    assert 12 * 3600 - 30 <= (u_s2 - now) <= 12 * 3600 + 30, (u_s2 - now)
+    assert 24 * 3600 - 30 <= (u_s3 - now) <= 24 * 3600 + 30, (u_s3 - now)
+
+    # Async HTTP quota refresh updates quota without disturbing an active 7d video cooldown,
+    # avoids rewriting the full accounts backup JSON, and never clobbers newer cookies.
+    threads = []
+    orig_thread = app.threading.Thread
+
+    def _cap_thread(*args, **kwargs):
+        t = orig_thread(*args, **kwargs)
+        threads.append(t)
+        return t
+
+    exact_reset_3d = now + 3 * 86400
+    a4_before_ck = dict(app.store.get_account(a4["id"])["cookies"])
+
+    def _fake_quota_with_concurrent_rotation(cookies_snap, exp_snap, proxy=None, timeout=8.0):
+        # Simulate another flow rotating hatch_sess while HTTP quota check is in flight
+        app.store.update_account(a4["id"], cookies={**a4_before_ck, "hatch_sess": "newer_sess"})
+        return {
+            "quota": {"found": True, "weekly_used_pct": 88, "weekly_reset_at": exact_reset_3d, "checked_at": now},
+            "rotated": True,
+            "cookies": {**cookies_snap, "hatch_vml": "rotated_vml"},
+            "cookies_exp": {"hatch_vml": now + 86400},
+        }
+
+    backup_calls = [0]
+    orig_backup = app.store._write_accounts_backup
+
+    def _count_backup():
+        backup_calls[0] += 1
+        return orig_backup()
+
+    with (
+        patch.object(app.threading, "Thread", side_effect=_cap_thread),
+        patch.object(app.engine, "fetch_quota_http", side_effect=_fake_quota_with_concurrent_rotation),
+    ):
+        app._schedule_quota_refresh(a4["id"], min_interval=0.0)
+        for t in threads:
+            t.join(timeout=5)
+    a4_after = app.store.get_account(a4["id"])
+    assert a4_after["quota"]["weekly_used_pct"] == 88, a4_after["quota"]
+    assert a4_after["video_cooldown_until"] == u_s3, "token quota refresh must not overwrite rolling 7d video cooldown"
+    assert a4_after["cookies"]["hatch_sess"] == "newer_sess", "stale quota snapshot must not clobber newer hatch_sess"
+    assert a4_after["cookies"]["hatch_vml"] == "rotated_vml", "rotated cookie delta must still be merged"
+
+    # Quota-only refresh (no cookie rotation) must not rewrite full JSON backup on the hot path.
+    threads.clear()
+    with (
+        patch.object(app.threading, "Thread", side_effect=_cap_thread),
+        patch.object(app.store, "_write_accounts_backup", side_effect=_count_backup),
+        patch.object(
+            app.engine,
+            "fetch_quota_http",
+            return_value={
+                "quota": {"found": True, "weekly_used_pct": 89, "weekly_reset_at": exact_reset_3d, "checked_at": now + 1},
+                "rotated": False,
+            },
+        ),
+    ):
+        app._schedule_quota_refresh(a4["id"], min_interval=0.0)
+        for t in threads:
+            t.join(timeout=5)
+    assert backup_calls[0] == 0, f"quota-only refresh rewrote full backup {backup_calls[0]} times"
+    assert app.store.get_account(a4["id"])["quota"]["weekly_used_pct"] == 89
+
+    # Idle chat path (_pick_chat_account + safe_chat_stream) counts use_count exactly once.
+    pre_acc = app._pick_chat_account()
+    assert pre_acc is not None
+    uses_before = int(pre_acc.get("use_count") or 0)
+    with (
+        patch.object(app, "_renew_and_persist", return_value=None),
+        patch.object(app, "_sync_cookies"),
+        patch.object(app, "_schedule_quota_refresh") as mock_chat_q,
+        patch.object(app.engine, "start"),
+        patch.object(app.engine, "close_current_page"),
+        patch.object(app.engine, "chat_stream", return_value=iter(["hi"])),
+    ):
+        out_chunks = list(app.safe_chat_stream(pre_acc["cookies"], "hello", None, 2, pre_acc["id"]))
+    assert out_chunks == ["hi"]
+    assert int(app.store.get_account(pre_acc["id"]).get("use_count") or 0) == uses_before + 1
+    mock_chat_q.assert_called_once()
+    print("PASS: rolling 7d video cooldown, single-counted chat, and non-interfering async HTTP quota refresh")
+
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")
