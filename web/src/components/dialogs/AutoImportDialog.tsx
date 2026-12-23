@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { AutoImportJob, AutoImportRow, Lang, ProxyPoolEntry } from "@/lib/types"
+import { isProxyEligible } from "@/lib/utils"
 
 const DEMO_LINE = "demo.user@example.com|DemoPass123!|JBSWY3DPEHPK3PXP"
 
@@ -126,7 +127,7 @@ export function AutoImportDialog({
   }, [open])
 
   const poolSummary = () => {
-    const enabled = proxies.filter((p) => p.enabled !== false)
+    const enabled = proxies.filter(isProxyEligible)
     if (!enabled.length) return tr("ai_pool_empty")
     const idle = enabled.filter((p) => !(p.assigned_accounts && p.assigned_accounts.length)).length
     const cap = maxAccountsPerProxy || 5

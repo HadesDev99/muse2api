@@ -17,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
-import { copyToClipboard } from "@/lib/utils"
+import { copyToClipboard, isProxyEligible } from "@/lib/utils"
 
 interface GuidedLoginDialogProps {
   open: boolean
@@ -97,7 +97,7 @@ export function GuidedLoginDialog({
   useEffect(() => () => stopPoll(), [])
 
   const selectedAccount = accountId === "__new__" ? null : accounts.find((a) => a.id === accountId) || null
-  const enabledProxies = proxies.filter((p) => p.enabled !== false)
+  const enabledProxies = proxies.filter(isProxyEligible)
 
   const handleAccountChange = (val: string) => {
     setAccountId(val)

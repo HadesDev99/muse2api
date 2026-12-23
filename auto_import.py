@@ -25,6 +25,7 @@ import uuid
 
 from guided_login import CDPPageBridge, GuidedLoginManager, MUSE_LOGIN_URL
 from proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, split_proxy_url
+from proxy_pool import is_proxy_quality_eligible
 
 log = logging.getLogger("muse2api.auto_import")
 
@@ -202,14 +203,14 @@ def normalize_totp_secret(raw: str) -> bytes:
     """Validate and decode a Base32 TOTP secret (spaces and hyphens allowed)."""
     cleaned = re.sub(r"[\s-]+", "", str(raw or "")).upper()
     if not cleaned:
-        raise ValueError("2FA 密钥为空")
+        raise ValueError("2FA secret is empty")
     pad = (-len(cleaned)) % 8
     try:
         key = base64.b32decode(cleaned + ("=" * pad), casefold=False)
     except (binascii.Error, ValueError):
-        raise ValueError("2FA 密钥不是有效的 Base32 格式") from None
+        raise ValueError("2FA secret is not valid Base32") from None
     if not 10 <= len(key) <= 128:
-        raise ValueError("2FA 密钥长度无效")
+        raise ValueError("2FA secret length is invalid")
     return key
 
 
@@ -240,7 +241,7 @@ def parse_credential_proxy(raw: str) -> dict[str, str]:
     """Parse an inline proxy URL using the shared proxy helpers."""
     text = str(raw or "").strip()
     if not text:
-        raise ValueError("代理链接为空")
+        raise ValueError("Proxy URL is empty")
     norm = split_proxy_url({"server": text})
     server = normalize_server(str(norm.get("server") or ""))
     return {
@@ -260,7 +261,7 @@ def _email_hint(parts: list[str]) -> str:
     head = (parts[0] if parts else "").strip()
     if _valid_identifier(head):
         return head
-    return f"行首({len(head)}字符)" if head else ""
+    return f"prefix({len(head)} chars)" if head else ""
 
 
 def parse_import_lines(
@@ -281,7 +282,7 @@ def parse_import_lines(
             errors.append({
                 "line": line_no,
                 "email": "",
-                "error": f"单次最多导入 {max_rows} 条账号",
+                "error": f"Maximum {max_rows} accounts per import",
             })
             break
 
@@ -292,7 +293,7 @@ def parse_import_lines(
             errors.append({
                 "line": line_no,
                 "email": _email_hint(parts),
-                "error": "格式应为 email|pass|2fa（可选第 4 列 proxy 或 cookies）",
+                "error": "Expected format: email|pass|2fa (optional 4th column: proxy or cookies)",
             })
             continue
 
@@ -309,7 +310,7 @@ def parse_import_lines(
             errors.append({
                 "line": line_no,
                 "email": _email_hint(parts),
-                "error": "邮箱或手机号格式无效",
+                "error": "Invalid email or phone format",
             })
             continue
 
@@ -318,7 +319,7 @@ def parse_import_lines(
             errors.append({
                 "line": line_no,
                 "email": email,
-                "error": "批次内存在重复邮箱",
+                "error": "Duplicate email in batch",
             })
             continue
 
@@ -326,7 +327,7 @@ def parse_import_lines(
             errors.append({
                 "line": line_no,
                 "email": email,
-                "error": "密码不能为空",
+                "error": "Password cannot be empty",
             })
             continue
 
@@ -349,7 +350,7 @@ def parse_import_lines(
                 errors.append({
                     "line": line_no,
                     "email": email,
-                    "error": "代理格式无效（需 http://、socks5:// 或 socks5h://）",
+                    "error": "Invalid proxy format (use http://, socks5://, or socks5h://)",
                 })
                 continue
 
@@ -692,7 +693,7 @@ class AutofillController:
         self.paused_reason = ""
         self.stalled_since = 0.0
         self.last_action_at = 0.0
-        self.on_status("logging_in", "resumed", "已恢复自动填写，正在检测页面…")
+        self.on_status("logging_in", "resumed", "Resumed autofill, checking page...")
 
     async def _pause(self, bridge: CDPPageBridge | None, stage: str, reason: str) -> None:
         self.paused_reason = reason
@@ -720,21 +721,21 @@ class AutofillController:
         challenge = state.get("challenge")
         if challenge:
             if challenge == "enter your code to sign up":
-                await self._pause(bridge, "not_registered", "该邮箱尚未在 muse.ai 注册（进入注册验证码页），请跳过")
+                await self._pause(bridge, "not_registered", "Email is not registered on muse.ai, please skip")
                 return
-            await self._pause(bridge, "challenge", f"检测到人工验证（{challenge}），请打开画面手动完成")
+            await self._pause(bridge, "challenge", f"Human verification required ({challenge}), complete in browser")
             return
 
         error_text = state.get("errorText")
         if error_text and (self.email_submitted or self.password_submitted or self.totp_submitted):
-            await self._pause(bridge, "page_error", f"页面提示错误（{error_text}），已暂停避免重复提交")
+            await self._pause(bridge, "page_error", f"Page error ({error_text}), paused")
             return
 
         submit_info = state.get("submit")
 
         use_pw = state.get("usePassword")
         if isinstance(use_pw, dict) and self.cred.password and not self.switched_to_password and not self.password_submitted:
-            self.on_status("logging_in", "use_password", "正在切换为密码登录…")
+            self.on_status("logging_in", "use_password", "Switching to password sign-in...")
             x, y = int(use_pw["x"]), int(use_pw["y"])
             await bridge.call("Input.dispatchMouseEvent", {
                 "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
@@ -750,9 +751,9 @@ class AutofillController:
         auth_radio = state.get("authRadio")
         if isinstance(auth_radio, dict) and not self.two_factor_chosen:
             if not auth_radio.get("found"):
-                await self._pause(bridge, "2fa_method", "未找到身份验证器选项，请打开画面手动选择")
+                await self._pause(bridge, "2fa_method", "Authenticator option not found, select it manually in browser")
                 return
-            self.on_status("logging_in", "2fa_method", "正在选择身份验证器 2FA…")
+            self.on_status("logging_in", "2fa_method", "Selecting authenticator 2FA...")
             if not auth_radio.get("checked"):
                 rx, ry = int(auth_radio["x"]), int(auth_radio["y"])
                 await bridge.call("Input.dispatchMouseEvent", {
@@ -770,24 +771,24 @@ class AutofillController:
 
         if state.get("totp") and not self.totp_submitted:
             if not self.cred.totp_secret:
-                await self._pause(bridge, "totp_missing", "页面要求 2FA 验证码，但该行未提供 2FA 密钥")
+                await self._pause(bridge, "totp_missing", "2FA code required but no 2FA secret provided for this row")
                 return
             code, remaining = generate_totp(self.cred.totp_secret)
             if remaining <= 2:
-                self.on_status("logging_in", "totp_wait", "等待下一个 2FA 周期…")
+                self.on_status("logging_in", "totp_wait", "Waiting for next 2FA code window...")
                 return
-            self.on_status("logging_in", "totp", "正在粘贴 2FA 验证码…")
+            self.on_status("logging_in", "totp", "Entering 2FA code...")
             if await _paste_into(bridge, LOGIN_SELECTORS["totp_input"], code):
                 await asyncio.sleep(0.15)
                 if await _submit_form(bridge, submit_info):
                     self.totp_submitted = True
                     self.last_action_at = time.monotonic()
                     self.stalled_since = 0.0
-                    self.on_status("logging_in", "totp_sent", "已提交 2FA，等待会话 Cookie…")
+                    self.on_status("logging_in", "totp_sent", "2FA submitted, waiting for session cookies...")
             return
 
         if state.get("email") and state.get("password") and not self.email_submitted and not self.password_submitted:
-            self.on_status("logging_in", "email_password", "正在粘贴邮箱和密码…")
+            self.on_status("logging_in", "email_password", "Entering email and password...")
             if await _paste_into(bridge, LOGIN_SELECTORS["email_input"], self.cred.email):
                 if await _paste_into(bridge, LOGIN_SELECTORS["password_input"], self.cred.password):
                     await asyncio.sleep(0.15)
@@ -796,36 +797,36 @@ class AutofillController:
                         self.password_submitted = True
                         self.last_action_at = time.monotonic()
                         self.stalled_since = 0.0
-                        self.on_status("logging_in", "password_sent", "已提交密码，等待下一步…")
+                        self.on_status("logging_in", "password_sent", "Password submitted, waiting for next step...")
             return
 
         if state.get("password") and not self.password_submitted:
-            self.on_status("logging_in", "password", "正在粘贴密码…")
+            self.on_status("logging_in", "password", "Entering password...")
             if await _paste_into(bridge, LOGIN_SELECTORS["password_input"], self.cred.password):
                 await asyncio.sleep(0.15)
                 if await _submit_form(bridge, submit_info):
                     self.password_submitted = True
                     self.last_action_at = time.monotonic()
                     self.stalled_since = 0.0
-                    self.on_status("logging_in", "password_sent", "已提交密码，等待下一步…")
+                    self.on_status("logging_in", "password_sent", "Password submitted, waiting for next step...")
             return
 
         if state.get("email") and not self.email_submitted:
-            self.on_status("logging_in", "email", "正在粘贴邮箱…")
+            self.on_status("logging_in", "email", "Entering email...")
             if await _paste_into(bridge, LOGIN_SELECTORS["email_input"], self.cred.email):
                 await asyncio.sleep(0.15)
                 if await _submit_form(bridge, submit_info):
                     self.email_submitted = True
                     self.last_action_at = time.monotonic()
                     self.stalled_since = 0.0
-                    self.on_status("logging_in", "email_sent", "已提交邮箱，等待下一步…")
+                    self.on_status("logging_in", "email_sent", "Email submitted, waiting for next step...")
             return
 
         if not self.stalled_since:
             self.stalled_since = now
             return
         if now - self.stalled_since >= self.stall_seconds:
-            await self._pause(bridge, "unrecognized", "未能自动识别当前登录步骤，请打开画面手动完成或跳过")
+            await self._pause(bridge, "unrecognized", "Could not recognize login step, complete manually or skip")
 
 
 @dataclass
@@ -947,12 +948,12 @@ class AutoImportManager:
         stall_seconds: float = 30.0,
     ) -> dict[str, Any]:
         if not creds:
-            raise ValueError("未解析到任何有效账号行")
+            raise ValueError("No valid account lines found")
         if self._active_job() is not None:
-            raise RuntimeError("已有自动导入任务正在运行，请等待完成或先停止")
+            raise RuntimeError("An auto-import job is already running")
         caps = guided_manager.get_capabilities(configured_chromium)
         if not caps.get("available"):
-            raise ValueError("未检测到可用 Chrome/Chromium，无法启动自动导入")
+            raise ValueError("Chrome/Chromium not found")
 
         job_id = uuid.uuid4().hex[:12]
         rows = [
@@ -963,7 +964,7 @@ class AutoImportManager:
                 "has_2fa": c.has_2fa,
                 "status": "pending",
                 "stage": "queued",
-                "message": "等待处理",
+                "message": "Queued",
                 "proxy": public_proxy(c.proxy),
                 "proxy_source": "inline" if c.proxy else None,
                 "account_id": None,
@@ -1045,7 +1046,7 @@ class AutoImportManager:
         for row in job.rows:
             if row["status"] in ("pending", "logging_in", "needs_human"):
                 row["status"] = "cancelled"
-                row["message"] = "已取消"
+                row["message"] = "Cancelled"
                 row["login_url"] = None
         job.wipe_all_secrets()
         if job.task and not job.task.done():
@@ -1074,6 +1075,13 @@ class AutoImportManager:
     ) -> tuple[dict[str, str] | None, bool, str | None, str | None]:
         """Return (proxy_cfg, save_proxy, source_label, error_message)."""
         if cred.proxy:
+            pool_entry = (
+                proxy_pool.find_by_server(str(cred.proxy.get("server") or ""))
+                if hasattr(proxy_pool, "find_by_server")
+                else None
+            )
+            if pool_entry is not None and not is_proxy_quality_eligible(pool_entry):
+                return None, False, "inline", "Selected pool proxy failed IP quality check or is disabled"
             err = proxy_capacity_error(
                 accounts,
                 cred.proxy,
@@ -1084,7 +1092,15 @@ class AutoImportManager:
             return dict(cred.proxy), True, "inline", None
         existing_proxy = (existing or {}).get("proxy")
         if isinstance(existing_proxy, dict) and existing_proxy.get("server"):
-            return dict(existing_proxy), False, "existing", None
+            pool_entry = (
+                proxy_pool.find_by_server(str(existing_proxy["server"]))
+                if hasattr(proxy_pool, "find_by_server")
+                else None
+            )
+            if pool_entry is None or is_proxy_quality_eligible(pool_entry):
+                return dict(existing_proxy), False, "existing", None
+            if proxy_mode != "pool":
+                return None, False, None, "Selected pool proxy failed IP quality check or is disabled"
         if proxy_mode == "pool":
             picked = proxy_pool.pick_proxy(
                 accounts,
@@ -1093,9 +1109,9 @@ class AutoImportManager:
             )
             if not picked:
                 msg = (
-                    f"代理池所有代理已达上限（每代理最多 {MAX_ACCOUNTS_PER_PROXY} 个账号），已阻止该行"
+                    f"All pool proxies are at capacity (max {MAX_ACCOUNTS_PER_PROXY} accounts each)"
                     if allow_sharing
-                    else "代理池无空闲代理，已停止该行（未回退直连）"
+                    else "No free proxy slots, stopped"
                 )
                 return None, False, None, msg
             return dict(picked["config"]), True, f"pool:{picked['name']}", None
@@ -1122,7 +1138,7 @@ class AutoImportManager:
                 row = job.rows[idx]
                 if job.cancelled:
                     row["status"] = "cancelled"
-                    row["message"] = "已取消"
+                    row["message"] = "Cancelled"
                     cred.wipe()
                     continue
 
@@ -1167,7 +1183,7 @@ class AutoImportManager:
 
                     row["status"] = "logging_in"
                     row["stage"] = "starting"
-                    row["message"] = "正在启动临时浏览器…"
+                    row["message"] = "Starting temporary browser..."
 
                     def _on_status(st: str, stage: str, msg: str, _row: dict = row) -> None:
                         if _row["status"] in ("skipped", "cancelled", "succeeded", "warning", "failed"):
@@ -1217,19 +1233,19 @@ class AutoImportManager:
 
                     if job.cancelled:
                         row["status"] = "cancelled"
-                        row["message"] = "已取消"
+                        row["message"] = "Cancelled"
                         continue
                     if job.skip_index == idx:
                         row["status"] = "skipped"
                         row["stage"] = "skipped"
-                        row["message"] = "已跳过"
+                        row["message"] = "Skipped"
                         continue
                     if final.get("status") != "succeeded":
                         if not row.get("screenshot_file") and ctrl.last_frame_b64:
                             raw = await _capture_jpeg(None, ctrl.last_frame_b64)
                             if raw:
                                 _on_screenshot("login_failed", raw)
-                        err = _redact(final.get("error") or final.get("message") or "登录未完成", secrets_for_redact)
+                        err = _redact(final.get("error") or final.get("message") or "Login did not complete", secrets_for_redact)
                         row["status"] = "failed"
                         row["stage"] = "login_failed"
                         row["error"] = err
@@ -1246,7 +1262,7 @@ class AutoImportManager:
                     if opts["run_http_test"] and aid:
                         row["status"] = "testing_http"
                         row["stage"] = "http_test"
-                        row["message"] = "正在执行 HTTP 会话检测…"
+                        row["message"] = "Running HTTP session test..."
                         try:
                             http_res = await http_test_fn(aid)
                         except Exception as exc:  # noqa: BLE001
@@ -1258,7 +1274,7 @@ class AutoImportManager:
                     if opts["run_browser_test"] and aid and not job.cancelled:
                         row["status"] = "testing_browser"
                         row["stage"] = "browser_test"
-                        row["message"] = "正在执行浏览器测试与额度查询…"
+                        row["message"] = "Running browser and quota test..."
                         try:
                             br_res = await browser_test_fn(aid)
                         except Exception as exc:  # noqa: BLE001
@@ -1269,22 +1285,22 @@ class AutoImportManager:
 
                     if job.cancelled:
                         row["status"] = "cancelled"
-                        row["message"] = "已取消"
+                        row["message"] = "Cancelled"
                         continue
 
-                    action_word = "已更新" if row["updated"] else "已导入"
+                    action_word = "Updated" if row["updated"] else "Imported"
                     if checks_ok:
                         row["status"] = "succeeded"
                         row["stage"] = "done"
-                        row["message"] = f"{action_word}并通过检测" if (opts["run_http_test"] or opts["run_browser_test"]) else action_word
+                        row["message"] = f"{action_word} and verified" if (opts["run_http_test"] or opts["run_browser_test"]) else action_word
                     else:
                         row["status"] = "warning"
                         row["stage"] = "done_warn"
-                        row["message"] = f"{action_word}，部分检测未通过"
+                        row["message"] = f"{action_word} with warnings"
                 except asyncio.CancelledError:
                     row["status"] = "cancelled"
                     row["login_url"] = None
-                    row["message"] = "已取消"
+                    row["message"] = "Cancelled"
                     raise
                 except Exception as exc:  # noqa: BLE001
                     err = _redact(str(exc) or type(exc).__name__, secrets_for_redact)

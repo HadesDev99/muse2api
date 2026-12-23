@@ -295,6 +295,100 @@ class GuidedLoginTests(unittest.TestCase):
         self.assertIn("--proxy-bypass-list=<-loopback>", cmd)
         self.assertNotIn("pw", " ".join(cmd))
 
+    def test_build_seed_cookies_handles_host_prefix_and_ephemeral(self):
+        seeded = guided_login.build_seed_cookies(
+            {
+                "hatch_sess": "sess-1",
+                "__Host-hatch_one_tap": "ot-1",
+                "hatch_native_auth_temp": "drop-me",
+            },
+            {"hatch_sess": 1900000000},
+        )
+        names = [c["name"] for c in seeded]
+        self.assertNotIn("hatch_native_auth_temp", names)
+        ot_items = [c for c in seeded if c["name"] == "__Host-hatch_one_tap"]
+        self.assertEqual(len(ot_items), 1)
+        self.assertNotIn("domain", ot_items[0])
+        self.assertEqual(ot_items[0]["url"], "https://muse.ai/")
+        self.assertTrue(ot_items[0]["httpOnly"])
+        sess_items = [c for c in seeded if c["name"] == "hatch_sess"]
+        self.assertEqual({c["domain"] for c in sess_items}, {".muse.ai", "muse.ai"})
+
+    def test_open_account_browser_route_and_cookie_sync(self):
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        try:
+            app.store.accounts = []
+            saved_proxy = {"server": "http://127.0.0.1:18816", "username": "u", "password": "secret-pw"}
+            acc = app.store.add_account(
+                {"hatch_sess": "sess-init", "__Host-hatch_one_tap": "ot-keep"},
+                label="browse@sc.us",
+            )
+            app.store.update_account(acc["id"], proxy=saved_proxy)
+
+            calls = []
+
+            async def fake_run_session(self_mgr, **kwargs):
+                calls.append(kwargs)
+
+            async def check():
+                async with Client(app.app, {"Authorization": "Bearer guided-test-key"}) as client:
+                    r404 = await client.post("/admin/accounts/does-not-exist/open-browser", json_data={})
+                    self.assertEqual(r404.status_code, 404)
+
+                    r400 = await client.post(
+                        f"/admin/accounts/{acc['id']}/open-browser",
+                        json_data={"start_url": "http://insecure.example.com"},
+                    )
+                    self.assertEqual(r400.status_code, 400)
+
+                    with patch.object(GuidedLoginManager, "_run_session", new=fake_run_session):
+                        r = await client.post(f"/admin/accounts/{acc['id']}/open-browser", json_data={})
+                        self.assertEqual(r.status_code, 200, r.body)
+                        body = r.json()
+                        self.assertEqual(body["mode"], "browse")
+                        self.assertEqual(body["account_id"], acc["id"])
+                        self.assertEqual(body["label"], "browse@sc.us")
+                        self.assertEqual(body["proxy"]["server"], "http://127.0.0.1:18816")
+                        self.assertNotIn("secret-pw", json.dumps(body))
+                        self.assertNotIn("sess-init", json.dumps(body))
+                        await asyncio.sleep(0)
+                        self.assertEqual(calls[-1]["mode"], "browse")
+                        self.assertEqual(calls[-1]["proxy"], saved_proxy)
+                        self.assertEqual(calls[-1]["initial_cookies"]["hatch_sess"], "sess-init")
+
+                        # Test sync_session_cookies preserves companion cookies on same session and rejects empty
+                        sid = body["session_id"]
+
+                        class FakeClient:
+                            def __init__(self, cookie_list):
+                                self.cookie_list = cookie_list
+
+                            def call(self, method):
+                                assert method == "Storage.getCookies"
+                                return {"cookies": self.cookie_list}
+
+                        app.guided_login_manager._clients[sid] = FakeClient([])
+                        bad = await app.guided_login_manager.sync_session_cookies(sid, close_after=False)
+                        self.assertFalse(bad["ok"])
+                        self.assertEqual(app.store.get_account(acc["id"])["cookies"]["hatch_sess"], "sess-init")
+
+                        app.guided_login_manager._clients[sid] = FakeClient([
+                            {"name": "hatch_sess", "value": "sess-init", "domain": ".muse.ai", "expires": 1900000500},
+                            {"name": "hatch_vml", "value": "vml-fresh", "domain": ".muse.ai", "expires": 1900000600},
+                        ])
+                        ok_sync = await app.guided_login_manager.sync_session_cookies(sid, close_after=True)
+                        self.assertTrue(ok_sync["ok"])
+                        self.assertTrue(ok_sync["closed"])
+                        updated = app.store.get_account(acc["id"])
+                        self.assertEqual(updated["cookies"]["hatch_vml"], "vml-fresh")
+                        self.assertEqual(updated["cookies"]["__Host-hatch_one_tap"], "ot-keep")
+                        self.assertEqual(app.guided_login_manager.get_status(sid)["status"], "succeeded")
+
+            asyncio.run(check())
+        finally:
+            app.store.accounts = saved_accounts
+            store_mod._write(app.store.cfg.accounts_file, saved_accounts)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

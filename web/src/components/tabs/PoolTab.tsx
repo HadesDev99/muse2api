@@ -5,12 +5,14 @@ import {
   CheckCircle2,
   Cookie,
   Gift,
+  Globe,
   Image as ImageIcon,
   LogIn,
   MoreHorizontal,
   PauseCircle,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Search,
   Shield,
@@ -96,6 +98,8 @@ export function PoolTab({
   const [pageSize, setPageSize] = useState(50)
   const [keepaliveBusy, setKeepaliveBusy] = useState(false)
   const [quotaBusyId, setQuotaBusyId] = useState<string | null>(null)
+  const [openBrowserBusyId, setOpenBrowserBusyId] = useState<string | null>(null)
+  const [resetVmBusyId, setResetVmBusyId] = useState<string | null>(null)
 
   const hasFilter = Boolean(search.trim() || statusFilter !== "all")
 
@@ -108,7 +112,7 @@ export function PoolTab({
       if (statusFilter === "disabled" && a.enabled) return false
       if (statusFilter === "untested" && !(a.enabled && a.ok !== true && a.ok !== false)) return false
       if (q) {
-        const hay = `${a.label || ""} ${a.id || ""} ${a.proxy?.server || ""} ${a.note || ""}`.toLowerCase()
+        const hay = `${a.label || ""} ${a.id || ""} ${a.proxy?.server || ""} ${a.note || ""} ${translateServerMessage(a.note, lang)}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -217,10 +221,12 @@ export function PoolTab({
         extra_left?: string
       }>(`/admin/accounts/${encodeURIComponent(a.id)}/quota`, { method: "POST" })
       if (q.found) {
-        const resetLabel = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : (q.weekly_reset || "")
+        const planText = translateServerMessage(q.plan || "", lang) || "Plan"
+        const resetLabel = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : translateServerMessage(q.weekly_reset || "", lang)
         const resetPart = resetLabel ? `, ${tr("quota_reset", { t: resetLabel })}` : ""
-        const extra = q.extra_left ? `, +${q.extra_left}` : ""
-        toast.success(`${q.plan || "Plan"}, ${tr("quota_used", { pct: q.weekly_used_pct ?? "?" })}${resetPart}${extra}`)
+        const extraText = q.extra_left ? translateServerMessage(q.extra_left, lang) : ""
+        const extra = extraText ? `, +${extraText}` : ""
+        toast.success(`${planText}, ${tr("quota_used", { pct: q.weekly_used_pct ?? "?" })}${resetPart}${extra}`)
       } else {
         toast.warning(tr("quota_unchecked"))
       }
@@ -232,6 +238,32 @@ export function PoolTab({
     }
   }
 
+  const handleOpenBrowser = async (a: Account) => {
+    setOpenBrowserBusyId(a.id)
+    const popup = window.open("about:blank", "_blank")
+    try {
+      const r = await api<{ login_url: string }>(
+        `/admin/accounts/${encodeURIComponent(a.id)}/open-browser`,
+        { method: "POST", body: {} }
+      )
+      const fullUrl = window.location.origin + r.login_url
+      if (popup) {
+        popup.opener = null
+        popup.location.href = fullUrl
+        toast.success(tr("toast_browser_opened", { name: a.label }))
+      } else {
+        const opened = window.open(fullUrl, "_blank", "noopener")
+        if (opened) toast.success(tr("toast_browser_opened", { name: a.label }))
+        else toast.warning(tr("toast_browser_popup_blocked"))
+      }
+    } catch (err) {
+      if (popup && !popup.closed) popup.close()
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setOpenBrowserBusyId(null)
+    }
+  }
+
   const handleClearCooldown = async (a: Account) => {
     try {
       await api(`/admin/accounts/${encodeURIComponent(a.id)}/clear-cooldown`, { method: "POST" })
@@ -239,6 +271,24 @@ export function PoolTab({
       await onRefresh()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
+  const handleResetVm = async (a: Account) => {
+    setResetVmBusyId(a.id)
+    toast.info(tr("toast_resetting_vm", { name: a.label }))
+    try {
+      const r = await api<{ ok?: boolean; new_vm_id?: string }>(
+        `/admin/accounts/${encodeURIComponent(a.id)}/reset-vm`,
+        { method: "POST", body: {} }
+      )
+      toast.success(tr("toast_reset_vm_ok", { id: (r.new_vm_id || "").slice(0, 8) || "OK" }))
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? translateServerMessage(err.message, lang) : "Error")
+      await onRefresh()
+    } finally {
+      setResetVmBusyId(null)
     }
   }
 
@@ -315,16 +365,18 @@ export function PoolTab({
 
     const pct = q.weekly_used_pct ?? null
     const variant = pct == null ? "info" : pct < 50 ? "success" : pct < 80 ? "warning" : "destructive"
-    const plan = (q.plan || "").replace(/\s*plan\s*$/i, "").trim() || "Plan"
+    const planRaw = translateServerMessage(q.plan || "", lang)
+    const plan = planRaw.replace(/\s*plan\s*$/i, "").trim() || "Plan"
     const label = pct != null ? `${plan} ${pct}%` : plan
+    const extraLeft = q.extra_left ? translateServerMessage(q.extra_left, lang) : ""
 
-    const resetShort = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : (q.weekly_reset || "")
-    const resetFull = q.weekly_reset_at ? fmtTime(q.weekly_reset_at) : (q.weekly_reset || "")
+    const resetShort = q.weekly_reset_at ? fmtShortDateTime(q.weekly_reset_at) : translateServerMessage(q.weekly_reset || "", lang)
+    const resetFull = q.weekly_reset_at ? fmtTime(q.weekly_reset_at) : translateServerMessage(q.weekly_reset || "", lang)
 
-    const tipLines = [`${q.plan || plan}`]
+    const tipLines = [`${planRaw || plan}`]
     if (pct != null) tipLines.push(tr("quota_used", { pct }))
     if (resetFull) tipLines.push(tr("quota_reset", { t: resetFull }))
-    if (q.extra_left) tipLines.push(`Extra: ${q.extra_left}`)
+    if (extraLeft) tipLines.push(`Extra: ${extraLeft}`)
     if (q.checked_at) tipLines.push(fmtTime(q.checked_at))
 
     return (
@@ -342,8 +394,8 @@ export function PoolTab({
             {tr("quota_reset", { t: resetShort })}
           </div>
         )}
-        {q.extra_left && (
-          <div className="font-mono text-[10px] text-muted-foreground">+{q.extra_left}</div>
+        {extraLeft && (
+          <div className="font-mono text-[10px] text-muted-foreground">+{extraLeft}</div>
         )}
         {vLine}
       </div>
@@ -622,6 +674,18 @@ export function PoolTab({
                           <BarChart3 className="size-3" />
                           <span className="hidden 2xl:inline">{tr("btn_quota")}</span>
                         </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          disabled={openBrowserBusyId === a.id}
+                          onClick={() => void handleOpenBrowser(a)}
+                          title={tr("btn_open_browser")}
+                          data-testid="btn-open-browser"
+                        >
+                          <Globe className="size-3" />
+                          <span className="hidden 2xl:inline">{tr("btn_open_browser")}</span>
+                        </Button>
 
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
@@ -684,6 +748,22 @@ export function PoolTab({
                             >
                               <Cookie />
                               <span>{tr("btn_update_cookie")}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={resetVmBusyId === a.id}
+                              onSelect={() =>
+                                onConfirm({
+                                  title: tr("btn_reset_vm"),
+                                  message: tr("confirm_reset_vm", { name: a.label }),
+                                  confirmLabel: tr("btn_reset_vm"),
+                                  cancelLabel: tr("btn_cancel"),
+                                  destructive: true,
+                                  onConfirm: () => handleResetVm(a),
+                                })
+                              }
+                            >
+                              <RefreshCw />
+                              <span>{tr("btn_reset_vm")}</span>
                             </DropdownMenuItem>
                             {(a.video_cooldown_left || 0) > 0 && (
                               <DropdownMenuItem onSelect={() => void handleClearCooldown(a)}>

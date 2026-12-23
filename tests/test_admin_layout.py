@@ -1,5 +1,5 @@
 """Chromium UI checks for shadcn Admin UI: layout, lazy video, dialogs, i18n, and zero dashes/middots."""
-import argparse, base64, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, base64, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -26,14 +26,15 @@ accounts = [
         "essential_ok": True,
         "cookie_count": 12,
         "proxy": None,
-        "note": "会话有效 · 自动保活 (VM: RUNNING)",
+        "note": "会话有效 \u00b7 自动保活 (VM: RUNNING)" if i % 2 == 0 else "Session valid, auto keep-alive (VM standby)",
         "last_used": now - 43200,
         "expires_at": now + 172800,
         "quota": {
             "found": True,
-            "plan": "Free plan",
+            "plan": "免費計劃" if i % 2 == 0 else "Free plan",
             "weekly_used_pct": 29,
-            "extra_left": "1B tokens left",
+            "weekly_reset": "10月30日" if i % 2 == 0 else "Oct 30",
+            "extra_left": "剩餘 20 億個憑證" if i % 2 == 0 else "1B tokens left",
             "checked_at": now - 10000,
         },
     }
@@ -167,6 +168,12 @@ class Handler(BaseHTTPRequestHandler):
         events.append({"method": "POST", "path": path, "body": body})
         if path == "/v1/videos":
             data = json.dumps({"id": "fixture-fail-vid", "status": "processing"}).encode()
+        elif path == "/v1/images/tasks":
+            # 1x1 transparent PNG in base64 to exercise Studio's b64_json image rendering path
+            tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+            data = json.dumps(
+                {"id": "fixture-img-1", "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
+            ).encode()
         else:
             data = json.dumps(
                 {
@@ -273,7 +280,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
 
         wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
 
-        for lang in (["vi"] if args.probe_only else ["vi", "en", "zh"]):
+        for lang in (["vi"] if args.probe_only else ["vi", "en"]):
             page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
             if lang != "vi":
                 page.js(f"window.__reloading=true;localStorage.setItem('muse2api_lang','{lang}');location.reload()")
@@ -284,6 +291,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             check("\u00b7" not in visible_text, f"{lang}: middot leaked into rendered UI")
             check("\u2014" not in visible_text, f"{lang}: em-dash leaked into rendered UI")
             check("\u2013" not in visible_text, f"{lang}: en-dash leaked into rendered UI")
+            check(not re.search(r"[\u3400-\u9fff]", visible_text), f"{lang}: CJK leaked into rendered UI")
             wait("!!document.querySelector('[data-testid=\"update-banner\"]')")
             check(bool(page.js("!!document.querySelector('[data-testid=\"update-banner\"]')")), f"{lang}: update banner hidden")
 
@@ -307,9 +315,10 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             wait("document.querySelector('[data-testid=\"tasks-tbody\"]').textContent.includes('fixture-task')")
             tasks_text = page.js("document.querySelector('[data-testid=\"tasks-tbody\"]').innerText")
             check("Fixture-0" in tasks_text, f"{lang}: task account label missing")
-            words = ["Queue", "Generate", "Total"] if lang == "en" else (["Chờ", "Tạo", "Tổng"] if lang == "vi" else ["排队", "生成", "总计"])
+            words = ["Queue", "Generate", "Total"] if lang == "en" else ["Chờ", "Tạo", "Tổng"]
             for w in words:
                 check(w in tasks_text, f"{lang}: task duration missing {w}")
+            check(not re.search(r"[\u3400-\u9fff]", tasks_text), f"{lang}: CJK leaked into Tasks tab")
 
             # Studio tab layout, state persistence across tab switch, and immediate error surfacing on failed video
             page.js("document.querySelector('[data-nav=\"play\"]').click()")
@@ -333,6 +342,54 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check(len(vid_posts) == 1 and vid_posts[0]["body"].get("duration") == 5, f"Studio POST /v1/videos payload mismatch: {vid_posts}")
                 poll_hits = [n for n in network if n["path"] == "/v1/videos/fixture-fail-vid"]
                 check(len(poll_hits) == 1, f"Failed video should stop immediately after 1 poll, got {len(poll_hits)}")
+
+                # Verify multimodal URL refs (@Video1, @Audio1), Edit mode, Advanced options, and Image 2K b64_json
+                page.js("document.querySelector('[data-testid=\"studio-add-url-toggle\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-url-input\"]')")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-url-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, 'https://example.com/ref.mp4'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-url-add-btn\"]').click()")
+                wait("document.querySelector('[data-testid=\"studio-ref-list\"]')?.innerText.includes('@V1')")
+                page.js("document.querySelector('[data-testid=\"studio-add-url-toggle\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-url-input\"]')")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-url-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, 'https://example.com/bgm.mp3'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-url-add-btn\"]').click()")
+                wait("document.querySelector('[data-testid=\"studio-ref-list\"]')?.innerText.includes('@A1')")
+                page.js("Array.from(document.querySelectorAll('[data-testid=\"studio-ref-list\"] button')).find(b => b.textContent === '@V1')?.click()")
+                wait("document.querySelector('#studio-prompt')?.value.includes('@Video1')")
+                page.js("document.querySelector('[data-testid=\"studio-vmode-edit\"]').click()")
+                page.js("document.querySelector('[data-testid=\"studio-advanced-toggle\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-advanced-panel\"]')")
+                page.js("(() => { const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; const t = document.querySelector('#studio-timeout'); s.call(t, '120'); t.dispatchEvent(new Event('input', { bubbles: true })); const ex = document.querySelector('#studio-extra'); s.call(ex, 'cinematic'); ex.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelector('[data-testid=\"studio-stage-canvas\"]').innerText.includes('ProxyError: upstream dropped')")
+                vid2 = [e for e in events if e["path"] == "/v1/videos"]
+                check(
+                    len(vid2) == 1
+                    and vid2[0]["body"].get("video_mode") == "edit"
+                    and vid2[0]["body"].get("videos") == [{"url": "https://example.com/ref.mp4"}]
+                    and vid2[0]["body"].get("audios") == [{"url": "https://example.com/bgm.mp3"}]
+                    and vid2[0]["body"].get("timeout") == 120
+                    and vid2[0]["body"].get("extra") == "cinematic",
+                    f"Studio multimodal video payload mismatch: {vid2}",
+                )
+
+                # Switch to Image 2K mode and verify POST /v1/images/tasks + b64_json image preview
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-image\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/images/tasks')")
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-stage-canvas\"] img[src^=\"data:image/png;base64,\"]')")
+                img_posts = [e for e in events if e["path"] == "/v1/images/tasks"]
+                check(
+                    len(img_posts) == 1
+                    and img_posts[0]["body"].get("model") == "muse-image-2.0"
+                    and img_posts[0]["body"].get("videos") == [{"url": "https://example.com/ref.mp4"}]
+                    and img_posts[0]["body"].get("audios") == [{"url": "https://example.com/bgm.mp3"}]
+                    and img_posts[0]["body"].get("timeout") == 120
+                    and img_posts[0]["body"].get("extra") == "cinematic",
+                    f"Studio POST /v1/images/tasks payload mismatch: {img_posts}",
+                )
 
             # Return to pool and check responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")
@@ -362,7 +419,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
 
         assert not page.js("window.__errors"), page.js("window.__errors")
         assert not feature_errors, feature_errors
-        print("PASS: shadcn Admin UI layout, VI/EN/ZH, zero dashes/middots, lazy video, dialogs")
+        print("PASS: shadcn Admin UI layout, VI/EN, zero CJK, zero dashes/middots, lazy video, dialogs")
     finally:
         if page:
             try:

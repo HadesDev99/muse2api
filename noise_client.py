@@ -749,13 +749,13 @@ class NoiseClient:
                     )
                 except _http_request_errors() as exc:
                     if self.proxy:
-                        raise MuseProxyError(f"账号代理请求 /api/session 失败 ({type(exc).__name__})；未回退直连") from None
-                    raise MuseGenerationError(f"/api/session 网络请求失败 ({type(exc).__name__})") from None
+                        raise MuseProxyError(f"Proxy request to /api/session failed ({type(exc).__name__})") from None
+                    raise MuseGenerationError(f"Network request to /api/session failed ({type(exc).__name__})") from None
 
                 if self.proxy and r.status_code == 407:
-                    raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+                    raise MuseProxyError("Proxy auth failed (HTTP 407)")
                 if r.status_code == 401:
-                    raise MuseAuthError("会话认证失败 (/api/session HTTP 401)")
+                    raise MuseAuthError("Session expired (/api/session HTTP 401)")
                 if r.status_code != 200:
                     raise NoiseFallbackError(f"/api/session HTTP {r.status_code}")
 
@@ -763,19 +763,19 @@ class NoiseClient:
                 try:
                     sj = r.json()
                 except ValueError:
-                    raise NoiseFallbackError("/api/session 返回非 JSON") from None
+                    raise NoiseFallbackError("Invalid non-JSON response on /api/session") from None
                 if not isinstance(sj, dict) or sj.get("status") != "assigned":
                     if rotated:
                         self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
                     raise MuseSessionUnavailable(
-                        f"/api/session 未返回 assigned 会话 (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
+                        f"Workspace not assigned yet (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
                         self.cookies, self.expires, rotated,
                     )
 
                 vm_id = sj.get("vm_id")
                 endpoint_url = sj.get("endpoint_url") or (f"wss://{vm_id}.metaaivm.com/" if vm_id else "")
                 if not vm_id or not endpoint_url:
-                    raise NoiseFallbackError("/api/session 缺少 vm_id 或 endpoint_url")
+                    raise NoiseFallbackError("/api/session missing vm_id or endpoint_url")
 
                 if sj.get("vm_state") != "RUNNING" and sj.get("vm_state") != "DISABLED":
                     try:
@@ -799,13 +799,13 @@ class NoiseClient:
                 )
             except _http_request_errors() as exc:
                 if self.proxy:
-                    raise MuseProxyError(f"账号代理请求 /api/hatch/token 失败 ({type(exc).__name__})；未回退直连") from None
-                raise NoiseFallbackError(f"/api/hatch/token 网络请求失败 ({type(exc).__name__})") from None
+                    raise MuseProxyError(f"Proxy request to /api/hatch/token failed ({type(exc).__name__})") from None
+                raise NoiseFallbackError(f"Network request to /api/hatch/token failed ({type(exc).__name__})") from None
 
             if self.proxy and rt.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+                raise MuseProxyError("Proxy auth failed (HTTP 407)")
             if rt.status_code == 401:
-                raise MuseAuthError("会话认证失败 (/api/hatch/token HTTP 401)")
+                raise MuseAuthError("Session expired (/api/hatch/token HTTP 401)")
             if rt.status_code != 200:
                 raise NoiseFallbackError(f"/api/hatch/token HTTP {rt.status_code}: {rt.text[:200]}")
 
@@ -817,7 +817,7 @@ class NoiseClient:
             tj = rt.json()
             token = tj.get("token") or ""
             if not token:
-                raise NoiseFallbackError("/api/hatch/token 未返回有效 token")
+                raise NoiseFallbackError("/api/hatch/token returned no valid token")
             creds = {
                 "vm_id": vm_id,
                 "endpoint_url": endpoint_url,
@@ -872,8 +872,8 @@ class NoiseClient:
         except Exception as exc:
             self.close()
             if self.proxy and any(k in str(exc).lower() for k in ("proxy", "tunnel", "407", "timed out", "connection refused", "reset")):
-                raise MuseProxyError(f"经账号代理连接 Noise 网关失败 ({type(exc).__name__})；未回退直连") from None
-            raise NoiseFallbackError(f"Noise WebSocket 连接失败: {type(exc).__name__}: {str(exc)[:160]}") from None
+                raise MuseProxyError(f"Proxy request to Noise gateway failed ({type(exc).__name__})") from None
+            raise NoiseFallbackError(f"Noise WebSocket connection failed: {type(exc).__name__}: {str(exc)[:160]}") from None
 
         try:
             nx = NoiseXX()
@@ -886,7 +886,7 @@ class NoiseClient:
             self.send_cs, self.recv_cs = nx.split()
         except Exception as exc:
             self.close()
-            raise NoiseFallbackError(f"Noise 握手失败: {type(exc).__name__}: {str(exc)[:160]}") from None
+            raise NoiseFallbackError(f"Noise handshake failed: {type(exc).__name__}: {str(exc)[:160]}") from None
 
     def connect(self, reuse_pool: bool = True):
         ckey = self._cache_key()
@@ -1138,7 +1138,7 @@ class NoiseClient:
                 "path": rel_path, "data_base64": "", "overwrite": True, "append": False, "create_parent": True,
             }, timeout=timeout)
             if code != 200:
-                raise MuseGenerationError(f"上传参考素材失败 (HTTP {code}): {body[:160]!r}")
+                raise MuseGenerationError(f"Failed to upload reference file (HTTP {code}): {body[:160]!r}")
             return
         for idx, offset in enumerate(range(0, n, _FS_WRITE_CHUNK)):
             chunk = data[offset:offset + _FS_WRITE_CHUNK]
@@ -1150,7 +1150,7 @@ class NoiseClient:
                 "create_parent": True,
             }, timeout=timeout)
             if code != 200:
-                raise MuseGenerationError(f"上传参考素材失败 (HTTP {code}): {body[:160]!r}")
+                raise MuseGenerationError(f"Failed to upload reference file (HTTP {code}): {body[:160]!r}")
 
     def delete_file(self, rel_path: str):
         try:
@@ -1164,7 +1164,7 @@ class NoiseClient:
             MuseGenerationError, _MIB,
         )
         if len(refs) > MAX_REFERENCE_IMAGES:
-            raise MuseGenerationError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+            raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
         items: list[dict] = []
         upload_hashes: set[str] = set()
         uploaded_paths: list[str] = []
@@ -1174,14 +1174,14 @@ class NoiseClient:
                 continue
             b64, mime = self.engine._normalize_image(val)
             if not b64:
-                raise MuseGenerationError(f"第 {idx} 个参考素材读取失败")
+                raise MuseGenerationError(f"Failed to read reference file #{idx}")
             try:
                 raw = base64.b64decode(b64, validate=True)
             except (binascii.Error, ValueError):
-                raise MuseGenerationError(f"第 {idx} 个参考素材编码无效") from None
+                raise MuseGenerationError(f"Invalid encoding for reference file #{idx}") from None
             total_bytes += len(raw)
             if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
-                raise MuseGenerationError(f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB 限制")
+                raise MuseGenerationError(f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB limit")
             upload_hashes.add(hashlib.sha256(raw).hexdigest())
             ext = REFERENCE_MIME_EXT.get(mime, ".bin")
             fname = f"reference_{idx}{ext}"
@@ -1284,7 +1284,7 @@ class NoiseClient:
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 下载重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
             dl_code, dl_hdrs, byte_len, digest = dl_res
             if dl_code != 200 or byte_len <= 0:
                 os.unlink(tmp_path)
@@ -1298,7 +1298,7 @@ class NoiseClient:
             kind = "video" if ext in _VIDEO_EXTS else "image"
             if expect == "video" and kind != "video":
                 os.unlink(tmp_path)
-                raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})")
+                raise MuseGenerationError(f"Expected video output, got image ({ext})")
             name = f"{uuid.uuid4().hex}{ext}"
             dst = os.path.join(self.engine.cfg.media_dir, name)
             os.replace(tmp_path, dst)
@@ -1376,9 +1376,9 @@ class NoiseClient:
         try:
             items, upload_hashes, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
             if time.monotonic() >= deadline:
-                raise MuseGenerationError("任务准备超时，已停止发送")
+                raise MuseGenerationError("Preparation timed out before sending prompt")
             if stop_event is not None and stop_event.is_set():
-                raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                raise MuseGenerationError("Client disconnected, task stopped")
 
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
             if on_progress:
@@ -1410,7 +1410,7 @@ class NoiseClient:
                             self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
                         except Exception:
                             pass
-                        raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                        raise MuseGenerationError("Client disconnected, task stopped")
 
                     # Process any buffered NDJSON lines before reading next frame.
                     while "\n" in nd_buf:
@@ -1464,7 +1464,15 @@ class NoiseClient:
                             mid = str(pl.get("message_id") or "")
                             txt_piece = pl.get("text")
                             if mid and isinstance(txt_piece, str):
-                                msg_texts.setdefault(mid, []).append(txt_piece)
+                                chunks = msg_texts.setdefault(mid, [])
+                                chunks.append(txt_piece)
+                                acc_txt = "".join(chunks)
+                                if self.engine._streaming_quota_ready(acc_txt):
+                                    try:
+                                        self._send_req("POST", "/chat/cancel", json.dumps({"session_id": session_id}).encode("utf-8"))
+                                    except Exception:
+                                        pass
+                                    raise MuseQuotaExhaustedError(self.engine._summarize_model_error(acc_txt, kind="quota"))
                         elif evn == "delta.message_done":
                             mid = str(pl.get("message_id") or "")
                             full_txt = self._extract_done_text(pl) or "".join(msg_texts.get(mid, ())).strip()
@@ -1490,11 +1498,10 @@ class NoiseClient:
                                 if sub_sid is None:
                                     break
                                 if self.engine._media_quota_exhausted(full_txt):
-                                    clean = self.engine._clean_model_text(full_txt)
-                                    raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                                    raise MuseQuotaExhaustedError(self.engine._summarize_model_error(full_txt, kind="quota"))
                                 refusal = self.engine._media_refusal_text(full_txt, expect)
                                 if refusal:
-                                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                                    raise MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal"))
                                 if (expect == "video" and builtin_sent < 2
                                         and _BUILTIN_PROMPT_RE.search(full_txt)
                                         and not self.engine._media_quota_exhausted(full_txt)):
@@ -1540,16 +1547,14 @@ class NoiseClient:
                                 except Exception:
                                     pass
                             if self._is_daemon_turn_idle():
-                                clean = self.engine._clean_model_text(last_asst_txt)
                                 if self.engine._media_quota_exhausted(last_asst_txt):
-                                    raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                                    raise MuseQuotaExhaustedError(self.engine._summarize_model_error(last_asst_txt, kind="quota"))
                                 if self.engine._media_service_busy(last_asst_txt):
-                                    raise MuseServiceBusyError(
-                                        f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                                    raise MuseServiceBusyError(self.engine._summarize_model_error(last_asst_txt, kind="busy"))
                                 refusal = self.engine._media_refusal_text(last_asst_txt, expect)
                                 if refusal:
-                                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
-                                raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
+                                    raise MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal"))
+                                raise MuseGenerationError(self.engine._summarize_model_error(last_asst_txt, kind="text_only"))
                             break
 
                     if task_done_at is not None and (time.monotonic() - task_done_at) >= 6.0:
@@ -1578,11 +1583,11 @@ class NoiseClient:
                         sub_sid = None
                         self.close()
                         if self._sleep_cancelable(1.0, stop_event):
-                            raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                            raise MuseGenerationError("Client disconnected, task stopped")
                         try:
                             self.connect(reuse_pool=False)
                         except NoiseFallbackError as reconn_exc:
-                            raise MuseGenerationError(f"Noise 重连失败: {reconn_exc}") from None
+                            raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                         break
 
                     if ev["stream_id"] != sub_sid:
@@ -1616,7 +1621,7 @@ class NoiseClient:
                         self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
                     except Exception:
                         pass
-                    raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                    raise MuseGenerationError("Client disconnected, task stopped")
 
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1629,15 +1634,15 @@ class NoiseClient:
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                     reconnects += 1
                     if reconnects > 3 or time.monotonic() >= deadline:
-                        raise MuseGenerationError(f"Noise 轮询断连 ({type(exc).__name__}): {str(exc)[:140]}") from None
+                        raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
                     log.warning("Noise 轮询中断，第 %d 次重连并恢复会话 %s", reconnects, session_id[:8])
                     self.close()
                     if self._sleep_cancelable(1.5, stop_event):
-                        raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                        raise MuseGenerationError("Client disconnected, task stopped")
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                     continue
                 elapsed = time.monotonic() - t_sent
                 if not progress_60 and on_progress and elapsed >= (30.0 if expect == "video" else 12.0):
@@ -1648,7 +1653,7 @@ class NoiseClient:
                         pass
                 if h_code == 404:
                     if elapsed > 30.0:
-                        raise MuseGenerationError("Muse 未建立生成会话 (history 404)")
+                        raise MuseGenerationError("Muse did not create generation session (404)")
                     continue
                 if h_code != 200:
                     continue
@@ -1711,31 +1716,28 @@ class NoiseClient:
                 if self.engine._media_quota_exhausted(cur_txt):
                     quota_stable += 1
                     if quota_stable >= 2 and elapsed > 4.0:
-                        clean = self.engine._clean_model_text(cur_txt)
-                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                        raise MuseQuotaExhaustedError(self.engine._summarize_model_error(cur_txt, kind="quota"))
                     continue
 
                 refusal = self.engine._media_refusal_text(cur_txt, expect)
                 if refusal:
                     refusal_stable += 1
                     if refusal_stable >= 3 and elapsed > 6.0:
-                        raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                        raise MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal"))
                     continue
 
                 if not self.engine._media_status_pending(cur_txt):
                     if txt_stable >= 6 and elapsed > 8.0 and self._is_daemon_turn_idle():
-                        clean = self.engine._clean_model_text(cur_txt)
                         if self.engine._media_quota_exhausted(cur_txt):
-                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                            raise MuseQuotaExhaustedError(self.engine._summarize_model_error(cur_txt, kind="quota"))
                         if self.engine._media_service_busy(cur_txt):
-                            raise MuseServiceBusyError(
-                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                            raise MuseServiceBusyError(self.engine._summarize_model_error(cur_txt, kind="busy"))
                         refusal = self.engine._media_refusal_text(cur_txt, expect)
                         if refusal:
-                            raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
-                        raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
+                            raise MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal"))
+                        raise MuseGenerationError(self.engine._summarize_model_error(cur_txt, kind="text_only"))
 
-            raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+            raise MuseGenerationError("Generation timed out with no output media")
         finally:
             if sub_sid is not None:
                 self._send_reset(sub_sid)
@@ -1866,7 +1868,7 @@ class NoiseClient:
                         try:
                             self.connect(reuse_pool=False)
                         except NoiseFallbackError as reconn_exc:
-                            raise MuseGenerationError(f"Noise 对话重连失败: {reconn_exc}") from None
+                            raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                         break
 
                     if ev["stream_id"] != sub_sid:
@@ -1908,14 +1910,14 @@ class NoiseClient:
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                     reconnects += 1
                     if reconnects > 2 or time.monotonic() >= deadline:
-                        raise MuseGenerationError(f"Noise 对话轮询断连 ({type(exc).__name__})") from None
+                        raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
                     self.close()
                     if self._sleep_cancelable(1.0, stop_event):
                         return
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 对话重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                     continue
                 if h_code != 200:
                     continue
@@ -1947,7 +1949,7 @@ class NoiseClient:
                         can_reuse = True
                         return
             if not sent:
-                raise MuseGenerationError("等待助手回复超时")
+                raise MuseGenerationError("Timed out waiting for Muse reply")
         finally:
             if sub_sid is not None:
                 self._send_reset(sub_sid)

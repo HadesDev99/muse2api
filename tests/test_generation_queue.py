@@ -73,7 +73,7 @@ class GenerationQueueTests(unittest.TestCase):
 
     def test_queue_failure_never_generates(self):
         with patch.object(app.GEN_LOCK,'acquire',return_value=False),patch.object(app.engine,'generate') as generate:
-            with self.assertRaisesRegex(app.MuseGenerationError,'排队时限'):app._run_generation('x','video',1)
+            with self.assertRaisesRegex(app.MuseGenerationError,'Queue timeout'):app._run_generation('x','video',1)
         generate.assert_not_called()
 
     def test_failed_job_keeps_account_and_durations(self):

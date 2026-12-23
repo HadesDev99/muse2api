@@ -178,20 +178,112 @@ class ProxyPoolManagerTests(unittest.TestCase):
         with patch.object(self.mgr, "start_entry"):
             entry = self.mgr.add_wireguard(_sample_wg_conf(_make_key(25)), name="wg-heal")
 
-        ok_resp = MagicMock(status_code=200, content=b'{"ip":"203.0.113.10","country":"US"}')
-        ok_resp.json.return_value = {"ip": "203.0.113.10", "country": "US"}
+        ok_ip = MagicMock(status_code=200, content=b'{"ip":"203.0.113.10","country":"US"}')
+        ok_ip.json.return_value = {"ip": "203.0.113.10", "country": "US"}
+        ok_cf = MagicMock(status_code=200, text="fl=1\nloc=US\n")
+        ok_muse = MagicMock(status_code=200, text="<html>muse</html>")
 
         with (
             patch.object(self.mgr, "is_running", return_value=True),
             patch.object(self.mgr, "restart_entry") as restart_mock,
-            patch("proxy_pool.requests.Session.get", side_effect=[TimeoutError("read timeout"), ok_resp]),
+            patch("proxy_pool.requests.Session.get", side_effect=[TimeoutError("read timeout"), ok_ip, ok_cf, ok_muse]),
             patch("proxy_pool.time.sleep"),
         ):
             res = self.mgr.test_entry(entry["id"])
 
         restart_mock.assert_called_once_with(entry["id"])
         self.assertTrue(res["status"]["ok"])
+        self.assertTrue(res["status"]["quality_ok"])
         self.assertEqual(res["status"]["exit_ip"], "203.0.113.10")
+        self.assertTrue(res["status"]["muse_reachable"])
+
+    def test_quality_checks_auto_disable_bad_region_cf_mismatch_and_muse_gate(self):
+        self.mgr.add_http_or_socks("http://10.0.0.11:8080", name="bad-vn")
+        self.mgr.add_http_or_socks("http://10.0.0.12:8080", name="bad-cf")
+        self.mgr.add_http_or_socks("http://10.0.0.13:8080", name="bad-muse")
+        self.mgr.add_http_or_socks("http://10.0.0.14:8080", name="bad-geo")
+        self.mgr.add_http_or_socks("http://10.0.0.15:8080", name="good-us")
+        e_vn, e_cf, e_muse, e_geo, e_ok = self.mgr.entries
+
+        # 1. Unsupported country (VN) auto-disables without even needing CF/muse
+        vn_ip = MagicMock(status_code=200, content=b'{"ip":"14.1.1.1","country":"VN"}')
+        vn_ip.json.return_value = {"ip": "14.1.1.1", "country": "VN"}
+        with patch("proxy_pool.requests.Session.get", return_value=vn_ip):
+            r_vn = self.mgr.test_entry(e_vn["id"])
+        self.assertFalse(r_vn["enabled"])
+        self.assertFalse(r_vn["status"]["ok"])
+        self.assertEqual(r_vn["status"]["quality_code"], "unsupported_region")
+        self.assertTrue(r_vn["status"]["auto_disabled"])
+
+        # 2. Cloudflare edge geo mismatch (ipinfo says US, CF says RU)
+        us_ip = MagicMock(status_code=200, content=b'{"ip":"72.1.1.1","country":"US"}')
+        us_ip.json.return_value = {"ip": "72.1.1.1", "country": "US"}
+        ru_cf = MagicMock(status_code=200, text="loc=RU\n")
+        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, ru_cf]):
+            r_cf = self.mgr.test_entry(e_cf["id"])
+        self.assertFalse(r_cf["enabled"])
+        self.assertEqual(r_cf["status"]["quality_code"], "geo_mismatch")
+
+        # 3. muse.ai HTTP 403
+        us_cf = MagicMock(status_code=200, text="loc=US\n")
+        muse_403 = MagicMock(status_code=403, text="Forbidden")
+        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_403]):
+            r_muse = self.mgr.test_entry(e_muse["id"])
+        self.assertFalse(r_muse["enabled"])
+        self.assertEqual(r_muse["status"]["quality_code"], "muse_blocked")
+
+        # 4. Meta /access reports isGeoGated: true
+        muse_200 = MagicMock(status_code=200, text="ok")
+        access_gated = MagicMock(status_code=200, text='{"isGeoGated":true}')
+        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200, access_gated]):
+            r_geo = self.mgr.test_entry(e_geo["id"], access_probe_cookies={"hatch_sess": "probe"})
+        self.assertFalse(r_geo["enabled"])
+        self.assertEqual(r_geo["status"]["quality_code"], "muse_geo_blocked")
+        self.assertFalse(r_geo["status"]["muse_geo_ok"])
+
+        # 5. Clean US passes all checks and is the only candidate pick_proxy returns
+        access_ok = MagicMock(status_code=307, headers={"Location": "https://muse.ai/access/verification"})
+        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200, access_ok]):
+            r_ok = self.mgr.test_entry(e_ok["id"], access_probe_cookies={"hatch_sess": "probe"})
+        self.assertTrue(r_ok["enabled"])
+        self.assertTrue(r_ok["status"]["ok"])
+        self.assertTrue(r_ok["status"]["muse_geo_ok"])
+
+        picked = self.mgr.pick_proxy([], allow_sharing=True)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["id"], e_ok["id"])
+        # Excluding the only clean proxy must return None (never fall back to bad proxies)
+        self.assertIsNone(self.mgr.pick_proxy([], allow_sharing=True, exclude_servers={e_ok["server"]}))
+
+        # 6. Unknown country (e.g. ipinfo 429 -> ipify without country + CF trace failed) must fail
+        self.mgr.add_http_or_socks("http://10.0.0.16:8080", name="unknown-cc")
+        e_unk = self.mgr.entries[-1]
+        ip_429 = MagicMock(status_code=429, content=b"rate limited")
+        ipify_ok = MagicMock(status_code=200, content=b'{"ip":"198.51.100.77"}')
+        ipify_ok.json.return_value = {"ip": "198.51.100.77"}
+        with patch("proxy_pool.requests.Session.get", side_effect=[ip_429, ipify_ok, TimeoutError("cf down")]):
+            r_unk = self.mgr.test_entry(e_unk["id"])
+        self.assertFalse(r_unk["enabled"])
+        self.assertEqual(r_unk["status"]["quality_code"], "country_unknown")
+
+    def test_entry_probe_does_not_overwrite_concurrent_mark_bad(self):
+        e = self.mgr.add_http_or_socks("http://10.0.0.17:8080", name="race-node")
+        us_ip = MagicMock(status_code=200, content=b'{"ip":"72.1.1.2","country":"US"}')
+        us_ip.json.return_value = {"ip": "72.1.1.2", "country": "US"}
+        us_cf = MagicMock(status_code=200, text="loc=US\n")
+        muse_200 = MagicMock(status_code=200, text="ok")
+
+        def _probe_with_concurrent_quarantine(*args, **kwargs):
+            # Simulate a 2nd-strike mark_bad disabling this proxy while our probe is in flight.
+            self.mgr.mark_bad(e["id"], "Proxy IP blocked by Muse region check", disable=True)
+            return {"ok": True, "reachable": True, "quality_ok": True, "country": "US", "error": ""}
+
+        with patch.object(self.mgr, "_probe_proxy", side_effect=_probe_with_concurrent_quarantine):
+            res = self.mgr.test_entry(e["id"])
+
+        self.assertFalse(res["enabled"])
+        self.assertFalse(res["status"]["ok"])
+        self.assertEqual(res["status"]["quality_code"], "muse_geo_blocked")
 
 
 class ProxyPoolRouteTests(unittest.TestCase):
@@ -225,7 +317,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
             # Add HTTP proxy
             r_add = await self.client.post(
                 "/admin/proxies",
-                json_data={"name": "jp-http", "server": "http://u1:p1@198.51.100.10:3128"},
+                json_data={"name": "jp-http", "server": "http://u1:p1@198.51.100.10:3128", "verify": False},
             )
             self.assertEqual(r_add.status_code, 200)
             px = r_add.json()["proxy"]
@@ -237,7 +329,10 @@ class ProxyPoolRouteTests(unittest.TestCase):
             with patch.object(app.proxy_pool, "start_entry"):
                 r_wg = await self.client.post(
                     "/admin/proxies/wireguard",
-                    json_data={"items": [{"name": "wg-us-1", "config": _sample_wg_conf(_make_key(42))}]},
+                    json_data={
+                        "items": [{"name": "wg-us-1", "config": _sample_wg_conf(_make_key(42))}],
+                        "verify": False,
+                    },
                 )
             self.assertEqual(r_wg.status_code, 200)
             self.assertEqual(r_wg.json()["added_count"], 1)
@@ -287,6 +382,175 @@ class ProxyPoolRouteTests(unittest.TestCase):
             self.assertEqual(app.store.accounts[0]["proxy"]["server"], "http://198.51.100.10:3128")
 
         asyncio.run(_run())
+
+    def test_bad_proxy_quarantines_migrates_or_disables_and_blocks_binding(self):
+        async def _run():
+            # Add two proxies: bad-proxy (bound to acc_1) and good-proxy (healthy US fallback)
+            r1 = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "bad-node", "server": "http://198.51.100.21:3128", "verify": False},
+            )
+            r2 = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "good-node", "server": "http://198.51.100.22:3128", "verify": False},
+            )
+            bad_px = r1.json()["proxy"]
+            good_px = r2.json()["proxy"]
+            app.proxy_pool.get_entry(good_px["id"])["status"] = {
+                "ok": True,
+                "quality_ok": True,
+                "country": "US",
+                "latency_ms": 50,
+            }
+            app.store.accounts[0]["proxy"] = {"server": bad_px["server"]}
+
+            # Test bad_px -> VN country -> auto-disabled & acc_1 migrated to good_px
+            vn_resp = MagicMock(status_code=200, content=b'{"ip":"14.1.2.3","country":"VN"}')
+            vn_resp.json.return_value = {"ip": "14.1.2.3", "country": "VN"}
+            with patch("proxy_pool.requests.Session.get", return_value=vn_resp):
+                rt = await self.client.post(f"/admin/proxies/{bad_px['id']}/test")
+            self.assertEqual(rt.status_code, 200)
+            body = rt.json()
+            self.assertFalse(body["ok"])
+            self.assertFalse(body["proxy"]["enabled"])
+            self.assertEqual(len(body["migrated_accounts"]), 1)
+            self.assertEqual(app.store.accounts[0]["proxy"]["server"], good_px["server"])
+
+            # Binding an account to the auto-disabled bad proxy must return 400 (via pool ID or raw server URL)
+            r_bad_bind = await self.client.patch(
+                "/admin/accounts/acc_1",
+                json_data={"proxy_pool_id": bad_px["id"]},
+            )
+            self.assertEqual(r_bad_bind.status_code, 400)
+            self.assertIn("IP quality", r_bad_bind.json()["detail"])
+
+            r_bad_raw = await self.client.patch(
+                "/admin/accounts/acc_1",
+                json_data={"proxy": {"server": bad_px["server"]}},
+            )
+            self.assertEqual(r_bad_raw.status_code, 400)
+            self.assertIn("IP quality", r_bad_raw.json()["detail"])
+
+            # Re-enabling bad_px via PATCH triggers automatic IP re-test and re-disables if still VN
+            with patch("proxy_pool.requests.Session.get", return_value=vn_resp):
+                r_re = await self.client.patch(
+                    f"/admin/proxies/{bad_px['id']}",
+                    json_data={"enabled": True},
+                )
+            self.assertEqual(r_re.status_code, 200)
+            self.assertFalse(r_re.json()["proxy"]["enabled"])
+            self.assertEqual(r_re.json()["auto_disabled_count"], 1)
+
+            # Now fail the last healthy proxy too -> no fallback -> acc_1 disabled instead of direct IP leak
+            with patch("proxy_pool.requests.Session.get", return_value=vn_resp):
+                rt2 = await self.client.post(f"/admin/proxies/{good_px['id']}/test")
+            self.assertEqual(rt2.status_code, 200)
+            body2 = rt2.json()
+            self.assertEqual(len(body2["disabled_accounts"]), 1)
+            self.assertFalse(app.store.accounts[0]["enabled"])
+            self.assertEqual(app.store.accounts[0]["proxy"]["server"], good_px["server"])
+
+        asyncio.run(_run())
+
+    def test_add_proxy_verifies_ip_quality_and_auto_disables_bad_on_import(self):
+        async def _run():
+            vn_resp = MagicMock(status_code=200, content=b'{"ip":"14.1.2.3","country":"VN"}')
+            vn_resp.json.return_value = {"ip": "14.1.2.3", "country": "VN"}
+            with patch("proxy_pool.requests.Session.get", return_value=vn_resp):
+                r_bad = await self.client.post(
+                    "/admin/proxies",
+                    json_data={"name": "bad-on-add", "server": "http://198.51.100.40:3128"},
+                )
+            self.assertEqual(r_bad.status_code, 200)
+            b = r_bad.json()
+            self.assertEqual(b["tested_count"], 1)
+            self.assertEqual(b["ok_count"], 0)
+            self.assertEqual(b["auto_disabled_count"], 1)
+            self.assertFalse(b["proxy"]["enabled"])
+            self.assertTrue(b["proxy"]["status"]["auto_disabled"])
+
+            us_ip = MagicMock(status_code=200, content=b'{"ip":"72.14.148.28","country":"US"}')
+            us_ip.json.return_value = {"ip": "72.14.148.28", "country": "US"}
+            us_cf = MagicMock(status_code=200, text="loc=US\n")
+            muse_200 = MagicMock(status_code=200, text="ok")
+            with (
+                patch.object(app.proxy_pool, "start_entry"),
+                patch.object(app.proxy_pool, "is_running", return_value=True),
+                patch("proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]),
+            ):
+                r_wg = await self.client.post(
+                    "/admin/proxies/wireguard",
+                    json_data={"items": [{"name": "wg-good", "config": _sample_wg_conf(_make_key(55))}]},
+                )
+            self.assertEqual(r_wg.status_code, 200)
+            w = r_wg.json()
+            self.assertEqual(w["tested_count"], 1)
+            self.assertEqual(w["ok_count"], 1)
+            self.assertEqual(w["auto_disabled_count"], 0)
+            self.assertTrue(w["added"][0]["enabled"])
+            self.assertTrue(w["added"][0]["status"]["ok"])
+
+        asyncio.run(_run())
+
+    def test_reconcile_all_disabled_proxies_rescues_previously_busy_account_and_probe_cookie_skips_active_vm(self):
+        # Active disabled account WITH hatch_vml must NEVER be picked as /access probe cookie;
+        # only a VM-less disabled account (no hatch_vml) qualifies.
+        app.store.accounts = [
+            {
+                "id": "acc_paused_active",
+                "label": "paused-active",
+                "enabled": False,
+                "cookies": {"hatch_sess": "active-secret", "hatch_vml": "live-vm"},
+                "proxy": {},
+            },
+            {
+                "id": "acc_unactivated",
+                "label": "unactivated",
+                "enabled": False,
+                "cookies": {"hatch_sess": "probe-only"},
+                "proxy": {},
+            },
+            {
+                "id": "acc_busy",
+                "label": "busy-1",
+                "enabled": True,
+                "cookies": {"hatch_sess": "s3", "hatch_vml": "v3"},
+                "proxy": {"server": "http://198.51.100.50:3128"},
+            },
+        ]
+        probe = app._pick_access_probe_cookies()
+        self.assertEqual(probe, {"hatch_sess": "probe-only"})
+
+        # Quarantine bad proxy while acc_busy is busy -> skipped, then rescued once idle via _reconcile_all_disabled_proxies
+        app.proxy_pool.entries = [
+            {
+                "id": "px_dead",
+                "name": "dead-1",
+                "kind": "http",
+                "server": "http://198.51.100.50:3128",
+                "enabled": False,
+                "status": {"ok": False, "quality_ok": False, "auto_disabled": True},
+            },
+            {
+                "id": "px_clean",
+                "name": "clean-1",
+                "kind": "http",
+                "server": "http://198.51.100.51:3128",
+                "enabled": True,
+                "status": {"ok": True, "quality_ok": True, "country": "US", "latency_ms": 40},
+            },
+        ]
+        app.ACCOUNT_POOL.busy_accounts.add("acc_busy")
+        try:
+            r1 = app._reconcile_disabled_proxies(["px_dead"])
+            self.assertEqual(r1["skipped_busy"], ["acc_busy"])
+            self.assertEqual(app.store.get_account("acc_busy")["proxy"]["server"], "http://198.51.100.50:3128")
+        finally:
+            app.ACCOUNT_POOL.busy_accounts.discard("acc_busy")
+
+        r2 = app._reconcile_all_disabled_proxies()
+        self.assertEqual(len(r2["migrated_accounts"]), 1)
+        self.assertEqual(app.store.get_account("acc_busy")["proxy"]["server"], "http://198.51.100.51:3128")
 
 
 if __name__ == "__main__":

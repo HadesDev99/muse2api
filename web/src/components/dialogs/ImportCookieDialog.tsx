@@ -13,11 +13,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
-import type { TextKey } from "@/lib/i18n"
+import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import type { Lang } from "@/lib/types"
 
 interface ImportCookieDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onImported: () => Promise<void> | void
@@ -26,6 +28,7 @@ interface ImportCookieDialogProps {
 export function ImportCookieDialog({
   open,
   onOpenChange,
+  lang,
   api,
   tr,
   onImported,
@@ -50,7 +53,7 @@ export function ImportCookieDialog({
         method: "POST",
         body,
       })
-      if (r.warning) toast.warning(r.warning)
+      if (r.warning) toast.warning(translateServerMessage(r.warning, lang))
       else toast.success(tr("toast_imported_count", { n: r.count || 1 }))
       setRaw("")
       setLabel("")

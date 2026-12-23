@@ -739,7 +739,6 @@ export function App() {
                 <SelectContent>
                   <SelectItem value="vi">VI</SelectItem>
                   <SelectItem value="en">EN</SelectItem>
-                  <SelectItem value="zh">ZH</SelectItem>
                 </SelectContent>
               </Select>
 
@@ -883,6 +882,7 @@ export function App() {
             <div className={activeTab === "play" ? "" : "hidden"}>
               <PlaygroundTab
                 api={api}
+                lang={lang}
                 media={media}
                 tr={tr}
                 onRefreshMedia={loadMedia}
@@ -937,6 +937,7 @@ export function App() {
         <ImportCookieDialog
           open={importCookieOpen}
           onOpenChange={setImportCookieOpen}
+          lang={lang}
           api={api}
           tr={tr}
           onImported={loadPool}
@@ -1001,6 +1002,7 @@ export function App() {
           open={addProxyOpen}
           wireproxyAvailable={wireproxyAvailable}
           portRange={portRange}
+          lang={lang}
           api={api}
           tr={tr}
           onOpenChange={setAddProxyOpen}

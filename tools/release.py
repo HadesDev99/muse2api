@@ -26,6 +26,7 @@ DEFAULT_SIGNING_KEY = Path.home() / ".config" / "muse2api" / "tauri-updater.key"
 MAC_TARGET = "aarch64-apple-darwin"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 FORBIDDEN_PUNCT_RE = re.compile(r"[\u00b7\u2014\u2013]| - ")
+CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
 VERSION_JSON = ROOT / "version.json"
 WEB_PKG_JSON = ROOT / "web" / "package.json"
@@ -50,6 +51,7 @@ RELEASE_PYTHON_TESTS = (
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",
+    "test_reset_vm.py",
     "test_admin_password_auth.py",
     "test_auto_import.py",
     "test_release_tooling.py",
@@ -142,6 +144,9 @@ def check_version_highlights(version: str, root: Path = ROOT) -> None:
             raise SystemExit(f"version.json {key}[0] must start with '{version}', got: {first[:40]}")
         if FORBIDDEN_PUNCT_RE.search(first):
             raise SystemExit(f"version.json {key}[0] contains forbidden middot or dash punctuation")
+        for item in items:
+            if CJK_RE.search(str(item)):
+                raise SystemExit(f"version.json {key} must not contain Chinese characters")
 
 
 def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -> None:

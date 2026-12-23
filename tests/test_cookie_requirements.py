@@ -24,7 +24,7 @@ assert "hatch_gw" not in engine
 admin = (ROOT / "admin.html").read_text(encoding="utf-8")
 assert "muse.ai 的 4 条核心 cookie" not in admin
 assert "muse.ai's 4 core cookies" not in admin
-assert "缺少时不阻止导入" in admin
+assert "không chặn nhập" in admin
 assert "Required cookies:" in admin
 assert "does not block import" in admin
 print("PASS: server requires only hatch_sess; hatch_vml is optional")

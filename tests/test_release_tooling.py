@@ -50,9 +50,9 @@ def main() -> None:
         else:
             raise AssertionError("Expected SystemExit when highlights are stale")
 
-        # 3. Forbidden punctuation in highlights is caught.
+        # 3. Forbidden punctuation and Chinese characters in highlights are caught.
         v_data = json.loads((tmp / "version.json").read_text(encoding="utf-8"))
-        v_data["highlights"] = ["2.0.3：ok"]
+        v_data["highlights"] = ["2.0.3: ok"]
         v_data["highlights_en"] = ["2.0.3: ok"]
         v_data["highlights_vi"] = ["2.0.3: bad \u2014 dash"]
         (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
@@ -63,7 +63,17 @@ def main() -> None:
         else:
             raise AssertionError("Expected SystemExit on forbidden punctuation")
 
+        v_data["highlights"] = ["2.0.3: 包含中文"]
         v_data["highlights_vi"] = ["2.0.3: ok"]
+        (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
+        try:
+            release.check_version_highlights("2.0.3", root=tmp)
+        except SystemExit as exc:
+            assert "Chinese" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on Chinese highlight")
+
+        v_data["highlights"] = ["2.0.3: ok"]
         (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
         release.check_version_highlights("2.0.3", root=tmp)
 

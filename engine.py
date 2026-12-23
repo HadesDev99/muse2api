@@ -256,6 +256,17 @@ class MuseQuotaExhaustedError(MuseGenerationError):
     """This account's rolling 24h video/media quota is exhausted; cool it down and fail over."""
 
 
+class MuseVmResetBlockedError(MuseGenerationError):
+    """VM reset was blocked by a safety gate (age verification, CVM, or Muse refusal)."""
+
+    def __init__(self, message: str, cookies: dict | None = None,
+                 cookies_exp: dict | None = None, *, vm_deleted: bool = False):
+        super().__init__(message)
+        self.cookies = cookies or {}
+        self.cookies_exp = cookies_exp or {}
+        self.vm_deleted = bool(vm_deleted)
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 
@@ -295,7 +306,7 @@ def _open_public_ref_image(url: str):
     for _ in range(11):
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise RefImageSafetyError("参考图重定向仅允许有效的 http(s) URL")
+            raise RefImageSafetyError("Reference redirect must use a valid http(s) URL")
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
         checked = []
@@ -305,11 +316,11 @@ def _open_public_ref_image(url: str):
                 ip = ip.ipv4_mapped
             if not ip.is_global:
                 raise RefImageSafetyError(
-                    "参考图地址被拒绝：仅允许公网地址；如确需私网抓取，请显式设置 "
-                    "MUSE2API_REF_IMAGE_PRIVATE_FETCH=1")
+                    "Reference URL rejected: only public addresses are allowed; "
+                    "set MUSE2API_REF_IMAGE_PRIVATE_FETCH=1 to allow private fetches")
             checked.append(str(ip))
         if not checked:
-            raise urllib.error.URLError("参考图域名未解析到地址")
+            raise urllib.error.URLError("Reference image hostname did not resolve")
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRefImageRedirect(),
             _RefImageHTTPHandler(checked[0]))
@@ -322,7 +333,7 @@ def _open_public_ref_image(url: str):
                 raise
             exc.close()
             url = urllib.parse.urljoin(url, location)
-    raise urllib.error.URLError("参考图重定向次数过多")
+    raise urllib.error.URLError("Too many reference image redirects")
 
 
 def _parse_set_cookie_headers(resp) -> list[tuple[str, str, int | None]]:
@@ -611,7 +622,7 @@ class MuseEngine:
                     last = exc
                     time.sleep(1)
             self._reap_proc()
-            raise MuseGenerationError(f"Chromium 启动失败: {last}")
+            raise MuseGenerationError(f"Failed to start Chromium: {last}")
 
     def _reap_proc(self, terminate_timeout: float = 10, kill_timeout: float = 5):
         proc = self.proc
@@ -732,7 +743,7 @@ class MuseEngine:
         """Create an isolated account context; never fall back to shared cookies."""
         if not self.browser:
             error = MuseProxyError if proxy else MuseGenerationError
-            raise error("浏览器未连接，无法创建独立账号会话；未回退共享标签页")
+            raise error("Browser disconnected, cannot create isolated account session")
         page = None
         try:
             if proxy:
@@ -757,7 +768,7 @@ class MuseEngine:
                 res = self.browser.send("Target.createBrowserContext")
             ctx_id = res.get("result", {}).get("browserContextId")
             if not ctx_id:
-                raise MuseGenerationError("Chromium 未返回独立上下文 ID")
+                raise MuseGenerationError("Chromium did not return an isolated context ID")
             self.current_context_id = ctx_id
             with self._contexts_lock:
                 self._active_contexts.add(ctx_id)
@@ -766,7 +777,7 @@ class MuseEngine:
             })
             target_id = t_res.get("result", {}).get("targetId")
             if not target_id:
-                raise MuseGenerationError("Chromium 未返回独立页面 ID")
+                raise MuseGenerationError("Chromium did not return an isolated target ID")
             ws_url = f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target_id}"
             page = CDP(ws_url, timeout=180)
             page.send("Network.enable")
@@ -785,7 +796,7 @@ class MuseEngine:
                     pass
             self._close_page()
             error = MuseProxyError if proxy else MuseGenerationError
-            raise error("无法创建该账号的独立浏览器会话；未回退共享标签页或直连") from None
+            raise error("Failed to create isolated browser session for account") from None
 
     @staticmethod
     def _harvest_response_cookies(resp, cur_cookies: dict, cur_exp: dict,
@@ -873,7 +884,7 @@ class MuseEngine:
 
         base_cookies, base_exp = clean_auth_cookies(cookies, expires)
         if not base_cookies.get(ONE_TAP_COOKIE):
-            raise MuseAuthError("账号缺少 __Host-hatch_one_tap 免密凭据，无法自动免密续签")
+            raise MuseAuthError("Missing One-Tap cookie for 30-day auto renewal")
 
         # 构造未登录态握手 Cookie 罐（剥离旧 hatch_sess / hatch_vml，保留 __Host-hatch_one_tap / device / datr）
         flow_jar = {k: v for k, v in base_cookies.items() if k not in ("hatch_sess", "hatch_vml")}
@@ -908,34 +919,34 @@ class MuseEngine:
             except _http_request_errors() as exc:
                 if proxy:
                     raise MuseProxyError(
-                        f"账号代理请求 One-Tap /{endpoint} 失败 ({type(exc).__name__})；未回退直连") from None
+                        f"Proxy request to One-Tap /{endpoint} failed ({type(exc).__name__})") from None
                 raise MuseGenerationError(
-                    f"One-Tap /{endpoint} 网络请求失败 ({type(exc).__name__})") from None
+                    f"Network request to One-Tap /{endpoint} failed ({type(exc).__name__})") from None
             if proxy and resp.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)，One-Tap 免密续签中止")
+                raise MuseProxyError("Proxy auth failed (HTTP 407), One-Tap renewal stopped")
             MuseEngine._harvest_response_cookies(resp, flow_jar, flow_exp)
             return resp
 
         r_restart = _post_native("restart", {})
         if r_restart.status_code not in (200, 201):
-            raise MuseGenerationError(f"One-Tap /restart 返回 HTTP {r_restart.status_code}")
+            raise MuseGenerationError(f"One-Tap /restart returned HTTP {r_restart.status_code}")
         try:
             j_restart = r_restart.json()
         except ValueError:
-            raise MuseGenerationError("One-Tap /restart 返回非 JSON") from None
+            raise MuseGenerationError("One-Tap /restart returned non-JSON") from None
         csrf = j_restart.get("csrf_token") if isinstance(j_restart, dict) else None
         if not isinstance(csrf, str) or not csrf:
-            raise MuseGenerationError("One-Tap /restart 未返回有效 csrf_token")
+            raise MuseGenerationError("One-Tap /restart returned no csrf_token")
 
         saved_accounts = j_restart.get("saved_accounts") if isinstance(j_restart, dict) else None
         if not isinstance(saved_accounts, list) or not saved_accounts:
             r_saved = _post_native("saved-accounts", {}, csrf_token=csrf)
             if r_saved.status_code != 200:
-                raise MuseGenerationError(f"One-Tap /saved-accounts 返回 HTTP {r_saved.status_code}")
+                raise MuseGenerationError(f"One-Tap /saved-accounts returned HTTP {r_saved.status_code}")
             try:
                 j_saved = r_saved.json()
             except ValueError:
-                raise MuseGenerationError("One-Tap /saved-accounts 返回非 JSON") from None
+                raise MuseGenerationError("One-Tap /saved-accounts returned non-JSON") from None
             saved_accounts = j_saved.get("saved_accounts") if isinstance(j_saved, dict) else None
 
         candidate = next(
@@ -947,7 +958,7 @@ class MuseEngine:
             None,
         )
         if not candidate:
-            raise MuseAuthError("One-Tap 免密卡片不可用或已失效，请在官网重新登录一次")
+            raise MuseAuthError("One-Tap credential expired, sign in on muse.ai")
 
         r_login = _post_native(
             "one-tap-login",
@@ -956,7 +967,7 @@ class MuseEngine:
             timeout=20,
         )
         if r_login.status_code not in (200, 201, 302, 303):
-            raise MuseAuthError(f"One-Tap 免密续签被拒 (HTTP {r_login.status_code})")
+            raise MuseAuthError(f"One-Tap renewal rejected (HTTP {r_login.status_code})")
         if r_login.status_code in (200, 201):
             try:
                 j_login = r_login.json()
@@ -964,14 +975,14 @@ class MuseEngine:
                 j_login = {}
             if isinstance(j_login, dict):
                 if j_login.get("one_tap") == "unavailable":
-                    raise MuseAuthError(f"One-Tap 免密续签不可用 ({j_login.get('reason') or 'unavailable'})")
+                    raise MuseAuthError(f"One-Tap renewal unavailable ({j_login.get('reason') or 'unavailable'})")
                 if j_login.get("registration_state") == "two_factor_required":
-                    raise MuseAuthError("One-Tap 免密续签需二次验证 (2FA)")
+                    raise MuseAuthError("One-Tap renewal requires 2FA")
                 if j_login.get("reactivation_required") is True:
-                    raise MuseAuthError("账号需在官网确认重新激活 (reactivation_required)")
+                    raise MuseAuthError("Account requires reactivation on muse.ai")
 
         if not flow_jar.get("hatch_sess"):
-            raise MuseAuthError("One-Tap 免密续签未下发新 hatch_sess")
+            raise MuseAuthError("One-Tap renewal returned no new session")
 
         merged_cookies = {
             **{k: v for k, v in base_cookies.items() if k not in EPHEMERAL_AUTH_COOKIES},
@@ -1061,16 +1072,15 @@ class MuseEngine:
                         proxies=proxies,
                     )
                 except _http_request_errors() as exc:
-                    # 不回显请求内容：异常可能包含带凭据的代理 URL。
                     if proxy:
                         raise MuseProxyError(
-                            f"账号代理请求失败 ({type(exc).__name__})；请检查代理连接或认证，未回退直连") from None
+                            f"Proxy request failed ({type(exc).__name__}), check proxy or auth") from None
                     raise MuseGenerationError(
-                        f"/api/session 网络请求失败 ({type(exc).__name__})；请检查服务器网络/代理后重试") from None
+                        f"Network request to /api/session failed ({type(exc).__name__})") from None
 
             headers, r = _fetch_session()
             if proxy and r.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
 
             # 被动自愈：hatch_sess 已满 30 天过期返回 401 时，若持有 __Host-hatch_one_tap 立即静默免密重登一次
             if r.status_code == 401 and allow_one_tap and not one_tap_attempted and cur_cookies.get(ONE_TAP_COOKIE):
@@ -1085,24 +1095,22 @@ class MuseEngine:
                              ot_res.get("display_label") or "ok")
                     headers, r = _fetch_session()
                     if proxy and r.status_code == 407:
-                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                        raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
                 except MuseProxyError:
                     raise
                 except Exception as ot_exc:
                     log.warning("【One-Tap 401 自愈】免密重登未通过: %s", ot_exc)
 
             if r.status_code == 401:
-                raise MuseAuthError("会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie")
+                raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
             if r.status_code != 200:
-                hint = ("访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效"
-                        if r.status_code == 403 else "上游请求未成功，请稍后重试并检查服务器网络")
-                raise MuseGenerationError(f"/api/session HTTP {r.status_code}：{hint}")
+                raise MuseGenerationError(f"Muse returned HTTP {r.status_code} on /api/session, cookie not confirmed invalid")
             try:
                 sj = r.json()
             except ValueError:
-                raise MuseGenerationError("/api/session HTTP 200 返回非 JSON；会话状态未确认") from None
+                raise MuseGenerationError("Invalid non-JSON response on /api/session, session unconfirmed") from None
             if not isinstance(sj, dict):
-                raise MuseGenerationError("/api/session HTTP 200 未返回 assigned 会话；请在官网检查账号/工作区状态")
+                raise MuseGenerationError("Workspace not assigned yet (status=invalid), check account on muse.ai")
             # A genuine session answer may rotate credentials even when no workspace is
             # assigned. Harvest Set-Cookie before evaluating the workspace status.
             rotated = MuseEngine._harvest_response_cookies(
@@ -1111,8 +1119,7 @@ class MuseEngine:
             if sj.get("status") != "assigned":
                 status = sj.get("status")
                 raise MuseSessionUnavailable(
-                    f"/api/session HTTP 200 未返回 assigned 会话（status={status}）；"
-                    f"工作区暂未分配，已保留 muse.ai 轮换下发的新 cookie",
+                    f"Workspace not assigned yet (status={status}), rotated cookies kept",
                     cur_cookies, cur_exp, rotated)
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
@@ -1135,7 +1142,7 @@ class MuseEngine:
                         proxies=proxies,
                     )
                     if proxy and rw.status_code == 407:
-                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 唤醒")
+                        raise MuseProxyError("Proxy auth failed (HTTP 407) during VM wake")
                     wake_requested = rw.status_code == 200
                     MuseEngine._harvest_response_cookies(
                         rw, cur_cookies, cur_exp, ignore_deletions=True)
@@ -1151,7 +1158,7 @@ class MuseEngine:
                             proxies=proxies,
                         )
                         if proxy and verify.status_code == 407:
-                            raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 状态确认")
+                            raise MuseProxyError("Proxy auth failed (HTTP 407) during VM check")
                         MuseEngine._harvest_response_cookies(
                             verify, cur_cookies, cur_exp, ignore_deletions=True)
                         if verify.status_code == 200:
@@ -1164,7 +1171,7 @@ class MuseEngine:
                 except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
-                            f"经账号代理唤醒或确认 VM 失败 ({type(exc).__name__})；未回退直连") from None
+                            f"Failed to wake or check VM via proxy ({type(exc).__name__})") from None
                 except Exception:
                     pass
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
@@ -1176,6 +1183,289 @@ class MuseEngine:
                 "wake_ok": wake_ok,
                 "wake_requested": wake_requested,
                 "one_tap_renewed": one_tap_renewed,
+                "cookies": cur_cookies,
+                "cookies_exp": cur_exp,
+            }
+
+    @staticmethod
+    def reset_vm_http(
+        cookies: dict,
+        expires: dict | None = None,
+        *,
+        proxy: dict | None = None,
+        timezone: str = "America/Los_Angeles",
+        timeout: float = 45.0,
+    ) -> dict:
+        """Reset an account's Muse VM and provision a fresh standard VM purely over HTTP.
+
+        Aborts safely before deleting the existing VM if Meta requires age verification
+        (which would otherwise trap the account behind /access/verification) or if the VM is CVM.
+        """
+        from store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
+
+        tz = str(timezone or "America/Los_Angeles").strip() or "America/Los_Angeles"
+        deadline = time.monotonic() + max(15.0, float(timeout))
+        cur_cookies, cur_exp = clean_auth_cookies(dict(cookies or {}), dict(expires or {}))
+
+        def _hdrs(extra: dict | None = None) -> dict:
+            h = {
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Origin": "https://muse.ai",
+                "Referer": "https://muse.ai/",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+                "X-Hatch-Client-Timezone": tz,
+                "Cookie": "; ".join(
+                    f"{k}={v}" for k, v in cur_cookies.items()
+                    if v and k not in EPHEMERAL_AUTH_COOKIES
+                ),
+            }
+            if extra:
+                h.update(extra)
+            return h
+
+        def _req(method: str, url: str, proxies: dict | None, *, json_body: dict | None = None,
+                 req_timeout: float = 15.0, step: str = "request"):
+            extra = {"Content-Type": "application/json"} if json_body is not None else None
+            try:
+                r = _muse_http_request(
+                    method, url, headers=_hdrs(extra), json=json_body,
+                    timeout=min(req_timeout, max(5.0, deadline - time.monotonic())),
+                    allow_redirects=False, proxies=proxies,
+                )
+            except _http_request_errors() as exc:
+                if proxy:
+                    raise MuseProxyError(
+                        f"Proxy request failed during {step} ({type(exc).__name__})"
+                    ) from None
+                raise MuseGenerationError(
+                    f"Network request failed during {step} ({type(exc).__name__})"
+                ) from None
+            if proxy and r.status_code == 407:
+                raise MuseProxyError(f"Proxy auth failed (HTTP 407) during {step}")
+            MuseEngine._harvest_response_cookies(r, cur_cookies, cur_exp, ignore_deletions=True)
+            if r.status_code == 401:
+                raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
+            return r
+
+        with request_proxy_context(proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
+
+            # 1. Safety pre-check: refuse reset when Meta requires age verification (fail closed on errors).
+            r_age = _req("GET", "https://muse.ai/api/hatch/age-verification/status", proxies,
+                         req_timeout=12.0, step="age check")
+            if r_age.status_code == 200:
+                try:
+                    age_j = r_age.json()
+                except ValueError:
+                    raise MuseGenerationError("Invalid age-verification response before reset") from None
+                if isinstance(age_j, dict) and str(age_j.get("state") or "").upper() == "REQUIRED":
+                    cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                    raise MuseVmResetBlockedError(
+                        "Account requires Meta age verification, reset aborted to protect workspace",
+                        cur_cookies, cur_exp,
+                    )
+            elif r_age.status_code != 404:
+                raise MuseGenerationError(
+                    f"Age verification check failed (HTTP {r_age.status_code}), reset aborted"
+                )
+
+            # 2. Read live VM inventory.
+            r_s1 = _req("GET", "https://muse.ai/api/session?vm_state=live", proxies,
+                        req_timeout=15.0, step="session check")
+            if r_s1.status_code != 200:
+                raise MuseGenerationError(f"Muse returned HTTP {r_s1.status_code} on /api/session")
+            try:
+                s1 = r_s1.json()
+            except ValueError:
+                raise MuseGenerationError("Invalid non-JSON response on /api/session") from None
+            if not isinstance(s1, dict):
+                raise MuseGenerationError("Unexpected /api/session payload before reset")
+
+            old_vm_id: str | None = None
+            old_fqdn: str | None = None
+            if s1.get("status") == "assigned":
+                vm_type = str(s1.get("vm_type") or "hatch_vm")
+                if vm_type == "hatch_cvm":
+                    cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                    raise MuseVmResetBlockedError(
+                        "Confidential VM cannot be reset via HTTP, use Open Browser",
+                        cur_cookies, cur_exp,
+                    )
+                old_vm_id = str(s1.get("vm_id") or "").strip() or None
+                old_ep = str(s1.get("endpoint_url") or "").strip()
+                old_fqdn = (
+                    (urllib.parse.urlsplit(old_ep).hostname if old_ep else None)
+                    or (f"{old_vm_id}.metaaivm.com" if old_vm_id else None)
+                )
+            elif s1.get("status") != "none":
+                raise MuseGenerationError(f"Workspace status {s1.get('status')} is not eligible for reset")
+
+            # 3. Destroy existing VM when one is assigned.
+            vm_deleted = False
+            if old_fqdn:
+                r_rst = _req(
+                    "POST", "https://muse.ai/api/hatch/reset-vm", proxies,
+                    json_body={"fqdn": old_fqdn}, req_timeout=25.0, step="reset-vm",
+                )
+                if r_rst.status_code == 403:
+                    refusal_code = ""
+                    try:
+                        rj = r_rst.json()
+                        if isinstance(rj, dict):
+                            refusal_code = str(rj.get("resetRefusal") or rj.get("code") or rj.get("error") or "")
+                    except ValueError:
+                        pass
+                    cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                    detail = f" ({refusal_code})" if refusal_code else ""
+                    raise MuseVmResetBlockedError(f"Muse refused VM reset{detail}", cur_cookies, cur_exp)
+                if r_rst.status_code != 200:
+                    raise MuseGenerationError(f"VM reset failed (HTTP {r_rst.status_code})")
+                try:
+                    rj = r_rst.json()
+                except ValueError:
+                    rj = {}
+                if not isinstance(rj, dict) or rj.get("success") is not True:
+                    raise MuseGenerationError("VM reset acknowledgement missing")
+                vm_deleted = True
+                # Drop stale gateway/VM cookies so subsequent requests target the new VM.
+                cur_cookies.pop("hatch_vml", None)
+                cur_cookies.pop("hatch_gw", None)
+                cur_exp.pop("hatch_vml", None)
+                cur_exp.pop("hatch_gw", None)
+
+            # 4. Provision a fresh standard VM via /api/hatch/lease-vm + /api/session polling.
+            try:
+                new_vm_id: str | None = None
+                new_ep: str = ""
+                vm_state: str = "UNKNOWN"
+                time.sleep(1.0)
+                r_post = _req("GET", "https://muse.ai/api/session?vm_state=live", proxies,
+                              req_timeout=15.0, step="post-reset session")
+                if r_post.status_code == 200:
+                    try:
+                        sp = r_post.json()
+                    except ValueError:
+                        sp = {}
+                    if (
+                        isinstance(sp, dict)
+                        and sp.get("status") == "assigned"
+                        and sp.get("vm_id")
+                        and sp.get("vm_id") != old_vm_id
+                    ):
+                        new_vm_id = str(sp["vm_id"])
+                        new_ep = str(sp.get("endpoint_url") or "")
+                        vm_state = str(sp.get("vm_state") or "UNKNOWN")
+
+                if not new_vm_id:
+                    last_lease_err = ""
+                    for attempt in range(3):
+                        if time.monotonic() >= deadline:
+                            break
+                        r_lease = _req(
+                            "POST", "https://muse.ai/api/hatch/lease-vm", proxies,
+                            json_body={"vmType": "standard"}, req_timeout=20.0, step="lease-vm",
+                        )
+                        if r_lease.status_code == 200:
+                            try:
+                                lj = r_lease.json()
+                            except ValueError:
+                                lj = {}
+                            if isinstance(lj, dict) and lj.get("status") == "assigned" and (lj.get("vmId") or lj.get("vmName")):
+                                new_vm_id = str(lj.get("vmId") or lj.get("vmName")).strip()
+                                new_ep = str(lj.get("gatewayUrl") or lj.get("endpoint_url") or "").strip()
+                                break
+                            last_lease_err = f"Unexpected lease response ({lj.get('status') if isinstance(lj, dict) else 'bad'})"
+                        elif r_lease.status_code == 403:
+                            # Inspect /access to tell the user whether the IP was geo-gated or verification is needed.
+                            diag = "verification or region gate"
+                            try:
+                                r_acc = _req("GET", "https://muse.ai/access", proxies, req_timeout=10.0, step="access diagnose")
+                                if r_acc.status_code == 200 and (
+                                    '"isGeoGated":true' in r_acc.text
+                                    or '\\"isGeoGated\\":true' in r_acc.text
+                                    or "available in your country" in r_acc.text
+                                ):
+                                    diag = "proxy IP blocked by Muse region check"
+                                elif r_acc.status_code in (301, 302, 303, 307, 308) and "/access/verification" in str(r_acc.headers.get("Location") or ""):
+                                    diag = "Meta age verification required"
+                            except Exception:  # noqa: BLE001
+                                pass
+                            raise MuseVmResetBlockedError(
+                                f"New VM lease rejected (HTTP 403): {diag}",
+                            )
+                        else:
+                            last_lease_err = f"HTTP {r_lease.status_code}"
+                        if attempt < 2 and time.monotonic() + 1.5 < deadline:
+                            time.sleep(1.5)
+
+                    # Confirm via /api/session?vm_state=live (also harvests fresh hatch_vml cookie).
+                    for idx in range(5):
+                        if time.monotonic() >= deadline:
+                            break
+                        r_chk = _req("GET", "https://muse.ai/api/session?vm_state=live", proxies,
+                                     req_timeout=12.0, step="confirm new VM")
+                        if r_chk.status_code == 200:
+                            try:
+                                sc = r_chk.json()
+                            except ValueError:
+                                sc = {}
+                            if (
+                                isinstance(sc, dict)
+                                and sc.get("status") == "assigned"
+                                and sc.get("vm_id")
+                                and sc.get("vm_id") != old_vm_id
+                            ):
+                                new_vm_id = str(sc["vm_id"])
+                                new_ep = str(sc.get("endpoint_url") or new_ep)
+                                vm_state = str(sc.get("vm_state") or "UNKNOWN")
+                                break
+                        if idx < 4 and time.monotonic() + 1.5 < deadline:
+                            time.sleep(1.5)
+
+                    if not new_vm_id:
+                        raise MuseGenerationError(
+                            f"Old VM deleted but new VM was not assigned ({last_lease_err or 'timeout'})"
+                        )
+
+                # 5. Wake the new VM and refresh hatch_vml.
+                try:
+                    _req(
+                        "POST", "https://muse.ai/api/hatch/vm/wake", proxies,
+                        json_body={
+                            "vm_id": new_vm_id,
+                            "retry_count": 0,
+                            "connect_attempt_id": str(uuid.uuid4()),
+                        },
+                        req_timeout=10.0, step="wake new VM",
+                    )
+                    r_fin = _req("GET", "https://muse.ai/api/session", proxies,
+                                 req_timeout=12.0, step="final session check")
+                    if r_fin.status_code == 200:
+                        sf = r_fin.json()
+                        if isinstance(sf, dict) and sf.get("status") == "assigned":
+                            vm_state = str(sf.get("vm_state") or vm_state)
+                            new_ep = str(sf.get("endpoint_url") or new_ep)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception as exc:
+                cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                exc.cookies = cur_cookies  # type: ignore[attr-defined]
+                exc.cookies_exp = cur_exp  # type: ignore[attr-defined]
+                if vm_deleted:
+                    exc.vm_deleted = True  # type: ignore[attr-defined]
+                raise
+
+            cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+            return {
+                "ok": True,
+                "old_vm_id": old_vm_id,
+                "new_vm_id": new_vm_id,
+                "endpoint_url": new_ep or f"wss://{new_vm_id}.metaaivm.com/",
+                "vm_state": vm_state,
+                "timezone": tz,
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
             }
@@ -1209,23 +1499,21 @@ class MuseEngine:
             except _http_request_errors() as exc:
                 if proxy:
                     raise MuseProxyError(
-                        f"账号代理请求失败 ({type(exc).__name__})；请检查代理连接或认证，未回退直连") from None
+                        f"Proxy request failed ({type(exc).__name__}), check proxy or auth") from None
                 raise MuseGenerationError(
-                    f"/api/hatch/invite 网络请求失败 ({type(exc).__name__})；请检查服务器网络/代理后重试") from None
+                    f"Network request to /api/hatch/invite failed ({type(exc).__name__})") from None
             if proxy and r.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
             if r.status_code == 401:
-                raise MuseAuthError("会话认证失败 (/api/hatch/invite HTTP 401)，请在官网确认登录后重新导入 cookie")
+                raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
             if r.status_code != 200:
-                hint = ("访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效"
-                        if r.status_code == 403 else "上游请求未成功，请稍后重试并检查服务器网络")
-                raise MuseGenerationError(f"/api/hatch/invite HTTP {r.status_code}：{hint}")
+                raise MuseGenerationError(f"Muse returned HTTP {r.status_code} on /api/hatch/invite, cookie not confirmed invalid")
             try:
                 data = r.json()
             except ValueError:
-                raise MuseGenerationError("/api/hatch/invite HTTP 200 返回非 JSON") from None
+                raise MuseGenerationError("Invalid non-JSON response on /api/hatch/invite") from None
             if not isinstance(data, dict):
-                raise MuseGenerationError("/api/hatch/invite HTTP 200 返回格式异常")
+                raise MuseGenerationError("Invalid response format on /api/hatch/invite")
 
             rotated = False
             for cname, cval, cexp in _iter_response_cookies(r):
@@ -1430,10 +1718,10 @@ class MuseEngine:
                 except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
-                            f"账号代理请求失败 ({type(exc).__name__})；请检查代理连接或认证，未回退直连"
+                            f"Proxy request failed ({type(exc).__name__}), check proxy or auth"
                         ) from None
                     raise MuseGenerationError(
-                        f"额度接口网络请求失败 ({type(exc).__name__})；请检查服务器网络后重试"
+                        f"Network request to quota API failed ({type(exc).__name__})"
                     ) from None
 
             with cls._SUBSCRIPTION_ACTION_LOCK:
@@ -1441,9 +1729,9 @@ class MuseEngine:
 
             r = _call(action_id)
             if proxy and r.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
             if r.status_code == 401:
-                raise MuseAuthError("会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie")
+                raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
 
             parsed = cls._parse_subscription_quota(r.text) if r.status_code == 200 else None
             if not (parsed and parsed.get("found")):
@@ -1451,13 +1739,13 @@ class MuseEngine:
                 if new_id and new_id != action_id:
                     r = _call(new_id)
                     if proxy and r.status_code == 407:
-                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，请检查代理用户名和密码")
+                        raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
                     if r.status_code == 401:
-                        raise MuseAuthError("会话认证失败 (HTTP 401)，请在官网确认登录后重新导入 cookie")
+                        raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
                     parsed = cls._parse_subscription_quota(r.text) if r.status_code == 200 else None
 
             if not (parsed and parsed.get("found")):
-                raise MuseGenerationError(f"额度接口未返回有效用量 (HTTP {r.status_code})")
+                raise MuseGenerationError(f"Quota API returned no valid usage (HTTP {r.status_code})")
 
             rotated = cls._harvest_response_cookies(r, cur_cookies, cur_exp, ignore_deletions=True)
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
@@ -1719,14 +2007,13 @@ class MuseEngine:
             body = ""
         self._close_page()
         if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
-            raise MuseProxyError("账号代理浏览器连接失败，请检查节点或认证；未回退直连")
+            raise MuseProxyError("Browser proxy connection failed, check node or auth")
         if "connecting..." in body:
-            raise MuseGenerationError("页面网关连接超时 (Connecting...)，正在自动切换账号")
+            raise MuseGenerationError("Muse gateway timed out, switching account")
         # Distinguish an expired session from a page that never became ready.
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
-            raise MuseAuthError("会话已被 muse.ai 登出（可能被其它登录挤掉或触发风控），"
-                                "请用浏览器扩展重新导入 cookie")
-        raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
+            raise MuseAuthError("Signed out by Muse, please sign in again")
+        raise MuseGenerationError("Muse page load timed out, session not confirmed invalid")
 
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
@@ -1820,15 +2107,15 @@ class MuseEngine:
         self._close_page()
         try:
             self.ensure_page(cookies, expires, account_id=account_id)
-            self._quota_click(self._QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）')
-            self._quota_click(self._QUOTA_MENU_JS, '设置菜单未出现可识别的设置项')
+            self._quota_click(self._QUOTA_SETTINGS_JS, 'Settings trigger not found on Muse page')
+            self._quota_click(self._QUOTA_MENU_JS, 'Settings menu item not found on Muse page')
             deadline = time.monotonic() + 12.0
             while True:
                 parsed = self._parse_quota(self.page.js(self._QUOTA_DIALOG_JS) or '')
                 if parsed['found']:
                     return parsed
                 if time.monotonic() >= deadline:
-                    raise MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖')
+                    raise MuseGenerationError('Could not read quota from Muse, kept previous cache')
                 time.sleep(0.2)
         finally:
             self._close_page()
@@ -2015,7 +2302,7 @@ class MuseEngine:
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
-            raise MuseGenerationError("找不到聊天输入框")
+            raise MuseGenerationError("Chat input not found on page")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
             self.page.send("Input.dispatchMouseEvent",
@@ -2079,10 +2366,10 @@ class MuseEngine:
             return ""
         parts = []
         if n:
-            parts.append("%d 个附件" % n)
+            parts.append("%d attachment(s)" % n)
         if t:
-            parts.append("%d 字提示词" % t)
-        return "、".join(parts)
+            parts.append("%d prompt chars" % t)
+        return ", ".join(parts)
 
     def _click_send(self) -> str:
         """只点当前输入框的发送按钮（不重新填字），不把点击等同于上游送达。"""
@@ -2135,7 +2422,7 @@ class MuseEngine:
         option_retry_at = 0.0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
-                raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                raise MuseGenerationError("Client disconnected, task stopped")
             time.sleep(0.6)
             self._scroll_bottom()
             atts = self.attachments()
@@ -2245,15 +2532,14 @@ class MuseEngine:
                     log.warning("提示词发出 %.0f 秒后仍在输入框（%s），补点一次发送", elapsed, unsent)
                     self._click_send()
                 elif unsent and elapsed > 60.0:
-                    raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
+                    raise MuseGenerationError("Prompt remained unsent in composer (%s), switching account" % unsent)
 
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
-                raise MuseQuotaExhaustedError("账号额度不足")
+                raise MuseQuotaExhaustedError("Account quota exhausted")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
-                raise MuseGenerationError(
-                    "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
+                raise MuseGenerationError("Prompt delivery not confirmed by Muse, retrying")
 
             # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
@@ -2286,7 +2572,7 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
-                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                    raise MuseModelRefusalError(self._summarize_model_error(refusal, kind="refusal"))
             else:
                 refusal_last, refusal_stable = "", 0
 
@@ -2299,8 +2585,7 @@ class MuseEngine:
                     else:
                         quota_last, quota_stable = cur_txt, 0
                     if quota_stable >= 3 and elapsed > 5.0:
-                        clean = self._clean_model_text(cur_txt)
-                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                        raise MuseQuotaExhaustedError(self._summarize_model_error(cur_txt, kind="quota"))
                 else:
                     quota_last, quota_stable = "", 0
 
@@ -2312,14 +2597,11 @@ class MuseEngine:
                     else:
                         last_txt, txt_stable = cur_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
-                        clean = self._clean_model_text(cur_txt)
                         if self._media_quota_exhausted(cur_txt):
-                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                            raise MuseQuotaExhaustedError(self._summarize_model_error(cur_txt, kind="quota"))
                         if self._media_service_busy(cur_txt):
-                            raise MuseServiceBusyError(
-                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                        raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
+                            raise MuseServiceBusyError(self._summarize_model_error(cur_txt, kind="busy"))
+                        raise MuseModelRefusalError(self._summarize_model_error(cur_txt, kind="text_only"))
                 else:
                     txt_stable = 0
             else:
@@ -2333,8 +2615,7 @@ class MuseEngine:
                     and path.rstrip("/").endswith("/thread/new")
                     and cur_cnt <= base_agent_cnt and len(atts) <= base_att_cnt
                     and elapsed >= 180.0 and time.time() - last_activity >= 90.0):
-                raise MuseGenerationError(
-                    "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
+                raise MuseGenerationError("Muse did not start video thread, aborted early")
         return None
 
     # ---------------- 视频查看器 / 通道选项 ----------------
@@ -2506,6 +2787,15 @@ class MuseEngine:
         return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
 
     @classmethod
+    def _streaming_quota_ready(cls, text: str) -> bool:
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or not cls._QUOTA_EXHAUSTED_RE.search(clean):
+            return False
+        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly|滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+            return True
+        return len(clean) >= 60 or any(ch in clean for ch in ("。", "！", "\n")) or ". " in clean
+
+    @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
         if cls._media_quota_exhausted(text):
@@ -2584,6 +2874,36 @@ class MuseEngine:
             if clean and any(re.search(pattern, clean, re.I) for pattern in patterns):
                 return clean
         return ""
+
+    @classmethod
+    def _summarize_model_error(cls, text: str, kind: str = "text_only") -> str:
+        """Convert raw Muse prose (including Chinese) into concise English for errors/notes."""
+        clean = cls._clean_model_text(text, limit=300)
+        if kind == "busy":
+            return "Muse media service overloaded (503)"
+        if kind == "quota" or cls._media_quota_exhausted(clean):
+            if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", clean, re.I):
+                return "7-day video limit reached"
+            if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+                return "24h video limit reached"
+            return "Video quota reached"
+        if cls._media_service_busy(clean):
+            return "Muse media service overloaded (503)"
+        if re.search(r"国家|地区|country|region", clean, re.I) and re.search(
+            r"不支持|不可用|无法|not available|unavailable|not supported", clean, re.I
+        ):
+            return "Region or IP not supported by Muse"
+        if re.search(r"违规|政策|policy|safety|安全|不允许|not allowed", clean, re.I):
+            return "Prompt rejected by Muse content policy"
+        if re.search(
+            r"(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)",
+            clean,
+            re.I,
+        ):
+            return "Muse acknowledged without returning media"
+        if clean and not re.search(r"[\u3400-\u9fff]", clean):
+            return f"Muse returned text only: {clean[:140]}"
+        return "Muse returned text only without media"
 
     # ---------------- 取字节 ----------------
     _EXTRACT_JS = r"""
@@ -2715,7 +3035,7 @@ class MuseEngine:
         refs = list(reference_images or [])
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
         if mode == "noise" and not NOISE_AVAILABLE:
-            raise MuseGenerationError("已锁定 Noise 模式，但当前环境缺少 OpenSSL X25519/AES-GCM 支持")
+            raise MuseGenerationError("Noise mode requires OpenSSL X25519/AES-GCM support")
         if self._should_use_noise(cookies):
             yielded = False
             try:
@@ -2772,7 +3092,7 @@ class MuseEngine:
                     except Exception:
                         tail = ""
                     if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                        raise MuseGenerationError("Muse VM connection timed out (Still sending)")
                 continue
 
             delta = cur[len(sent):] if cur.startswith(sent) else cur
@@ -2784,7 +3104,7 @@ class MuseEngine:
                 break
 
         if not got_first:
-            raise MuseGenerationError("等待助手首字响应超时")
+            raise MuseGenerationError("Timed out waiting for first reply token")
 
         # 2. 持续捕获增量文本
         while time.time() < deadline:
@@ -2810,7 +3130,7 @@ class MuseEngine:
                 if has_stop and stable >= 1500:
                     return
 
-        raise MuseGenerationError("等待助手回复超时")
+        raise MuseGenerationError("Timed out waiting for Muse reply")
 
     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,
              timeout: int | None = None, account_id: str | None = None) -> str:
@@ -2821,19 +3141,19 @@ class MuseEngine:
         return out
 
     def extract_bytes(self, src: str, expect: str = "image", retries: int = 4):
-        last = "未知"
+        last = "unknown"
         for _ in range(retries):
             raw = self.page.js(self._EXTRACT_JS % (json.dumps(src), json.dumps(expect)),
                                await_promise=True, timeout=600)
             try:
                 info = json.loads(raw) if isinstance(raw, str) else raw
             except Exception:  # noqa: BLE001
-                info = {"ok": False, "err": f"解析失败 {str(raw)[:150]}"}
+                info = {"ok": False, "err": f"parse error {str(raw)[:150]}"}
             if info.get("ok"):
                 return base64.b64decode(info["b64"]), info.get("mime", ""), info.get("url", "")
-            last = info.get("err", "未知")
+            last = info.get("err", "unknown")
             time.sleep(2)
-        raise MuseGenerationError(f"未能取回生成结果: {last}")
+        raise MuseGenerationError(f"Failed to download generated media: {last}")
 
     # ---------------- 原图（#62）----------------
     # muse.ai 2026-11-19 起聊天气泡里只画一张约 498px 宽的缩略图（blob:，usage=thumbnail），
@@ -2994,31 +3314,31 @@ class MuseEngine:
                         or "")
             if mime not in REFERENCE_MIME_EXT:
                 raise MuseGenerationError(
-                    f"参考文件类型不受支持（{mime or 'unknown'}）；"
-                    "支持图片、视频(mp4/mov/webm/3gp)、音频(mp3/wav/m4a/ogg/flac/aac/opus)与 PDF/Word")
+                    f"Unsupported reference file type ({mime or 'unknown'}); "
+                    "supported: image, video (mp4/mov/webm/3gp), audio (mp3/wav/m4a/ogg/flac/aac/opus), PDF/Word")
             if len(data) > MAX_REFERENCE_IMAGE_BYTES:
                 raise MuseGenerationError(
-                    f"单个参考素材超过 {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB 限制")
+                    f"Reference file exceeds {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB limit")
             if mime.startswith("video/"):
                 seconds = _webm_duration(data) if mime == "video/webm" else _mp4_duration(data)
                 if seconds is None or not math.isfinite(seconds) or seconds <= 0:
-                    raise MuseGenerationError("无法确认参考视频时长，请提供带有效时长信息的 MP4/MOV/WebM/3GP 文件")
+                    raise MuseGenerationError("Cannot determine reference video duration, provide valid MP4/MOV/WebM/3GP")
                 if seconds > MAX_REFERENCE_VIDEO_SECONDS:
                     raise MuseGenerationError(
-                        f"参考视频时长 {seconds:.0f} 秒，超过 {MAX_REFERENCE_VIDEO_SECONDS} 秒限制")
+                        f"Reference video duration {seconds:.0f}s exceeds {MAX_REFERENCE_VIDEO_SECONDS}s limit")
             return base64.b64encode(data).decode("ascii"), mime
 
         if img.startswith("data:"):
             head, sep, payload = img.partition(",")
             if not sep:
-                raise MuseGenerationError("参考图 Data URL 格式无效")
+                raise MuseGenerationError("Invalid reference Data URL format")
             mime = head[5:].split(";", 1)[0]
             try:
                 data = (base64.b64decode(payload.strip(), validate=True)
                         if ";base64" in head.lower()
                         else urllib.parse.unquote_to_bytes(payload))
             except (binascii.Error, ValueError) as exc:
-                raise MuseGenerationError("参考图 Data URL 编码无效") from exc
+                raise MuseGenerationError("Invalid reference Data URL encoding") from exc
             return checked(data, mime)
 
         if img.startswith(("http://", "https://")):
@@ -3036,7 +3356,7 @@ class MuseEngine:
                 raise
             except Exception as exc:
                 raise MuseGenerationError(
-                    f"下载远程参考图失败: {type(exc).__name__}") from exc
+                    f"Failed to download remote reference image: {type(exc).__name__}") from exc
 
         # Raw Base64 contains no server-side path and remains safe in restricted mode.
         try:
@@ -3046,13 +3366,12 @@ class MuseEngine:
 
         if not self.cfg.ref_image_local_files:
             raise RefImageSafetyError(
-                "参考图本地路径被拒绝；如确需读取服务器文件，请显式设置 "
-                "MUSE2API_REF_IMAGE_LOCAL_FILES=1")
+                "Local reference path rejected; set MUSE2API_REF_IMAGE_LOCAL_FILES=1 to allow server files")
         if os.path.isfile(img):
             try:
                 if os.path.getsize(img) > MAX_REFERENCE_IMAGE_BYTES:
                     raise MuseGenerationError(
-                        f"单个参考素材超过 {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB 限制")
+                        f"Reference file exceeds {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB limit")
                 with open(img, "rb") as f:
                     return checked(f.read(MAX_REFERENCE_IMAGE_BYTES + 1),
                                    mimetypes.guess_type(img)[0] or "", name=img)
@@ -3060,8 +3379,8 @@ class MuseEngine:
                 raise
             except Exception as exc:
                 raise MuseGenerationError(
-                    f"读取本地参考图失败: {type(exc).__name__}") from exc
-        raise MuseGenerationError("参考图必须是 URL、Data URL、本地图片或有效 Base64")
+                    f"Failed to read local reference image: {type(exc).__name__}") from exc
+        raise MuseGenerationError("Reference image must be a URL, Data URL, local file, or valid Base64")
 
     def _clear_attachments(self):
         """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
@@ -3127,7 +3446,7 @@ class MuseEngine:
             "expression": self._FILE_INPUT_JS, "returnByValue": False})
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
         if not object_id:
-            raise MuseGenerationError("找不到上传控件，已停止生成")
+            raise MuseGenerationError("Upload control not found on page")
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
@@ -3139,7 +3458,7 @@ class MuseEngine:
         刚上传的素材当成生成结果交付。
         """
         if len(image_data) > MAX_REFERENCE_IMAGES:
-            raise MuseGenerationError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+            raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
         files = []
         total_bytes = 0
         for index, value in enumerate(image_data):
@@ -3147,15 +3466,15 @@ class MuseEngine:
                 continue
             b64, mime = self._normalize_image(value)
             if not b64:
-                raise MuseGenerationError(f"第 {index + 1} 个参考素材读取失败，已停止生成")
+                raise MuseGenerationError(f"Failed to read reference file #{index + 1}")
             try:
                 data = base64.b64decode(b64, validate=True)
             except (binascii.Error, ValueError) as exc:
-                raise MuseGenerationError(f"第 {index + 1} 个参考素材编码无效") from exc
+                raise MuseGenerationError(f"Invalid encoding for reference file #{index + 1}") from exc
             total_bytes += len(data)
             if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
                 raise MuseGenerationError(
-                    f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB 限制")
+                    f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB limit")
             files.append((index + 1, data, mime))
         if not files:
             return None
@@ -3176,7 +3495,7 @@ class MuseEngine:
                 file_paths.append(path)
         except Exception as e:
             shutil.rmtree(upload_dir, ignore_errors=True)
-            raise MuseGenerationError("附加参考素材失败，已停止生成") from e
+            raise MuseGenerationError("Failed to attach reference media") from e
 
         try:
             # A remove button proves attachment presence, not upstream processing success.
@@ -3190,7 +3509,7 @@ class MuseEngine:
                 except MuseGenerationError:
                     raise
                 except Exception as e:
-                    raise MuseGenerationError("附加参考素材失败，已停止生成") from e
+                    raise MuseGenerationError("Failed to attach reference media") from e
                 retry_at = time.monotonic() + 8.0
                 retried = False
                 while time.monotonic() < deadline:
@@ -3204,11 +3523,11 @@ class MuseEngine:
                         except MuseGenerationError:
                             raise
                         except Exception as e:
-                            raise MuseGenerationError("附加参考素材失败，已停止生成") from e
+                            raise MuseGenerationError("Failed to attach reference media") from e
                     time.sleep(0.3)
                 else:
                     raise MuseGenerationError(
-                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成")
+                        f"Reference upload not confirmed ({attached_count}/{len(file_paths)})")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             time.sleep(0.5)
@@ -3230,7 +3549,7 @@ class MuseEngine:
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
         if mode == "noise" and not NOISE_AVAILABLE:
-            raise MuseGenerationError("已锁定 Noise 模式，但当前环境缺少 OpenSSL X25519/AES-GCM 支持")
+            raise MuseGenerationError("Noise mode requires OpenSSL X25519/AES-GCM support")
         if self._should_use_noise(cookies):
             try:
                 client = NoiseClient(
@@ -3274,14 +3593,14 @@ class MuseEngine:
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
         if time.monotonic() >= deadline:
-            raise MuseGenerationError("任务准备超时，已停止发送")
+            raise MuseGenerationError("Preparation timed out before sending prompt")
         if self._send(prompt) not in ("clicked", "enter-sent"):
-            raise MuseGenerationError("提示词发送未确认，已停止生成")
+            raise MuseGenerationError("Prompt submission not confirmed")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
-                raise MuseGenerationError("任务已取消")
+                raise MuseGenerationError("Task cancelled")
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
@@ -3289,7 +3608,7 @@ class MuseEngine:
             )
             if not att:
                 self._debug_dump("no-attachment")
-                raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+                raise MuseGenerationError("Generation timed out with no output media")
 
             try:
                 data = mime = url = None
@@ -3325,7 +3644,7 @@ class MuseEngine:
                         f.write(data)
                     kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                     if expect == "video" and kind != "video":
-                        raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+                        raise MuseGenerationError(f"Expected video output, got image ({ext})")
                     return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                             "kind": kind,
                             "via": "blob", "attachment": att.get("tid"),
@@ -3333,7 +3652,7 @@ class MuseEngine:
 
                 path = self._download_fallback(selected_src)
                 if not path:
-                    raise MuseGenerationError("已生成但未能取回文件")
+                    raise MuseGenerationError("Media generated but failed to download")
                 with open(path, "rb") as f:
                     digest = hashlib.sha256(f.read()).hexdigest()
                 if digest in upload_hashes:
@@ -3348,7 +3667,7 @@ class MuseEngine:
                 shutil.move(path, dst)
                 kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                 if expect == "video" and kind != "video":
-                    raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+                    raise MuseGenerationError(f"Expected video output, got image ({ext})")
                 return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                         "kind": kind,
                         "via": "download", "attachment": att.get("tid"),
@@ -3358,7 +3677,7 @@ class MuseEngine:
                 # 免得残留对话框里的旧视频被下一个任务当成结果。
                 if att.get("viewer"):
                     self._close_viewer()
-        raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
+        raise MuseGenerationError("Muse returned only the uploaded reference media, no new output")
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:

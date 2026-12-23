@@ -85,7 +85,7 @@ def proxy_capacity_error(
         return None
     used = count_proxy_accounts(accounts, server, exclude_account_id=exclude_account_id)
     if used + max(0, int(adding)) > limit:
-        return f"代理 {server} 已达上限（{used}/{limit} 个账号），已阻止绑定"
+        return f"Proxy {server} is at capacity ({used}/{limit})"
     return None
 
 

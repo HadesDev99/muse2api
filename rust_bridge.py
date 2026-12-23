@@ -201,7 +201,7 @@ def _prepare_refs_payload(engine, refs: list[str]) -> list[dict]:
         MuseGenerationError, _MIB,
     )
     if len(refs) > MAX_REFERENCE_IMAGES:
-        raise MuseGenerationError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+        raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
     out: list[dict] = []
     total = 0
     for idx, val in enumerate(refs, 1):
@@ -209,14 +209,14 @@ def _prepare_refs_payload(engine, refs: list[str]) -> list[dict]:
             continue
         b64, mime = engine._normalize_image(val)
         if not b64:
-            raise MuseGenerationError(f"第 {idx} 个参考素材读取失败")
+            raise MuseGenerationError(f"Failed to read reference file #{idx}")
         try:
             raw = base64.b64decode(b64, validate=True)
         except (binascii.Error, ValueError):
-            raise MuseGenerationError(f"第 {idx} 个参考素材编码无效") from None
+            raise MuseGenerationError(f"Invalid encoding for reference file #{idx}") from None
         total += len(raw)
         if total > MAX_REFERENCE_TOTAL_BYTES:
-            raise MuseGenerationError(f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB 限制")
+            raise MuseGenerationError(f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB limit")
         out.append({
             "mime": mime,
             "data_base64": b64,

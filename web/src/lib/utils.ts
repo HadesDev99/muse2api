@@ -1,8 +1,13 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
+import type { ProxyPoolEntry } from "./types"
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
+}
+
+export function isProxyEligible(p: ProxyPoolEntry): boolean {
+  return p.enabled !== false && p.status?.ok !== false && p.status?.quality_ok !== false
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
@@ -47,9 +52,12 @@ export function fmtShortDateTime(ts?: number | null): string {
 export function fmtCooldownLeft(sec?: number | null): string {
   const s = Math.max(0, Number(sec) || 0)
   if (s < 60) return "<1m"
-  const h = Math.floor(s / 3600)
-  const m = Math.ceil((s % 3600) / 60)
-  return h > 0 ? `${h}h${m}m` : `${m}m`
+  const minsTotal = Math.ceil(s / 60)
+  const d = Math.floor(minsTotal / 1440)
+  const h = Math.floor((minsTotal % 1440) / 60)
+  const m = minsTotal % 60
+  if (d > 0) return h > 0 ? `${d}d${h}h` : `${d}d`
+  return h > 0 ? (m > 0 ? `${h}h${m}m` : `${h}h`) : `${m}m`
 }
 
 export function maskApiKey(k: string): string {

@@ -31,6 +31,71 @@ from proxy import (
 
 log = logging.getLogger("muse2api.proxy_pool")
 
+MUSE_SUPPORTED_COUNTRIES = frozenset({"US", "CA", "GB", "AU", "JP", "SG"})
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+)
+
+_US_REGION_TIMEZONES = {
+    "california": "America/Los_Angeles",
+    "washington": "America/Los_Angeles",
+    "oregon": "America/Los_Angeles",
+    "nevada": "America/Los_Angeles",
+    "arizona": "America/Phoenix",
+    "colorado": "America/Denver",
+    "utah": "America/Denver",
+    "texas": "America/Chicago",
+    "illinois": "America/Chicago",
+    "minnesota": "America/Chicago",
+    "missouri": "America/Chicago",
+    "georgia": "America/New_York",
+    "florida": "America/New_York",
+    "new york": "America/New_York",
+    "new jersey": "America/New_York",
+    "virginia": "America/New_York",
+    "massachusetts": "America/New_York",
+    "pennsylvania": "America/New_York",
+    "north carolina": "America/New_York",
+    "ohio": "America/New_York",
+    "michigan": "America/New_York",
+}
+
+_COUNTRY_TIMEZONES = {
+    "US": "America/New_York",
+    "CA": "America/Toronto",
+    "JP": "Asia/Tokyo",
+    "SG": "Asia/Singapore",
+    "GB": "Europe/London",
+    "AU": "Australia/Sydney",
+}
+
+
+def guess_timezone(country: str = "", region: str = "") -> str:
+    """Map country/region metadata to a matching IANA timezone for Muse headers."""
+    cc = str(country or "").strip().upper()
+    reg = str(region or "").strip().lower()
+    if cc == "US" and reg in _US_REGION_TIMEZONES:
+        return _US_REGION_TIMEZONES[reg]
+    return _COUNTRY_TIMEZONES.get(cc, "America/Los_Angeles")
+
+
+def is_proxy_quality_eligible(entry: dict) -> bool:
+    """Return False when a proxy is disabled or known to have failed IP quality checks."""
+    if not entry.get("enabled", True):
+        return False
+    st = entry.get("status") or {}
+    if st.get("ok") is False or st.get("quality_ok") is False:
+        return False
+    cc = str(st.get("country") or "").strip().upper()
+    if cc and cc not in MUSE_SUPPORTED_COUNTRIES:
+        return False
+    cf_cc = str(st.get("cf_country") or "").strip().upper()
+    if cf_cc and cf_cc not in MUSE_SUPPORTED_COUNTRIES:
+        return False
+    return True
+
 
 class ProxyPoolError(ValueError):
     """Domain validation or runtime error in the Proxy Pool."""
@@ -39,17 +104,17 @@ class ProxyPoolError(ValueError):
 def _validate_wg_key(raw_key: str, field_name: str) -> bytes:
     val = raw_key.strip()
     if not val:
-        raise ProxyPoolError(f"WireGuard 配置缺少 {field_name}")
+        raise ProxyPoolError(f"WireGuard config missing {field_name}")
     if "*" in val:
         raise ProxyPoolError(
-            f"{field_name} 已被脱敏 ({val[:8]}...)，请使用首次生成 WireGuard 配置时保存的原始密钥"
+            f"{field_name} is masked ({val[:8]}...), use the original key from when the WireGuard config was created"
         )
     try:
         decoded = base64.b64decode(val, validate=True)
     except (binascii.Error, ValueError):
-        raise ProxyPoolError(f"{field_name} 不是有效的 Base64 WireGuard 密钥") from None
+        raise ProxyPoolError(f"{field_name} is not a valid Base64 WireGuard key") from None
     if len(decoded) != 32:
-        raise ProxyPoolError(f"{field_name} 长度无效（应为 32 字节密钥）")
+        raise ProxyPoolError(f"{field_name} length is invalid (expected 32-byte key)")
     return decoded
 
 
@@ -73,7 +138,7 @@ def _normalize_ipv4_addresses(raw_addr: str) -> str:
 def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
     """Parse, validate, and normalize a WireGuard .conf into IPv4 + 1.1.1.1 DNS."""
     if not isinstance(raw_text, str) or not raw_text.strip():
-        raise ProxyPoolError("WireGuard 配置内容为空")
+        raise ProxyPoolError("WireGuard config is empty")
 
     section = ""
     iface: dict[str, str] = {}
@@ -104,13 +169,13 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
             peer[kl] = vv
 
     if not iface or not peer:
-        raise ProxyPoolError("WireGuard 配置必须包含 [Interface] 和 [Peer] 段落")
+        raise ProxyPoolError("WireGuard config must contain [Interface] and [Peer] sections")
 
     priv_raw = iface.get("privatekey", "")
     pub_raw = peer.get("publickey", "")
     endpoint = peer.get("endpoint", "").strip()
     if not endpoint:
-        raise ProxyPoolError("WireGuard [Peer] 缺少 Endpoint")
+        raise ProxyPoolError("WireGuard [Peer] is missing Endpoint")
 
     priv_bytes = _validate_wg_key(priv_raw, "PrivateKey")
     _validate_wg_key(pub_raw, "PublicKey")
@@ -241,7 +306,7 @@ class ProxyPoolManager:
         for port in range(start, end + 1):
             if port not in used:
                 return port
-        raise ProxyPoolError(f"WireGuard 本地端口已满 ({start}-{end})")
+        raise ProxyPoolError(f"WireGuard local ports exhausted ({start} to {end})")
 
     def is_running(self, pid: str) -> bool:
         with self._lock:
@@ -290,10 +355,10 @@ class ProxyPoolManager:
             if self.is_running(pid):
                 return
             if not self.wireproxy_available():
-                raise ProxyPoolError("容器/环境中未找到 wireproxy 可执行文件，无法启动 WireGuard 隧道")
+                raise ProxyPoolError("wireproxy binary not found, cannot start WireGuard tunnel")
             src_wg = self._wg_file(pid)
             if not os.path.isfile(src_wg):
-                raise ProxyPoolError(f"缺少 WireGuard 配置文件: {pid}")
+                raise ProxyPoolError(f"Missing WireGuard config file: {pid}")
             os.makedirs(self._runtime_dir, exist_ok=True)
             dst_wg = self._runtime_wg_file(pid)
             dst_proxy = self._runtime_proxy_file(pid)
@@ -334,7 +399,7 @@ class ProxyPoolManager:
                 )
             except Exception as exc:
                 fh.close()
-                raise ProxyPoolError(f"启动 wireproxy 失败: {exc}") from None
+                raise ProxyPoolError(f"Failed to start wireproxy: {exc}") from None
             self._procs[pid] = proc
             self._log_handles[pid] = fh
 
@@ -349,7 +414,7 @@ class ProxyPoolManager:
                         err_tail = lf.read().strip().splitlines()[-1][:160]
                 except Exception:
                     pass
-                raise ProxyPoolError(f"wireproxy 启动后提前退出 ({err_tail or 'rc=' + str(proc.returncode)})")
+                raise ProxyPoolError(f"wireproxy exited early ({err_tail or 'rc=' + str(proc.returncode)})")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.4):
                     return
@@ -401,7 +466,7 @@ class ProxyPoolManager:
             for existing in self.entries:
                 if existing.get("key_fingerprint") == parsed["key_fingerprint"]:
                     raise ProxyPoolError(
-                        f"WireGuard PrivateKey 重复（已存在于「{existing.get('name')}」），禁止多隧道共用同一密钥"
+                        f"Duplicate WireGuard PrivateKey (already used by {existing.get('name')})"
                     )
             port = self._allocate_port()
             pid = "wg_" + uuid.uuid4().hex[:10]
@@ -453,7 +518,7 @@ class ProxyPoolManager:
         with self._lock:
             for existing in self.entries:
                 if existing.get("server") == norm_server and (existing.get("username") or "") == norm_user:
-                    raise ProxyPoolError(f"代理已存在于代理池中: {norm_server}")
+                    raise ProxyPoolError(f"Proxy already exists in pool: {norm_server}")
             pid = "px_" + uuid.uuid4().hex[:10]
             entry = {
                 "id": pid,
@@ -488,12 +553,12 @@ class ProxyPoolManager:
                 added.append(entry)
             except ProxyPoolError as exc:
                 msg = str(exc)
-                if "已存在" in msg:
+                if "already exists" in msg:
                     skipped.append(url)
                 else:
-                    errors.append(f"第 {idx} 行: {msg}")
+                    errors.append(f"Line {idx}: {msg}")
             except ValueError as exc:
-                errors.append(f"第 {idx} 行: {exc}")
+                errors.append(f"Line {idx}: {exc}")
         return {"added": added, "skipped": skipped, "errors": errors}
 
     def update_entry(self, pid: str, name: str | None = None,
@@ -505,7 +570,7 @@ class ProxyPoolManager:
             if name is not None:
                 cleaned = name.strip()
                 if not cleaned:
-                    raise ProxyPoolError("代理名称不能为空")
+                    raise ProxyPoolError("Proxy name cannot be empty")
                 entry["name"] = cleaned[:60]
             prev_enabled = entry.get("enabled", True)
             if enabled is not None:
@@ -580,79 +645,309 @@ class ProxyPoolManager:
         return [self.public_entry(e, accounts) for e in self.entries]
 
     @staticmethod
-    def _probe_proxy(proxy_cfg: dict | None) -> dict:
+    def _probe_proxy(
+        proxy_cfg: dict | None,
+        *,
+        access_probe_cookies: dict | None = None,
+    ) -> dict:
         t0 = time.monotonic()
         try:
             with request_proxy_context(proxy_cfg) as po, requests.Session() as sess:
                 sess.trust_env = False
-                resp = sess.get("https://ipinfo.io/json", timeout=10, **po)
+                hdrs = {"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"}
+                resp = sess.get("https://ipinfo.io/json", headers=hdrs, timeout=10, **po)
                 if resp.status_code != 200:
-                    resp = sess.get("https://api.ipify.org?format=json", timeout=10, **po)
+                    resp = sess.get("https://api.ipify.org?format=json", headers=hdrs, timeout=10, **po)
                 resp.raise_for_status()
                 info = resp.json() if resp.content else {}
                 latency_ms = int(round((time.monotonic() - t0) * 1000))
+
+                exit_ip = str(info.get("ip") or "").strip()
+                country = str(info.get("country") or "").strip().upper()
+                city = str(info.get("city") or "").strip()
+                region = str(info.get("region") or "").strip()
+                org = str(info.get("org") or "").strip()[:60]
+
+                quality_ok = True
+                quality_code = "ok"
+                error = ""
+                cf_country = ""
+                muse_reachable: bool | None = None
+                muse_geo_ok: bool | None = None
+
+                if country and country not in MUSE_SUPPORTED_COUNTRIES:
+                    quality_ok = False
+                    quality_code = "unsupported_region"
+                    error = f"Unsupported country ({country}) for Muse"
+
+                # Secondary edge geo cross-check via Cloudflare trace (best-effort if CF unavailable).
+                if quality_ok:
+                    try:
+                        cf_resp = sess.get(
+                            "https://www.cloudflare.com/cdn-cgi/trace",
+                            headers=hdrs,
+                            timeout=6,
+                            **po,
+                        )
+                        if cf_resp.status_code == 200 and isinstance(getattr(cf_resp, "text", None), str):
+                            for line in cf_resp.text.splitlines():
+                                if line.startswith("loc="):
+                                    cand = line.split("=", 1)[1].strip().upper()
+                                    if len(cand) == 2 and cand.isalpha():
+                                        cf_country = cand
+                                    break
+                    except Exception:  # noqa: BLE001
+                        cf_country = ""
+                    if cf_country and not country:
+                        country = cf_country
+                    if cf_country and cf_country not in MUSE_SUPPORTED_COUNTRIES:
+                        quality_ok = False
+                        quality_code = "geo_mismatch"
+                        error = f"Geo mismatch ({cf_country} not supported by Muse)"
+                    elif not country:
+                        quality_ok = False
+                        quality_code = "country_unknown"
+                        error = "Could not determine proxy country"
+
+                # Verify muse.ai itself is reachable over this proxy (not blocked/403/5xx).
+                if quality_ok:
+                    try:
+                        m_resp = sess.get(
+                            "https://muse.ai/",
+                            headers=hdrs,
+                            timeout=8,
+                            allow_redirects=False,
+                            **po,
+                        )
+                        if 200 <= int(m_resp.status_code) < 400:
+                            muse_reachable = True
+                        else:
+                            muse_reachable = False
+                            quality_ok = False
+                            quality_code = "muse_blocked"
+                            error = f"muse.ai unreachable (HTTP {m_resp.status_code})"
+                    except Exception:  # noqa: BLE001
+                        muse_reachable = False
+                        quality_ok = False
+                        quality_code = "muse_blocked"
+                        error = "muse.ai unreachable through proxy"
+
+                # Live Meta /access geo-gate probe when an unactivated probe session cookie is supplied.
+                if quality_ok and access_probe_cookies and access_probe_cookies.get("hatch_sess"):
+                    probe_ck = "; ".join(
+                        f"{k}={v}"
+                        for k, v in access_probe_cookies.items()
+                        if v and k not in ("hatch_vml", "hatch_gw")
+                    )
+                    try:
+                        a_resp = sess.get(
+                            "https://muse.ai/access",
+                            headers={**hdrs, "Cookie": probe_ck},
+                            timeout=8,
+                            allow_redirects=False,
+                            **po,
+                        )
+                        if a_resp.status_code == 200:
+                            body = getattr(a_resp, "text", "") or ""
+                            if (
+                                '"isGeoGated":true' in body
+                                or '\\"isGeoGated\\":true' in body
+                                or "isn’t available in your country" in body
+                                or "isn't available in your country" in body
+                            ):
+                                muse_geo_ok = False
+                                quality_ok = False
+                                quality_code = "muse_geo_blocked"
+                                error = "Proxy IP blocked by Muse region check"
+                            elif '"isGeoGated":false' in body or '\\"isGeoGated\\":false' in body:
+                                muse_geo_ok = True
+                        elif a_resp.status_code in (301, 302, 303, 307, 308):
+                            loc = str(a_resp.headers.get("Location") or "")
+                            if "/access/waitlist" in loc:
+                                muse_geo_ok = False
+                                quality_ok = False
+                                quality_code = "muse_geo_blocked"
+                                error = "Proxy IP blocked by Muse region check"
+                            elif "/access/verification" in loc or loc.rstrip("/") == "https://muse.ai":
+                                muse_geo_ok = True
+                    except Exception:  # noqa: BLE001
+                        pass
+
                 return {
-                    "ok": True,
-                    "exit_ip": str(info.get("ip") or ""),
-                    "country": str(info.get("country") or ""),
-                    "city": str(info.get("city") or ""),
-                    "region": str(info.get("region") or ""),
-                    "org": str(info.get("org") or "")[:60],
+                    "ok": bool(quality_ok),
+                    "reachable": True,
+                    "quality_ok": bool(quality_ok),
+                    "quality_code": quality_code,
+                    "exit_ip": exit_ip,
+                    "country": country,
+                    "cf_country": cf_country,
+                    "city": city,
+                    "region": region,
+                    "org": org,
+                    "muse_reachable": muse_reachable,
+                    "muse_geo_ok": muse_geo_ok,
                     "latency_ms": latency_ms,
                     "checked_at": int(time.time()),
-                    "error": "",
+                    "error": error,
+                    "auto_disabled": False,
                 }
         except Exception as exc:  # noqa: BLE001
             # Never print credentials inside error messages.
             return {
                 "ok": False,
+                "reachable": False,
+                "quality_ok": False,
+                "quality_code": "unreachable",
                 "latency_ms": int(round((time.monotonic() - t0) * 1000)),
                 "checked_at": int(time.time()),
-                "error": f"{type(exc).__name__}: {str(exc).split('http', 1)[0][:120] or '连接失败'}",
+                "error": f"{type(exc).__name__}: {str(exc).split('http', 1)[0][:120] or 'Connection failed'}",
+                "auto_disabled": False,
             }
 
-    def test_entry(self, pid: str) -> dict:
+    def mark_bad(
+        self,
+        identifier: str,
+        reason: str,
+        *,
+        quality_code: str = "muse_geo_blocked",
+        disable: bool = True,
+    ) -> dict | None:
+        """Mark a proxy (by id or server URL) as failed IP quality and optionally disable it."""
+        stop_pid: str | None = None
+        with self._lock:
+            target = self.get_entry(identifier) or self.find_by_server(identifier)
+            if target is None:
+                return None
+            prev_st = dict(target.get("status") or {})
+            prev_st.update({
+                "ok": False,
+                "quality_ok": False,
+                "quality_code": quality_code,
+                "error": str(reason or "Proxy failed IP quality check")[:160],
+                "checked_at": int(time.time()),
+                "auto_disabled": bool(disable),
+            })
+            if quality_code == "muse_geo_blocked":
+                prev_st["muse_geo_ok"] = False
+            target["status"] = prev_st
+            if disable and target.get("enabled", True):
+                target["enabled"] = False
+                if target.get("kind") == "wireguard":
+                    stop_pid = target["id"]
+            self._save()
+        if stop_pid:
+            self._stop_proc(stop_pid)
+        return target
+
+    def test_entry(
+        self,
+        pid: str,
+        *,
+        auto_disable_bad: bool = True,
+        access_probe_cookies: dict | None = None,
+    ) -> dict:
         entry = self.get_entry(pid)
         if not entry:
-            raise ProxyPoolError("代理不存在")
+            raise ProxyPoolError("Proxy not found")
         if entry.get("kind") == "wireguard":
             if not entry.get("enabled", True):
-                raise ProxyPoolError("WireGuard 代理已禁用，请先启用再测速")
+                raise ProxyPoolError("WireGuard proxy is disabled, enable it before testing")
             if not self.is_running(pid):
                 self.start_entry(pid)
 
+        was_enabled = bool(entry.get("enabled", True))
         proxy_cfg = self.resolve_proxy_config(pid)
-        status = self._probe_proxy(proxy_cfg)
-        if not status.get("ok") and entry.get("kind") == "wireguard" and entry.get("enabled", True):
-            log.warning("【代理池】WireGuard 隧道 %s 探活失败 (%s)，尝试自动重启重测", entry.get("name"), status.get("error"))
+        status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
+        if (
+            not status.get("reachable", status.get("ok"))
+            and entry.get("kind") == "wireguard"
+            and entry.get("enabled", True)
+        ):
+            log.warning("WireGuard tunnel %s probe failed (%s), restarting and retrying", entry.get("name"), status.get("error"))
             try:
                 self.restart_entry(pid)
                 time.sleep(0.4)
-                status = self._probe_proxy(proxy_cfg)
+                status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
             except Exception as exc:  # noqa: BLE001
-                log.warning("【代理池】WireGuard 隧道 %s 自动重启失败: %s", entry.get("name"), exc)
+                log.warning("WireGuard tunnel %s auto-restart failed: %s", entry.get("name"), exc)
 
+        stop_after = False
         with self._lock:
             target = self.get_entry(pid)
             if target is not None:
-                target["status"] = status
-                self._save()
-                return target
-        return entry
+                # Never clobber a concurrent quarantine/disable with a stale ok=True probe result.
+                if was_enabled and not target.get("enabled", True) and status.get("ok"):
+                    result = target
+                else:
+                    if auto_disable_bad and not status.get("ok"):
+                        status["auto_disabled"] = True
+                        target["enabled"] = False
+                        stop_after = target.get("kind") == "wireguard"
+                        log.warning(
+                            "Proxy %s (%s) auto-disabled after IP quality check failed: %s",
+                            target.get("name"), target.get("server"), status.get("error"),
+                        )
+                    target["status"] = status
+                    self._save()
+                    result = target
+            else:
+                result = entry
+        if stop_after:
+            self._stop_proc(pid)
+        return result
 
-    def test_all(self, only_enabled: bool = True) -> list[dict]:
-        targets = [e["id"] for e in self.entries if not only_enabled or e.get("enabled", True)]
+    def test_entries(
+        self,
+        pids: list[str],
+        *,
+        auto_disable_bad: bool = True,
+        access_probe_cookies: dict | None = None,
+    ) -> list[dict]:
+        targets = [pid for pid in pids if pid]
         if not targets:
             return []
+        if len(targets) == 1:
+            return [
+                self.test_entry(
+                    targets[0],
+                    auto_disable_bad=auto_disable_bad,
+                    access_probe_cookies=access_probe_cookies,
+                )
+            ]
         with ThreadPoolExecutor(max_workers=min(10, len(targets))) as ex:
-            return list(ex.map(self.test_entry, targets))
+            return list(
+                ex.map(
+                    lambda tid: self.test_entry(
+                        tid,
+                        auto_disable_bad=auto_disable_bad,
+                        access_probe_cookies=access_probe_cookies,
+                    ),
+                    targets,
+                )
+            )
+
+    def test_all(
+        self,
+        only_enabled: bool = True,
+        *,
+        auto_disable_bad: bool = True,
+        access_probe_cookies: dict | None = None,
+    ) -> list[dict]:
+        targets = [e["id"] for e in self.entries if not only_enabled or e.get("enabled", True)]
+        return self.test_entries(
+            targets,
+            auto_disable_bad=auto_disable_bad,
+            access_probe_cookies=access_probe_cookies,
+        )
 
     def pick_proxy(self, accounts: list[dict], *, allow_sharing: bool = False,
                    max_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
                    exclude_account_id: str | None = None,
-                   extra_used_servers: set[str] | None = None) -> dict | None:
-        """Select the best enabled pool proxy under the per-proxy cap without mutating store."""
+                   extra_used_servers: set[str] | None = None,
+                   exclude_servers: set[str] | None = None) -> dict | None:
+        """Select the best enabled, quality-eligible pool proxy under the per-proxy cap."""
         cap = max(1, int(max_per_proxy)) if allow_sharing else 1
+        excluded = {str(s).strip() for s in (exclude_servers or ()) if s}
         usage: dict[str, int] = {}
         for e in self.entries:
             srv = str(e.get("server") or "")
@@ -665,20 +960,20 @@ class ProxyPoolManager:
         def _score(entry: dict):
             st = entry.get("status") or {}
             ok_val = st.get("ok")
-            rank = 0 if ok_val is True else (1 if ok_val is None else 2)
+            rank = 0 if ok_val is True else 1
             lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
             used = usage.get(entry.get("server") or "", 0)
             return (used if allow_sharing else 0, rank, lat, entry.get("created_at") or 0)
 
         candidates = [
             e for e in self.entries
-            if e.get("enabled", True) and usage.get(e.get("server") or "", 0) < cap
+            if is_proxy_quality_eligible(e)
+            and (e.get("server") or "") not in excluded
+            and usage.get(e.get("server") or "", 0) < cap
         ]
         if not candidates:
             return None
-        healthy_cands = [e for e in candidates if (e.get("status") or {}).get("ok") is not False]
-        pool = healthy_cands if healthy_cands else candidates
-        chosen = min(pool, key=_score)
+        chosen = min(candidates, key=_score)
         cfg = self.resolve_proxy_config(chosen["id"])
         if not cfg:
             return None

@@ -130,6 +130,91 @@ pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
     None
 }
 
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+}
+
+fn quota_7d_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly").unwrap())
+}
+
+fn quota_24h_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily").unwrap())
+}
+
+fn region_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)国家|地区|country|region").unwrap())
+}
+
+fn unsupported_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)不支持|不可用|无法|not available|unavailable|not supported").unwrap())
+}
+
+fn policy_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)违规|政策|policy|safety|安全|不允许|not allowed").unwrap())
+}
+
+fn ack_text_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)")
+            .unwrap()
+    })
+}
+
+pub fn is_streaming_quota_ready(text: &str) -> bool {
+    let clean = clean_text(text, 2000);
+    if clean.is_empty() || !quota_exhausted_re().is_match(&clean) {
+        return false;
+    }
+    if quota_7d_re().is_match(&clean) || quota_24h_re().is_match(&clean) {
+        return true;
+    }
+    clean.chars().count() >= 60
+        || clean.contains('。')
+        || clean.contains('！')
+        || clean.contains('\n')
+        || clean.contains(". ")
+}
+
+pub fn summarize_model_error(text: &str, kind: &str) -> String {
+    let clean = clean_text(text, 300);
+    if kind == "busy" {
+        return "Muse media service overloaded (503)".to_string();
+    }
+    if kind == "quota" || is_quota_exhausted(&clean) {
+        if quota_7d_re().is_match(&clean) {
+            return "7-day video limit reached".to_string();
+        }
+        if quota_24h_re().is_match(&clean) {
+            return "24h video limit reached".to_string();
+        }
+        return "Video quota reached".to_string();
+    }
+    if is_service_busy(&clean) {
+        return "Muse media service overloaded (503)".to_string();
+    }
+    if region_word_re().is_match(&clean) && unsupported_word_re().is_match(&clean) {
+        return "Region or IP not supported by Muse".to_string();
+    }
+    if policy_word_re().is_match(&clean) {
+        return "Prompt rejected by Muse content policy".to_string();
+    }
+    if ack_text_re().is_match(&clean) {
+        return "Muse acknowledged without returning media".to_string();
+    }
+    if !clean.is_empty() && !has_cjk(&clean) {
+        let short: String = clean.chars().take(140).collect();
+        return format!("Muse returned text only: {short}");
+    }
+    "Muse returned text only without media".to_string()
+}
+
 pub fn normalize_workspace_path(raw: &str) -> String {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -377,6 +462,15 @@ mod tests {
         assert!(!is_media_status_pending("已按你上传的那张图作为第一帧生成提示词。"));
         assert!(!is_media_status_pending("是否已按你上传的那张图作为第一帧生成？"));
         assert!(!is_media_status_pending("近 7 天的视频额度已达上限"));
+        assert_eq!(summarize_model_error("这条仍未生成成功：近 7 天的视频额度已达上限", "quota"), "7-day video limit reached");
+        assert_eq!(summarize_model_error("滚动 24 小时视频额度已耗尽", "quota"), "24h video limit reached");
+        assert_eq!(summarize_model_error("视频服务过载（503）", "busy"), "Muse media service overloaded (503)");
+        assert_eq!(summarize_model_error("视频没生成成功：你所在的国家/地区不支持视频生成", "refusal"), "Region or IP not supported by Muse");
+        assert_eq!(summarize_model_error("正在按纯文本 brief 生成 5 秒视频", "text_only"), "Muse acknowledged without returning media");
+        assert_eq!(summarize_model_error("一段未知的中文回复内容", "text_only"), "Muse returned text only without media");
+        assert!(!is_streaming_quota_ready("未生成 MP4，视频额度已达上限"));
+        assert!(is_streaming_quota_ready("未生成 MP4，视频额度已达上限（last 7 days limit）"));
+        assert!(is_streaming_quota_ready("当前视频额度已用完，请稍后再试。"));
 
         let evs = vec![json!({
             "event_name": "delta.presentation",

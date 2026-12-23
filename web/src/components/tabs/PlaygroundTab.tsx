@@ -1,18 +1,25 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
   Copy,
   Download,
+  FileText,
   Film,
   Image as ImageIcon,
+  Link2,
   Loader2,
+  Music,
+  Pencil,
   Play,
+  Plus,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
   Video,
+  Wand2,
   X,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -21,16 +28,18 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
-import type { TextKey } from "@/lib/i18n"
-import type { MediaItem } from "@/lib/types"
+import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import type { Lang, MediaItem } from "@/lib/types"
 import { cn, copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
 
 interface PlaygroundTabProps {
   api: ApiFn
+  lang: Lang
   media: MediaItem[]
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onMediaCreated: () => Promise<void> | void
@@ -39,10 +48,14 @@ interface PlaygroundTabProps {
 
 type StudioMode = "video" | "image"
 type VideoMode = "auto" | "edit" | "extend"
+type RefKind = "image" | "video" | "audio" | "document"
+type ResponseFormat = "url" | "b64_json"
 
 interface RefItem {
   id: string
-  dataUrl: string
+  kind: RefKind
+  url: string
+  previewUrl?: string
   name: string
   bytes: number
 }
@@ -54,6 +67,7 @@ interface StageItem {
   elapsedSec?: string
   bytes?: number
   error?: string
+  request?: Record<string, unknown>
   raw?: unknown
   prompt?: string
 }
@@ -63,13 +77,16 @@ interface PollResponse {
   status?: string
   error?: string
   url?: string
-  data?: Array<{ url?: string; bytes?: number }>
+  data?: Array<{ url?: string; b64_json?: string; bytes?: number }>
   result?: { url?: string; bytes?: number }
 }
 
 const MAX_REFS = 10
 const MAX_REF_BYTES = 40 * 1024 * 1024
 const MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+
+const REF_ACCEPT =
+  "image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,.mp3,.wav,.m4a,.ogg,.flac,.aac,application/pdf,.pdf"
 
 const VIDEO_RATIOS = [
   { val: "16:9", box: "w-6 h-3.5" },
@@ -89,6 +106,53 @@ const IMAGE_RATIOS = [
 ] as const
 
 const DURATION_PRESETS = [5, 10, 15, 30] as const
+const VIDEO_MODELS = ["muse-video-2.0", "muse-video"] as const
+const IMAGE_MODELS = ["muse-image-2.0", "muse-image"] as const
+const VIDEO_RESOLUTIONS = ["auto", "720p", "1080p"] as const
+
+function detectRefKindFromMimeOrName(mime: string, name: string): RefKind | null {
+  const m = (mime || "").toLowerCase()
+  const lower = (name || "").toLowerCase().split("?", 1)[0]
+  if (m.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif)$/.test(lower)) return "image"
+  if (m.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(lower)) return "video"
+  if (m.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|flac|aac)$/.test(lower)) return "audio"
+  if (m === "application/pdf" || lower.endsWith(".pdf")) return "document"
+  return null
+}
+
+function b64ToImageDataUrl(b64: string): string {
+  const clean = b64.trim()
+  if (clean.startsWith("data:")) return clean
+  let mime = "image/png"
+  if (clean.startsWith("/9j/")) mime = "image/jpeg"
+  else if (clean.startsWith("UklGR")) mime = "image/webp"
+  else if (clean.startsWith("R0lGOD")) mime = "image/gif"
+  return `data:${mime};base64,${clean}`
+}
+
+function summarizeJsonValue(val: unknown): unknown {
+  if (typeof val === "string") {
+    if (val.startsWith("data:") && val.length > 140) {
+      const head = val.slice(0, val.indexOf(",") + 1) || "data:...,"
+      const kb = Math.round((val.length * 3) / 4 / 1024)
+      return `${head}<base64 ${kb} KB>`
+    }
+    if (val.length > 600 && /^[A-Za-z0-9+/=\s]+$/.test(val.slice(0, 200))) {
+      const kb = Math.round((val.length * 3) / 4 / 1024)
+      return `<base64 ${kb} KB>`
+    }
+    return val
+  }
+  if (Array.isArray(val)) return val.map(summarizeJsonValue)
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = summarizeJsonValue(v)
+    }
+    return out
+  }
+  return val
+}
 
 function useElapsedSeconds(startedAt: number | null): number {
   const [sec, setSec] = useState(0)
@@ -107,18 +171,18 @@ function useElapsedSeconds(startedAt: number | null): number {
   return sec
 }
 
-async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; bytes: number }> {
+async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; bytes: number; mime: string }> {
   const resp = await fetch(url, { credentials: "same-origin" })
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   const blob = await resp.blob()
-  if (blob.size > MAX_REF_BYTES) throw new Error("Reference image exceeds 40 MB")
+  if (blob.size > MAX_REF_BYTES) throw new Error("Reference file exceeds 40 MB")
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result || ""))
     reader.onerror = () => reject(new Error("Read failed"))
     reader.readAsDataURL(blob)
   })
-  return { dataUrl, bytes: blob.size }
+  return { dataUrl, bytes: blob.size, mime: blob.type }
 }
 
 async function pollTask(
@@ -155,6 +219,7 @@ async function pollTask(
 
 export function PlaygroundTab({
   api,
+  lang,
   media,
   tr,
   onMediaCreated,
@@ -167,6 +232,20 @@ export function PlaygroundTab({
   const [videoMode, setVideoMode] = useState<VideoMode>("auto")
   const [refs, setRefs] = useState<RefItem[]>([])
   const [dragActive, setDragActive] = useState(false)
+
+  // Remote URL input toggle
+  const [urlOpen, setUrlOpen] = useState(false)
+  const [urlInput, setUrlInput] = useState("")
+  const [urlKind, setUrlKind] = useState<RefKind>("image")
+
+  // Advanced API options (collapsed by default)
+  const [advOpen, setAdvOpen] = useState(false)
+  const [videoModel, setVideoModel] = useState<string>("muse-video-2.0")
+  const [imageModel, setImageModel] = useState<string>("muse-image-2.0")
+  const [resolution, setResolution] = useState<string>("auto")
+  const [responseFormat, setResponseFormat] = useState<ResponseFormat>("url")
+  const [timeoutSec, setTimeoutSec] = useState("")
+  const [extraText, setExtraText] = useState("")
 
   const [busy, setBusy] = useState(false)
   const [startedAt, setStartedAt] = useState<number | null>(null)
@@ -184,6 +263,48 @@ export function PlaygroundTab({
       mountedRef.current = false
     }
   }, [])
+
+  // Compute per-kind indices (@Image1, @Video1, @Audio1) matching backend _reference_legend order.
+  const taggedRefs = useMemo(() => {
+    const counts: Record<RefKind, number> = { image: 0, video: 0, audio: 0, document: 0 }
+    return refs.map((item) => {
+      counts[item.kind] += 1
+      const num = counts[item.kind]
+      const fullTag =
+        item.kind === "image"
+          ? `@Image${num}`
+          : item.kind === "video"
+            ? `@Video${num}`
+            : item.kind === "audio"
+              ? `@Audio${num}`
+              : ""
+      const shortTag =
+        item.kind === "image"
+          ? `@I${num}`
+          : item.kind === "video"
+            ? `@V${num}`
+            : item.kind === "audio"
+              ? `@A${num}`
+              : `PDF${num}`
+      return { item, num, fullTag, shortTag }
+    })
+  }, [refs])
+
+  const hasRefVideo = refs.some((r) => r.kind === "video")
+
+  const activeAdvCount = useMemo(() => {
+    let n = 0
+    if (mode === "video") {
+      if (videoModel !== "muse-video-2.0") n += 1
+      if (resolution !== "auto") n += 1
+    } else {
+      if (imageModel !== "muse-image-2.0") n += 1
+      if (responseFormat !== "url") n += 1
+    }
+    if (timeoutSec.trim()) n += 1
+    if (extraText.trim()) n += 1
+    return n
+  }, [mode, videoModel, imageModel, resolution, responseFormat, timeoutSec, extraText])
 
   const switchMode = (next: StudioMode) => {
     setMode(next)
@@ -203,9 +324,17 @@ export function PlaygroundTab({
     let totalBytes = refs.reduce((sum, item) => sum + item.bytes, 0)
     let warnedLimit = false
     let warnedTotal = false
+    let warnedType = false
 
     Array.from(files).forEach((file) => {
-      if (!file.type.startsWith("image/")) return
+      const kind = detectRefKindFromMimeOrName(file.type, file.name)
+      if (!kind) {
+        if (!warnedType) {
+          toast.error(tr("studio_toast_ref_type"))
+          warnedType = true
+        }
+        return
+      }
       if (file.size > MAX_REF_BYTES) {
         toast.error(tr("studio_toast_ref_size"))
         return
@@ -237,7 +366,9 @@ export function PlaygroundTab({
               ...prev,
               {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                dataUrl,
+                kind,
+                url: dataUrl,
+                previewUrl: kind === "image" ? dataUrl : undefined,
                 name: file.name,
                 bytes: file.size,
               },
@@ -249,22 +380,85 @@ export function PlaygroundTab({
     })
   }
 
-  const insertRefTag = (index: number) => {
-    const tag = `@Image${index + 1}`
+  const handleAddRemoteUrl = () => {
+    const clean = urlInput.trim()
+    if (!clean) return
+    if (!/^https?:\/\/\S+/i.test(clean)) {
+      toast.error(tr("studio_url_invalid"))
+      return
+    }
+    if (refs.length >= MAX_REFS) {
+      toast.error(tr("studio_toast_ref_limit", { n: MAX_REFS }))
+      return
+    }
+    const guessed = detectRefKindFromMimeOrName("", clean) || urlKind
+    const label = clean.split("/").pop()?.split("?", 1)[0] || clean
+    setRefs((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        kind: guessed,
+        url: clean,
+        previewUrl: guessed === "image" ? clean : undefined,
+        name: label,
+        bytes: 0,
+      },
+    ])
+    setUrlInput("")
+    setUrlOpen(false)
+  }
+
+  const insertTag = (tag: string) => {
+    if (!tag) return
     setPrompt((prev) => (prev.includes(tag) ? prev : `${prev.trim()} ${tag}`.trim()))
   }
 
-  const attachMediaToVideo = async (url: string, label: string) => {
+  const attachMediaRef = async (
+    url: string,
+    label: string,
+    refKind: "image" | "video",
+    targetMode: StudioMode,
+    nextVideoMode?: VideoMode,
+    previewUrl?: string
+  ) => {
     try {
       const { dataUrl, bytes } = url.startsWith("data:")
         ? { dataUrl: url, bytes: Math.ceil((url.length * 3) / 4) }
         : await fetchMediaAsDataUrl(url)
-      setRefs([{ id: `${Date.now()}`, dataUrl, name: label, bytes }])
-      setMode("video")
-      if (!prompt.trim() || prompt === tr("play_default_img")) {
-        setPrompt(tr("play_default_vid"))
+      setRefs([
+        {
+          id: `${Date.now()}`,
+          kind: refKind,
+          url: dataUrl,
+          previewUrl: refKind === "image" ? dataUrl : previewUrl,
+          name: label,
+          bytes,
+        },
+      ])
+      setMode(targetMode)
+      if (targetMode === "video" && nextVideoMode) {
+        setVideoMode(nextVideoMode)
       }
-      toast.success(tr("studio_toast_attached"))
+      if (targetMode === "image" && ratio === "21:9") {
+        setRatio("16:9")
+      }
+      if (refKind === "video" && targetMode === "video") {
+        setPrompt((prev) => (prev.includes("@Video1") ? prev : `@Video1 ${prev.trim()}`.trim()))
+      } else if (targetMode === "video" && (!prompt.trim() || prompt === tr("play_default_img"))) {
+        setPrompt(tr("play_default_vid"))
+      } else if (targetMode === "image" && (!prompt.trim() || prompt === tr("play_default_vid"))) {
+        setPrompt(tr("play_default_img"))
+      }
+
+      if (targetMode === "image") {
+        toast.success(tr("studio_toast_attached_edit_img"))
+      } else if (refKind === "video" && nextVideoMode === "edit") {
+        toast.success(tr("studio_toast_attached_video_edit"))
+      } else if (refKind === "video" && nextVideoMode === "extend") {
+        toast.success(tr("studio_toast_attached_video_extend"))
+      } else {
+        toast.success(tr("studio_toast_attached"))
+      }
       window.scrollTo({ top: 0, behavior: "smooth" })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -283,7 +477,15 @@ export function PlaygroundTab({
 
     const t0 = Date.now()
     const runMode = mode
-    const refPayload = refs.map((r) => ({ url: r.dataUrl }))
+    const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
+    const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+
+    const parsedTimeout = timeoutSec.trim()
+      ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
+      : null
+    const cleanExtra = extraText.trim()
 
     setBusy(true)
     setStartedAt(t0)
@@ -291,16 +493,24 @@ export function PlaygroundTab({
     setStage(null)
     setRawOpen(false)
 
+    let requestBody: Record<string, unknown> = {}
     try {
       let finalRes: PollResponse | null
       if (runMode === "image") {
-        const body: Record<string, unknown> = {
-          model: "muse-image-2.0",
+        requestBody = {
+          model: imageModel,
           prompt: cleanPrompt,
           size: ratio,
+          response_format: responseFormat,
         }
-        if (refPayload.length) body.images = refPayload
-        const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body })
+        if (imagesPayload.length) requestBody.images = imagesPayload
+        if (videosPayload.length) requestBody.videos = videosPayload
+        if (audiosPayload.length) requestBody.audios = audiosPayload
+        if (filesPayload.length) requestBody.files = filesPayload
+        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
+        if (cleanExtra) requestBody.extra = cleanExtra
+
+        const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body: requestBody })
         if (!created.id) throw new Error("Missing image task ID")
         finalRes = await pollTask(
           api,
@@ -312,15 +522,22 @@ export function PlaygroundTab({
         )
       } else {
         const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
-        const body: Record<string, unknown> = {
-          model: "muse-video-2.0",
+        requestBody = {
+          model: videoModel,
           prompt: cleanPrompt,
           duration: parsedDur,
           size: ratio,
         }
-        if (videoMode !== "auto") body.video_mode = videoMode
-        if (refPayload.length) body.images = refPayload
-        const created = await api<{ id?: string }>("/v1/videos", { method: "POST", body })
+        if (videoMode !== "auto") requestBody.video_mode = videoMode
+        if (resolution !== "auto") requestBody.resolution = resolution
+        if (imagesPayload.length) requestBody.images = imagesPayload
+        if (videosPayload.length) requestBody.videos = videosPayload
+        if (audiosPayload.length) requestBody.audios = audiosPayload
+        if (filesPayload.length) requestBody.files = filesPayload
+        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
+        if (cleanExtra) requestBody.extra = cleanExtra
+
+        const created = await api<{ id?: string }>("/v1/videos", { method: "POST", body: requestBody })
         if (!created.id) throw new Error("Missing video task ID")
         finalRes = await pollTask(
           api,
@@ -333,21 +550,28 @@ export function PlaygroundTab({
       }
 
       if (!finalRes || !mountedRef.current) return
-      const item = runMode === "image" ? finalRes.data?.[0] : finalRes.result
+      const imgItem = runMode === "image" ? finalRes.data?.[0] : undefined
+      const vidItem = runMode === "video" ? finalRes.result : undefined
+      const resolvedUrl =
+        runMode === "image"
+          ? imgItem?.url || (imgItem?.b64_json ? b64ToImageDataUrl(imgItem.b64_json) : finalRes.url)
+          : vidItem?.url || finalRes.url
       setStage({
         kind: runMode,
         ok: true,
-        url: item?.url || finalRes.url,
-        bytes: item?.bytes,
+        url: resolvedUrl,
+        bytes: runMode === "image" ? imgItem?.bytes : vidItem?.bytes,
         elapsedSec: ((Date.now() - t0) / 1000).toFixed(1),
+        request: requestBody,
         raw: finalRes,
         prompt: cleanPrompt,
       })
       void onMediaCreated()
     } catch (err) {
       if (!mountedRef.current) return
-      const msg = err instanceof Error ? err.message : "Error"
-      setStage({ kind: runMode, ok: false, error: msg, prompt: cleanPrompt })
+      const rawMsg = err instanceof Error ? err.message : "Error"
+      const msg = translateServerMessage(rawMsg, lang) || rawMsg
+      setStage({ kind: runMode, ok: false, error: msg, request: requestBody, prompt: cleanPrompt })
       toast.error(msg)
     } finally {
       if (mountedRef.current) {
@@ -486,6 +710,7 @@ export function PlaygroundTab({
                         <button
                           key={m.val}
                           type="button"
+                          data-testid={`studio-vmode-${m.val}`}
                           onClick={() => setVideoMode(m.val)}
                           className={cn(
                             "h-8 rounded-lg border text-xs transition-colors cursor-pointer",
@@ -498,13 +723,18 @@ export function PlaygroundTab({
                         </button>
                       ))}
                     </div>
+                    {videoMode !== "auto" && !hasRefVideo && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                        {tr("studio_mode_need_video")}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* Reference Images Dropzone */}
+              {/* Multimodal Reference Media Dropzone (Image, Video, Audio, PDF + Remote URL) */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Label>{tr("label_refs")}</Label>
                     {refs.length > 0 && (
@@ -513,17 +743,67 @@ export function PlaygroundTab({
                       </span>
                     )}
                   </div>
-                  {refs.length > 0 && (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setRefs([])}
+                      data-testid="studio-add-url-toggle"
+                      onClick={() => setUrlOpen((v) => !v)}
                       className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                     >
-                      <Trash2 className="size-3" />
-                      {tr("studio_clear_refs")}
+                      <Link2 className="size-3" />
+                      {tr("studio_add_url")}
                     </button>
-                  )}
+                    {refs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRefs([])}
+                        className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        <Trash2 className="size-3" />
+                        {tr("studio_clear_refs")}
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {urlOpen && (
+                  <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
+                    <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
+                      <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
+                        <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
+                        <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
+                        <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      value={urlInput}
+                      onChange={(e) => setUrlInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault()
+                          handleAddRemoteUrl()
+                        }
+                      }}
+                      placeholder={tr("studio_url_placeholder")}
+                      className="h-8 text-xs font-mono"
+                      data-testid="studio-url-input"
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={handleAddRemoteUrl}
+                      data-testid="studio-url-add-btn"
+                    >
+                      <Plus className="size-3" />
+                      {tr("studio_url_add_btn")}
+                    </Button>
+                  </div>
+                )}
 
                 <div
                   onClick={() => fileInputRef.current?.click()}
@@ -547,9 +827,10 @@ export function PlaygroundTab({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={REF_ACCEPT}
                     multiple
                     className="hidden"
+                    data-testid="studio-ref-file-input"
                     onChange={(e) => {
                       readFiles(e.target.files)
                       e.target.value = ""
@@ -566,21 +847,45 @@ export function PlaygroundTab({
                   </div>
                 </div>
 
-                {refs.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-0.5">
-                    {refs.map((item, idx) => (
+                {taggedRefs.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
+                    {taggedRefs.map(({ item, fullTag, shortTag }) => (
                       <div
                         key={item.id}
-                        className="group relative size-14 overflow-hidden rounded-md border bg-black"
+                        title={item.name}
+                        className="group relative flex size-14 items-center justify-center overflow-hidden rounded-md border bg-muted/60"
                       >
-                        <img src={item.dataUrl} alt={item.name} className="size-full object-cover" />
+                        {item.kind === "image" && item.previewUrl ? (
+                          <img src={item.previewUrl} alt={item.name} className="size-full object-cover" />
+                        ) : item.kind === "video" && item.previewUrl ? (
+                          <>
+                            <img src={item.previewUrl} alt={item.name} className="size-full object-cover opacity-80" />
+                            <Video className="absolute size-4 text-white drop-shadow" />
+                          </>
+                        ) : item.kind === "video" ? (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <Video className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        ) : item.kind === "audio" ? (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <Music className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <FileText className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() => insertRefTag(idx)}
-                          title={`@Image${idx + 1}`}
-                          className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer"
+                          disabled={!fullTag}
+                          onClick={() => insertTag(fullTag)}
+                          title={fullTag || item.name}
+                          className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default"
                         >
-                          {`@I${idx + 1}`}
+                          {shortTag}
                         </button>
                         <button
                           type="button"
@@ -592,6 +897,131 @@ export function PlaygroundTab({
                         </button>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Advanced API Options (Model, Resolution, Response Format, Timeout, Extra) */}
+              <div className="rounded-lg border bg-muted/20">
+                <button
+                  type="button"
+                  data-testid="studio-advanced-toggle"
+                  onClick={() => setAdvOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <SlidersHorizontal className="size-3.5" />
+                    <span>{tr("studio_advanced")}</span>
+                    {activeAdvCount > 0 && (
+                      <Badge variant="info" className="h-4 px-1.5 text-[10px]">
+                        {activeAdvCount}
+                      </Badge>
+                    )}
+                  </span>
+                  {advOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                </button>
+
+                {advOpen && (
+                  <div className="space-y-3 border-t px-3 py-3" data-testid="studio-advanced-panel">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">{tr("studio_label_model")}</Label>
+                        {mode === "video" ? (
+                          <Select value={videoModel} onValueChange={setVideoModel}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {VIDEO_MODELS.map((m) => (
+                                <SelectItem key={m} value={m} className="font-mono text-xs">
+                                  {m}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <Select value={imageModel} onValueChange={setImageModel}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {IMAGE_MODELS.map((m) => (
+                                <SelectItem key={m} value={m} className="font-mono text-xs">
+                                  {m}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                      </div>
+
+                      {mode === "video" ? (
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">{tr("studio_label_resolution")}</Label>
+                          <Select value={resolution} onValueChange={setResolution}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {VIDEO_RESOLUTIONS.map((r) => (
+                                <SelectItem key={r} value={r} className="font-mono text-xs">
+                                  {r === "auto" ? tr("studio_res_auto") : r}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">{tr("studio_label_response_format")}</Label>
+                          <Select
+                            value={responseFormat}
+                            onValueChange={(v) => setResponseFormat(v as ResponseFormat)}
+                          >
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="url" className="font-mono text-xs">
+                                url
+                              </SelectItem>
+                              <SelectItem value="b64_json" className="font-mono text-xs">
+                                b64_json
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="studio-timeout" className="text-[11px]">
+                        {tr("studio_label_timeout")}
+                      </Label>
+                      <Input
+                        id="studio-timeout"
+                        type="number"
+                        min={10}
+                        max={600}
+                        value={timeoutSec}
+                        onChange={(e) => setTimeoutSec(e.target.value)}
+                        placeholder={tr("studio_timeout_placeholder")}
+                        className="h-8 text-xs font-mono bg-background"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="studio-extra" className="text-[11px]">
+                        {tr("studio_label_extra")}
+                      </Label>
+                      <Input
+                        id="studio-extra"
+                        value={extraText}
+                        onChange={(e) => setExtraText(e.target.value)}
+                        placeholder={tr("studio_extra_placeholder")}
+                        className="h-8 text-xs bg-background"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -656,34 +1086,76 @@ export function PlaygroundTab({
 
             {stage?.ok && stage.url && (
               <div className="flex flex-wrap items-center gap-1.5">
-                {stage.kind === "image" && (
+                {stage.kind === "image" ? (
+                  <>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => void attachMediaRef(stage.url!, "stage-image.png", "image", "video")}
+                    >
+                      <Play className="size-3" />
+                      {tr("studio_btn_use_video")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void attachMediaRef(stage.url!, "stage-image.png", "image", "image")}
+                    >
+                      <Pencil className="size-3" />
+                      {tr("studio_btn_edit_image")}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => void attachMediaRef(stage.url!, "stage-video.mp4", "video", "video", "edit")}
+                    >
+                      <Wand2 className="size-3" />
+                      {tr("studio_btn_edit_video")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void attachMediaRef(stage.url!, "stage-video.mp4", "video", "video", "extend")}
+                    >
+                      <Play className="size-3" />
+                      {tr("studio_btn_extend_video")}
+                    </Button>
+                  </>
+                )}
+                {!stage.url.startsWith("data:") && (
                   <Button
                     type="button"
+                    variant="outline"
                     size="xs"
-                    onClick={() => void attachMediaToVideo(stage.url!, "stage-image")}
+                    onClick={() => {
+                      const full = stage.url!.startsWith("http")
+                        ? stage.url!
+                        : `${window.location.origin}${stage.url!}`
+                      void copyToClipboard(full)
+                        .then(() => toast.success(tr("toast_copied")))
+                        .catch(() => toast.error(tr("toast_copy_fail")))
+                    }}
                   >
-                    <Play className="size-3" />
-                    {tr("studio_btn_use_video")}
+                    <Copy className="size-3" />
+                    {tr("studio_btn_copy_url")}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={() => {
-                    const full = stage.url!.startsWith("http")
-                      ? stage.url!
-                      : `${window.location.origin}${stage.url!}`
-                    void copyToClipboard(full)
-                      .then(() => toast.success(tr("toast_copied")))
-                      .catch(() => toast.error(tr("toast_copy_fail")))
-                  }}
-                >
-                  <Copy className="size-3" />
-                  {tr("studio_btn_copy_url")}
-                </Button>
                 <Button type="button" variant="outline" size="xs" asChild>
-                  <a href={stage.url} download>
+                  <a
+                    href={stage.url}
+                    download={
+                      stage.url.startsWith("data:")
+                        ? stage.kind === "image"
+                          ? `muse-image.${stage.url.startsWith("data:image/jpeg") ? "jpg" : stage.url.startsWith("data:image/webp") ? "webp" : "png"}`
+                          : "muse-video.mp4"
+                        : true
+                    }
+                  >
                     <Download className="size-3" />
                     {tr("studio_btn_download")}
                   </a>
@@ -742,7 +1214,7 @@ export function PlaygroundTab({
               )}
             </div>
 
-            {Boolean(stage?.raw) && (
+            {Boolean(stage?.raw || stage?.request) && (
               <div>
                 <button
                   type="button"
@@ -754,7 +1226,13 @@ export function PlaygroundTab({
                 </button>
                 {rawOpen && (
                   <pre className="mt-1.5 max-h-48 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-[11px]">
-                    {JSON.stringify(stage?.raw, null, 2)}
+                    {JSON.stringify(
+                      summarizeJsonValue(
+                        stage?.raw ? { request: stage.request, response: stage.raw } : { request: stage?.request }
+                      ),
+                      null,
+                      2
+                    )}
                   </pre>
                 )}
               </div>
@@ -847,19 +1325,69 @@ export function PlaygroundTab({
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">
-                        {!isVideo && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            title={tr("studio_btn_use_video")}
-                            onClick={() => void attachMediaToVideo(m.url, m.name)}
-                          >
-                            <Film className="size-3" />
-                          </Button>
+                        {isVideo ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={tr("studio_btn_edit_video")}
+                              onClick={() =>
+                                void attachMediaRef(
+                                  m.url,
+                                  m.name,
+                                  "video",
+                                  "video",
+                                  "edit",
+                                  m.thumbnail_url || undefined
+                                )
+                              }
+                            >
+                              <Wand2 className="size-3" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={tr("studio_btn_extend_video")}
+                              onClick={() =>
+                                void attachMediaRef(
+                                  m.url,
+                                  m.name,
+                                  "video",
+                                  "video",
+                                  "extend",
+                                  m.thumbnail_url || undefined
+                                )
+                              }
+                            >
+                              <Play className="size-3" />
+                            </Button>
+                          </>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={tr("studio_btn_use_video")}
+                              onClick={() => void attachMediaRef(m.url, m.name, "image", "video")}
+                            >
+                              <Film className="size-3" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={tr("studio_btn_edit_image")}
+                              onClick={() => void attachMediaRef(m.url, m.name, "image", "image")}
+                            >
+                              <Pencil className="size-3" />
+                            </Button>
+                          </>
                         )}
                         <Button type="button" variant="ghost" size="icon-xs" asChild title={tr("studio_btn_download")}>
-                          <a href={m.url} download>
+                          <a href={m.url} download={m.name}>
                             <Download className="size-3" />
                           </a>
                         </Button>

@@ -81,7 +81,7 @@ export function UpdateDialog({
   const highlights =
     lang === "vi" && status?.highlights_vi?.length
       ? status.highlights_vi
-      : lang === "en" && status?.highlights_en?.length
+      : status?.highlights_en?.length
         ? status.highlights_en
         : status?.highlights || []
 

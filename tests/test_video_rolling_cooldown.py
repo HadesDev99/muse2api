@@ -131,7 +131,7 @@ with tempfile.TemporaryDirectory() as home:
         app.ACCOUNT_POOL.acquire(kind="video", timeout=10.0)
     except app.MuseQuotaExhaustedError as exc:
         assert time.monotonic() - t0 < 1.0, "all-cooling acquire must fail fast"
-        assert "冷却中" in str(exc), str(exc)
+        assert "cooling down" in str(exc), str(exc)
     else:
         raise AssertionError("all-cooling acquire did not raise MuseQuotaExhaustedError")
     print("PASS: all-cooling pool fails fast with earliest recovery message")
@@ -155,5 +155,45 @@ with tempfile.TemporaryDirectory() as home:
     assert len(a1_obj["video_timestamps"]) == 1, a1_obj["video_timestamps"]
     assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
     print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
+
+    # 8. 7-day video limit cooldown escalates 6h -> 12h -> 24h AND woken streak>=1 accounts stay behind healthy streak=0 accounts.
+    app.store.clear_video_cooldown(a1["id"])
+    app.store.clear_video_cooldown(a2["id"])
+    app.store.clear_video_cooldown(a3["id"])
+    now = int(time.time())
+    u7_1 = app.store.mark_video_cooldown(a1["id"], "近 7 天视频额度已达上限", mode="quota")
+    assert 6 * 3600 - 30 <= (u7_1 - now) <= 6 * 3600 + 30, f"1st 7d hit must cool 6h, got {u7_1 - now}s"
+    u7_2 = app.store.mark_video_cooldown(a1["id"], "last 7 days limit reached", mode="quota")
+    assert 12 * 3600 - 30 <= (u7_2 - now) <= 12 * 3600 + 30, f"2nd 7d hit must cool 12h, got {u7_2 - now}s"
+    u7_3 = app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
+    assert 24 * 3600 - 30 <= (u7_3 - now) <= 24 * 3600 + 30, f"3rd 7d hit must cool 24h, got {u7_3 - now}s"
+
+    # Simulate a1 waking from 7d cooldown with 0 recent videos and ancient last_used,
+    # while healthy a2/a3 already generated 6 videos today (streak=0).
+    a1_ref = app.store.get_account(a1["id"])
+    a2_ref = app.store.get_account(a2["id"])
+    a3_ref = app.store.get_account(a3["id"])
+    a1_ref["video_cooldown_until"] = now - 60
+    a1_ref["video_timestamps"] = []
+    a1_ref["last_used"] = 1.0
+    a2_ref["video_timestamps"] = [now - 600] * 6
+    a2_ref["last_used"] = float(now - 5)
+    a3_ref["video_timestamps"] = [now - 600] * 4
+    a3_ref["last_used"] = float(now - 5)
+    picked_healthy = app.store.pick_account(kind="video", record_use=False)
+    assert picked_healthy["id"] == a3["id"], f"woken streak>=1 zombie cut ahead of healthy account: {picked_healthy}"
+    # Only when all healthy accounts are excluded should the woken streak>=1 account be probed.
+    picked_probe = app.store.pick_account(kind="video", exclude_ids={a2["id"], a3["id"]}, record_use=False)
+    assert picked_probe["id"] == a1["id"], f"expected fallback probe of a1, got {picked_probe}"
+    # If the probe succeeds, streak resets to 0 and a1 rejoins the healthy pool ahead of busier accounts.
+    app.store.record_video_success(a1["id"])
+    picked_recovered = app.store.pick_account(kind="video", record_use=False)
+    assert picked_recovered["id"] == a1["id"], f"recovered account should rejoin healthy pool, got {picked_recovered}"
+
+    # 9. Streaming fail-fast quota readiness waits for window phrase before cancelling.
+    assert not app.MuseEngine._streaming_quota_ready("未生成 MP4，视频额度已达上限")
+    assert app.MuseEngine._streaming_quota_ready("未生成 MP4，视频额度已达上限（last 7 days limit）")
+    assert app.MuseEngine._streaming_quota_ready("当前视频额度已用完，请稍后再试。")
+    print("PASS: 7d escalation (6h/12h/24h), anti-inversion scheduling, and streaming fail-fast")
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

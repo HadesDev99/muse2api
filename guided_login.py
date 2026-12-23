@@ -25,6 +25,67 @@ from proxy import HTTPProxyRelay, proxy_capacity_error, public_proxy
 log = logging.getLogger("muse2api.guided_login")
 
 MUSE_LOGIN_URL = "https://muse.ai/"
+MAX_CONCURRENT_BROWSE_SESSIONS = 4
+_EPHEMERAL_AUTH_COOKIES = frozenset({
+    "hatch_native_auth_csrf",
+    "hatch_native_auth_state",
+    "hatch_native_auth_temp",
+    "hatch_native_auth_save_login",
+    "hatch_native_auth_provider_sso",
+    "hatch_native_auth_provider_disclosure",
+    "hatch_native_auth_provider_completion",
+    "oauth_csrf_token",
+    "hatch_post_login_oauth_url",
+})
+
+
+def build_seed_cookies(
+    cookies: dict[str, str] | None,
+    expires: dict[str, int] | None = None,
+    site_host: str = "muse.ai",
+) -> list[dict[str, Any]]:
+    """Build CDP Network.setCookie payloads for pre-seeding an account session."""
+    host = str(site_host or "muse.ai").strip().lstrip(".").lower() or "muse.ai"
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    for name, value in (cookies or {}).items():
+        if not name or not value or name in _EPHEMERAL_AUTH_COOKIES:
+            continue
+        exp_val: float | None = None
+        raw_exp = (expires or {}).get(name)
+        if raw_exp:
+            try:
+                num = float(raw_exp)
+                if num > 0:
+                    exp_val = num if num > now + 300 else (now + 300)
+            except (TypeError, ValueError):
+                exp_val = None
+        if name.startswith("__Host-"):
+            item: dict[str, Any] = {
+                "name": name,
+                "value": str(value),
+                "url": f"https://{host}/",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True,
+                "sameSite": "Strict",
+            }
+            if exp_val is not None:
+                item["expires"] = exp_val
+            out.append(item)
+            continue
+        for dom in (f".{host}", host):
+            item = {
+                "name": name,
+                "value": str(value),
+                "domain": dom,
+                "path": "/",
+                "secure": True,
+            }
+            if exp_val is not None:
+                item["expires"] = exp_val
+            out.append(item)
+    return out
 
 
 def is_running_in_docker() -> bool:
@@ -539,6 +600,8 @@ class GuidedLoginManager:
         self._secrets: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._bridges: dict[str, CDPPageBridge] = {}
+        self._clients: dict[str, SimpleCDPClient] = {}
+        self._meta: dict[str, dict[str, Any]] = {}
         self._viewers: dict[str, set[Any]] = {}
 
     @staticmethod
@@ -604,12 +667,97 @@ class GuidedLoginManager:
     async def handle_viewer_message(self, session_id: str, msg: dict[str, Any]) -> None:
         if not isinstance(msg, dict):
             return
-        if msg.get("type") == "cancel":
+        action = msg.get("type")
+        if action == "cancel":
             await self.cancel_session(session_id)
+            return
+        if action == "sync_cookies":
+            await self.sync_session_cookies(session_id, close_after=False)
+            return
+        if action == "save_and_close":
+            await self.sync_session_cookies(session_id, close_after=True)
             return
         bridge = self._bridges.get(session_id)
         if bridge is not None:
             await bridge.handle_client_action(msg)
+
+    async def sync_session_cookies(
+        self,
+        session_id: str,
+        *,
+        close_after: bool = False,
+    ) -> dict[str, Any]:
+        session = self._sessions.get(session_id)
+        meta = self._meta.get(session_id)
+        client = self._clients.get(session_id)
+        if not session or not meta or client is None:
+            res = {"ok": False, "error": "Browser session is not ready"}
+            await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
+            return res
+
+        store = meta["store"]
+        site_host = meta["site_host"]
+        account_id = str(meta.get("account_id") or "")
+        label = str(meta.get("label") or "")
+
+        try:
+            raw = await asyncio.to_thread(client.call, "Storage.getCookies")
+            live_cookies, live_exp, ok = extract_muse_cookies(raw.get("cookies") or [], site_host)
+        except Exception as exc:
+            res = {"ok": False, "error": f"Failed to read browser cookies: {exc}"}
+            await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
+            return res
+
+        if not ok:
+            res = {"ok": False, "error": "No active hatch_sess cookie found in browser"}
+            await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
+            return res
+
+        # Preserve companion cookies (e.g. One-Tap) when still on the same Muse session.
+        existing = store.get_account(account_id) if account_id else None
+        existing_ck = dict((existing or {}).get("cookies") or {})
+        existing_exp = dict((existing or {}).get("cookies_exp") or {})
+        if existing_ck and existing_ck.get("hatch_sess") == live_cookies.get("hatch_sess"):
+            merged_ck = {k: v for k, v in {**existing_ck, **live_cookies}.items()
+                         if v and k not in _EPHEMERAL_AUTH_COOKIES}
+            merged_exp = {k: int(v) for k, v in {**existing_exp, **live_exp}.items()
+                          if int(v) > 0 and k not in _EPHEMERAL_AUTH_COOKIES}
+        else:
+            merged_ck = {k: v for k, v in live_cookies.items()
+                         if v and k not in _EPHEMERAL_AUTH_COOKIES}
+            merged_exp = {k: int(v) for k, v in live_exp.items()
+                          if int(v) > 0 and k not in _EPHEMERAL_AUTH_COOKIES}
+
+        acc, updated = self._persist_cookies(
+            store=store,
+            cookies=merged_ck,
+            cookies_exp=merged_exp,
+            label=label,
+            account_id=account_id,
+            proxy=None,
+            save_proxy=False,
+        )
+        now_ts = int(time.time())
+        session["cookie_count"] = len(merged_ck)
+        session["expires_at"] = acc.get("expires_at")
+        session["synced_at"] = now_ts
+        session["updated"] = updated
+        if close_after:
+            meta["close_requested"] = True
+            session["status"] = "succeeded"
+            session["message"] = f"Saved cookies and closed: {acc.get('label')} ({acc.get('id')})"
+        res = {
+            "ok": True,
+            "account_id": acc.get("id"),
+            "label": acc.get("label"),
+            "cookie_count": len(merged_ck),
+            "expires_at": acc.get("expires_at"),
+            "synced_at": now_ts,
+            "closed": bool(close_after),
+        }
+        await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
+        await self._broadcast_to_viewers(session_id, {"type": "status", **session})
+        return res
 
     async def wait_session(self, session_id: str) -> dict[str, Any] | None:
         task = self._tasks.get(session_id)
@@ -633,31 +781,90 @@ class GuidedLoginManager:
         start_url: str = MUSE_LOGIN_URL,
         site_host: str = "muse.ai",
         on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        mode: str = "login",
+        initial_cookies: dict[str, str] | None = None,
+        initial_cookies_exp: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
-            raise ValueError("未检测到可用 Chrome/Chromium，请使用本地脚本登录")
+            raise ValueError("Chrome/Chromium not found")
 
+        session_mode = "browse" if mode == "browse" else "login"
         target_aid = str(account_id or "").strip()
-        if target_aid and not store.get_account(target_aid):
-            raise ValueError(f"账号不存在: {target_aid}")
+        existing_acc = store.get_account(target_aid) if target_aid else None
+        if target_aid and not existing_acc:
+            raise ValueError(f"Account not found: {target_aid}")
+        if session_mode == "browse" and not existing_acc:
+            raise ValueError("account_id is required for browse mode")
 
-        for active_id, active_session in list(self._sessions.items()):
-            if active_session.get("status") in {"starting", "waiting_login", "saving"}:
-                await self.cancel_session(active_id)
+        effective_label = str(label or "").strip() or (
+            str(existing_acc.get("label") or "").strip() if existing_acc else ""
+        )
+        seed_cookies = (
+            dict(initial_cookies)
+            if initial_cookies is not None
+            else (dict(existing_acc.get("cookies") or {}) if (session_mode == "browse" and existing_acc) else {})
+        )
+        seed_exp = (
+            dict(initial_cookies_exp)
+            if initial_cookies_exp is not None
+            else (dict(existing_acc.get("cookies_exp") or {}) if (session_mode == "browse" and existing_acc) else {})
+        )
+
+        active_states = {"starting", "waiting_login", "browsing", "saving"}
+        if session_mode == "browse":
+            for active_id, active_session in list(self._sessions.items()):
+                if (
+                    active_session.get("status") in active_states
+                    and active_session.get("mode") == "browse"
+                    and active_session.get("account_id") == target_aid
+                ):
+                    await self.cancel_session(active_id)
+            active_browse = sum(
+                1 for s in self._sessions.values()
+                if s.get("status") in active_states and s.get("mode") == "browse"
+            )
+            if active_browse >= MAX_CONCURRENT_BROWSE_SESSIONS:
+                raise RuntimeError(
+                    f"Too many open browser sessions (max {MAX_CONCURRENT_BROWSE_SESSIONS}), close one first"
+                )
+        else:
+            for active_id, active_session in list(self._sessions.items()):
+                if (
+                    active_session.get("status") in active_states
+                    and active_session.get("mode", "login") != "browse"
+                ):
+                    await self.cancel_session(active_id)
 
         session_id = uuid.uuid4().hex[:12]
         access_token = secrets.token_urlsafe(24)
         self._secrets[session_id] = access_token
         self._viewers[session_id] = set()
+        self._meta[session_id] = {
+            "store": store,
+            "site_host": str(site_host or "muse.ai"),
+            "account_id": target_aid,
+            "label": effective_label,
+            "close_requested": False,
+        }
+        max_timeout = 3600 if session_mode == "browse" else 900
+        min_timeout = 60 if session_mode == "browse" else 30
+        clamped_timeout = max(min_timeout, min(max_timeout, int(timeout)))
+
         self._sessions[session_id] = {
             "session_id": session_id,
+            "mode": session_mode,
             "status": "starting",
-            "message": "正在启动临时浏览器…",
+            "message": (
+                f"Opening browser for {effective_label or target_aid}..."
+                if session_mode == "browse"
+                else "Starting temporary browser..."
+            ),
             "account_id": target_aid or None,
-            "label": str(label or "").strip() or None,
-            "cookie_count": 0,
-            "expires_at": None,
+            "label": effective_label or None,
+            "cookie_count": len(seed_cookies) if session_mode == "browse" else 0,
+            "expires_at": existing_acc.get("expires_at") if existing_acc else None,
+            "synced_at": None,
             "updated": False,
             "error": None,
             "cancelled": False,
@@ -672,15 +879,18 @@ class GuidedLoginManager:
                 session_id=session_id,
                 chrome_path=str(caps["chrome_path"]),
                 store=store,
-                label=str(label or "").strip(),
+                label=effective_label,
                 account_id=target_aid,
-                timeout=max(30, min(900, int(timeout))),
+                timeout=clamped_timeout,
                 headless=bool(headless),
                 proxy=proxy,
                 save_proxy=bool(save_proxy and proxy),
                 start_url=str(start_url or MUSE_LOGIN_URL),
                 site_host=str(site_host or "muse.ai"),
                 on_tick=on_tick,
+                mode=session_mode,
+                initial_cookies=seed_cookies if session_mode == "browse" else None,
+                initial_cookies_exp=seed_exp if session_mode == "browse" else None,
             )
         )
         self._tasks[session_id] = task
@@ -691,9 +901,13 @@ class GuidedLoginManager:
         if not session:
             return False
         session["cancelled"] = True
-        if session["status"] in {"starting", "waiting_login", "saving"}:
+        if session["status"] in {"starting", "waiting_login", "browsing", "saving"}:
             session["status"] = "cancelled"
-            session["message"] = "已取消引导登录"
+            session["message"] = (
+                "Browser session closed"
+                if session.get("mode") == "browse"
+                else "Guided login cancelled"
+            )
             await self._broadcast_to_viewers(session_id, {"type": "status", **session})
         task = self._tasks.get(session_id)
         if task and not task.done():
@@ -732,11 +946,11 @@ class GuidedLoginManager:
                 cookies_exp=cookies_exp or None,
                 expiry_anchor=int(time.time()),
                 ok=True,
-                note="会话有效",
+                note="Session valid",
                 **extra,
             )
             if not acc:
-                raise RuntimeError(f"账号不存在: {account_id}")
+                raise RuntimeError(f"Account not found: {account_id}")
             return acc, True
         final_label = label or f"muse-{time.strftime('%m%d-%H%M')}"
         acc = store.add_account(cookies, label=final_label, cookies_exp=cookies_exp or None)
@@ -759,8 +973,12 @@ class GuidedLoginManager:
         start_url: str = MUSE_LOGIN_URL,
         site_host: str = "muse.ai",
         on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        mode: str = "login",
+        initial_cookies: dict[str, str] | None = None,
+        initial_cookies_exp: dict[str, int] | None = None,
     ) -> None:
         session = self._sessions[session_id]
+        session_mode = "browse" if mode == "browse" else "login"
         profile_dir = tempfile.mkdtemp(prefix="muse2api-guided-")
         port = allocate_ephemeral_port()
         proc: subprocess.Popen | None = None
@@ -773,6 +991,7 @@ class GuidedLoginManager:
             await self._broadcast_to_viewers(session_id, {"type": "status", **session})
 
         try:
+            launch_url = "about:blank" if (session_mode == "browse" and initial_cookies) else start_url
             cmd = [
                 chrome_path,
                 f"--remote-debugging-port={port}",
@@ -794,7 +1013,7 @@ class GuidedLoginManager:
                 cmd.extend(["--headless=new", "--disable-gpu"])
                 if is_running_in_docker():
                     cmd.append("--no-sandbox")
-            cmd.append(start_url)
+            cmd.append(launch_url)
 
             popen_kwargs: dict[str, Any] = {
                 "stdout": subprocess.DEVNULL,
@@ -815,7 +1034,11 @@ class GuidedLoginManager:
 
             while time.monotonic() < deadline and not session["cancelled"]:
                 if proc.poll() is not None:
-                    raise RuntimeError("浏览器窗口已关闭，登录未完成")
+                    raise RuntimeError(
+                        "Browser window closed"
+                        if session_mode == "browse"
+                        else "Browser window closed before login completed"
+                    )
                 try:
                     if not ws_url:
                         version = await asyncio.to_thread(
@@ -842,10 +1065,11 @@ class GuidedLoginManager:
             if session["cancelled"]:
                 return
             if not ws_url or not page_ws_url:
-                raise TimeoutError(f"等待登录超时（超过 {timeout} 秒）")
+                raise TimeoutError(f"Browser start timed out after {timeout}s")
 
             client = SimpleCDPClient(ws_url, timeout=10.0)
             await asyncio.to_thread(client.connect)
+            self._clients[session_id] = client
 
             async def _on_frame(frame_payload: dict[str, Any]) -> None:
                 await self._broadcast_to_viewers(session_id, frame_payload)
@@ -864,8 +1088,75 @@ class GuidedLoginManager:
             await bridge.start()
             self._bridges[session_id] = bridge
 
+            if session_mode == "browse":
+                if initial_cookies:
+                    for ck_param in build_seed_cookies(initial_cookies, initial_cookies_exp, site_host):
+                        try:
+                            await bridge.call("Network.setCookie", ck_param)
+                        except Exception as exc:
+                            log.debug("Browse seed cookie %s ignored: %s", ck_param.get("name"), exc)
+                    await bridge.call("Page.navigate", {"url": start_url})
+
+                session["status"] = "browsing"
+                session["message"] = f"Browser ready: {label or account_id}"
+                await _push_status()
+
+                known_targets: set[str] = {current_page_ws}
+                while time.monotonic() < deadline and not session["cancelled"]:
+                    meta = self._meta.get(session_id)
+                    if meta and meta.get("close_requested"):
+                        await asyncio.sleep(0.4)
+                        return
+                    if proc.poll() is not None:
+                        session["status"] = "cancelled"
+                        session["message"] = "Browser window closed"
+                        await _push_status()
+                        return
+                    try:
+                        targets = await asyncio.to_thread(
+                            _http_get_json, f"http://127.0.0.1:{port}/json/list", 1.5
+                        )
+                    except Exception:
+                        targets = []
+                    pages = [
+                        tgt
+                        for tgt in (targets if isinstance(targets, list) else [])
+                        if isinstance(tgt, dict)
+                        and tgt.get("type") == "page"
+                        and tgt.get("webSocketDebuggerUrl")
+                    ]
+                    if pages:
+                        page_map = {str(p["webSocketDebuggerUrl"]): p for p in pages}
+                        new_ws = [ws for ws in page_map if ws not in known_targets]
+                        if new_ws:
+                            target_ws = new_ws[0]
+                            known_targets.update(page_map.keys())
+                        elif current_page_ws in page_map:
+                            target_ws = current_page_ws
+                        else:
+                            target_ws = str(pages[0]["webSocketDebuggerUrl"])
+                            known_targets.add(target_ws)
+
+                        if target_ws != current_page_ws:
+                            current_page_ws = target_ws
+                            try:
+                                await bridge.switch_target(target_ws)
+                            except Exception as exc:
+                                log.debug("Browse switch_target failed: %s", exc)
+                        target_url = str(page_map[target_ws].get("url") or "")
+                        if target_url and target_url != "about:blank" and target_url != session.get("url"):
+                            session["url"] = target_url
+                            await _push_status()
+                    await asyncio.sleep(1.5)
+
+                if not session["cancelled"] and not (self._meta.get(session_id) or {}).get("close_requested"):
+                    session["status"] = "cancelled"
+                    session["message"] = f"Browser session timed out after {timeout}s"
+                    await _push_status()
+                return
+
             session["status"] = "waiting_login"
-            session["message"] = "等待用户在浏览器画面中完成 Muse 登录…"
+            session["message"] = "Waiting for Muse login in browser..."
             await _push_status()
 
             captured_cookies: dict[str, str] | None = None
@@ -873,7 +1164,7 @@ class GuidedLoginManager:
 
             while time.monotonic() < deadline and not session["cancelled"]:
                 if proc.poll() is not None:
-                    raise RuntimeError("浏览器窗口已关闭，登录未完成")
+                    raise RuntimeError("Browser window closed before login completed")
                 try:
                     targets = await asyncio.to_thread(
                         _http_get_json, f"http://127.0.0.1:{port}/json/list", 1.5
@@ -939,10 +1230,10 @@ class GuidedLoginManager:
             if session["cancelled"]:
                 return
             if not captured_cookies:
-                raise TimeoutError(f"等待登录超时（超过 {timeout} 秒）")
+                raise TimeoutError(f"Login timed out after {timeout}s")
 
             session["status"] = "saving"
-            session["message"] = "正在保存账号凭证到账号池…"
+            session["message"] = "Saving account cookies..."
             await _push_status()
 
             acc, updated = self._persist_cookies(
@@ -961,25 +1252,27 @@ class GuidedLoginManager:
             session["expires_at"] = acc.get("expires_at")
             session["updated"] = updated
             session["message"] = (
-                f"已更新账号: {acc.get('label')} ({acc.get('id')})"
+                f"Updated account: {acc.get('label')} ({acc.get('id')})"
                 if updated
-                else f"已添加账号: {acc.get('label')} ({acc.get('id')})"
+                else f"Added account: {acc.get('label')} ({acc.get('id')})"
             )
             await _push_status()
             await asyncio.sleep(1.5)
         except asyncio.CancelledError:
             session["status"] = "cancelled"
-            session["message"] = "已取消引导登录"
+            session["message"] = "Guided login cancelled"
             await _push_status()
         except Exception as exc:
             log.warning("[GUIDED_LOGIN] Session %s failed: %s", session_id, exc)
             if not session["cancelled"]:
                 session["status"] = "failed"
                 session["error"] = str(exc)
-                session["message"] = f"引导登录失败: {exc}"
+                session["message"] = f"Guided login failed: {exc}"
                 await _push_status()
         finally:
             self._bridges.pop(session_id, None)
+            self._clients.pop(session_id, None)
+            self._meta.pop(session_id, None)
             if bridge is not None:
                 await bridge.close()
             if client is not None:

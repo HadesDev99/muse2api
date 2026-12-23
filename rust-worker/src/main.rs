@@ -30,8 +30,9 @@ use tokio_util_stream::ReceiverStream;
 use uuid::Uuid;
 
 use crate::media::{
-    builtin_prompt_re, clean_text, extract_candidates, extract_done_text, is_media_status_pending,
-    is_quota_exhausted, is_service_busy, media_refusal_text, pick_ext, Candidate, VIDEO_EXTS,
+    builtin_prompt_re, extract_candidates, extract_done_text, is_media_status_pending,
+    is_quota_exhausted, is_service_busy, is_streaming_quota_ready, media_refusal_text, pick_ext,
+    summarize_model_error, Candidate, VIDEO_EXTS,
 };
 use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
@@ -334,7 +335,7 @@ async fn download_candidate(
     let kind = if VIDEO_EXTS.contains(&ext) { "video" } else { "image" };
     if expect == "video" && kind != "video" {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(format!("期望生成视频，但提取成品类型为图片 ({ext})"));
+        return Err(format!("Expected video output, got image ({ext})"));
     }
     let filename = format!("{}{}", Uuid::new_v4().simple(), ext);
     let dst = media_dir.join(&filename);
@@ -568,7 +569,14 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(t) = pl.get("text").and_then(|v| v.as_str()) {
                         if !mid.is_empty() {
-                            msg_texts.entry(mid.to_string()).or_default().push_str(t);
+                            let acc = msg_texts.entry(mid.to_string()).or_default();
+                            acc.push_str(t);
+                            if is_streaming_quota_ready(acc) {
+                                let cancel_body = json!({"session_id": session_id}).to_string();
+                                let _ = conn.send_req("POST", "/chat/cancel", cancel_body.as_bytes()).await;
+                                result = Some(Err(("quota", summarize_model_error(acc, "quota"))));
+                                break 'push;
+                            }
                         }
                     }
                 } else if evn == "delta.message_done" {
@@ -632,12 +640,12 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         if is_quota_exhausted(&full_txt) {
                             result = Some(Err((
                                 "quota",
-                                format!("账号视频/媒体额度已耗尽: {}", clean_text(&full_txt, 240)),
+                                summarize_model_error(&full_txt, "quota"),
                             )));
                             break 'push;
                         }
                         if let Some(refusal) = media_refusal_text(&full_txt, &req.expect) {
-                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                            result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
                             break 'push;
                         }
                         if req.expect == "video"
@@ -710,19 +718,15 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if is_daemon_idle(&mut conn).await {
-                        let clean = clean_text(&last_asst_txt, 240);
                         if is_quota_exhausted(&last_asst_txt) {
-                            result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
+                            result = Some(Err(("quota", summarize_model_error(&last_asst_txt, "quota"))));
                         } else if is_service_busy(&last_asst_txt) {
-                            result = Some(Err((
-                                "busy",
-                                format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
-                            )));
+                            result = Some(Err(("busy", summarize_model_error(&last_asst_txt, "busy"))));
                         } else if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
-                            result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                            result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
                         } else {
                             // Assistant went idle with non-refusal text (no file delivered): allow account retry.
-                            result = Some(Err(("generation", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                            result = Some(Err(("generation", summarize_model_error(&last_asst_txt, "text_only"))));
                         }
                         break 'push;
                     }
@@ -861,7 +865,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 Err(e) => {
                     reconnects += 1;
                     if reconnects > 4 || Instant::now() >= deadline {
-                        result = Some(Err(("generation", format!("Noise 轮询断连: {e}"))));
+                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -874,7 +878,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                         Err(ce) => {
                             if reconnects >= 4 || Instant::now() >= deadline {
-                                result = Some(Err(("generation", format!("Noise 重连失败: {ce}"))));
+                                result = Some(Err(("generation", format!("Failed to reconnect to Muse VM session: {ce}"))));
                                 break;
                             }
                             continue;
@@ -885,7 +889,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             let elapsed = t_sent.elapsed().as_secs_f64();
             if h_code == 404 {
                 if elapsed > 30.0 {
-                    result = Some(Err(("generation", "Muse 未建立生成会话 (history 404)".into())));
+                    result = Some(Err(("generation", "Muse did not create generation session (404)".into())));
                     break;
                 }
                 continue;
@@ -989,7 +993,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 if quota_stable >= 2 && elapsed > 4.0 {
                     result = Some(Err((
                         "quota",
-                        format!("账号视频/媒体额度已耗尽: {}", clean_text(&cur_txt, 240)),
+                        summarize_model_error(&cur_txt, "quota"),
                     )));
                     break;
                 }
@@ -998,25 +1002,21 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
                 refusal_stable += 1;
                 if refusal_stable >= 3 && elapsed > 6.0 {
-                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                    result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
                     break;
                 }
                 continue;
             }
             let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
-                let clean = clean_text(&cur_txt, 240);
                 if is_quota_exhausted(&cur_txt) {
-                    result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
+                    result = Some(Err(("quota", summarize_model_error(&cur_txt, "quota"))));
                 } else if is_service_busy(&cur_txt) {
-                    result = Some(Err((
-                        "busy",
-                        format!("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}"),
-                    )));
+                    result = Some(Err(("busy", summarize_model_error(&cur_txt, "busy"))));
                 } else if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
-                    result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
+                    result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
                 } else {
-                    result = Some(Err(("generation", format!("模型未生成媒体，仅返回文本: {clean}"))));
+                    result = Some(Err(("generation", summarize_model_error(&cur_txt, "text_only"))));
                 }
                 break;
             }
@@ -1033,7 +1033,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     } else {
         conn.close().await;
     }
-    result.unwrap_or_else(|| Err(("generation", "等待生成超时，未出现新的生成结果".into())))
+    result.unwrap_or_else(|| Err(("generation", "Generation timed out with no output media".into())))
 }
 
 async fn cleanup_uploads(conn: &mut NoiseConn, paths: &[String]) {
@@ -1278,7 +1278,7 @@ async fn run_chat_stream(
     if !finished && sent.is_empty() {
         let _ = send_ndjson(
             &tx,
-            json!({"type": "error", "error_kind": "generation", "message": "等待助手回复超时"}),
+            json!({"type": "error", "error_kind": "generation", "message": "Timed out waiting for Muse reply"}),
         )
         .await;
     } else if !tx.is_closed() {

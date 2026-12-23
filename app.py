@@ -56,13 +56,14 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import CFG
-from noise_client import NOISE_AVAILABLE, close_warm_connections, seed_session_vm, warm_pool_count
+from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import (MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
+                    MuseSessionUnavailable, MuseVmResetBlockedError)
 import shutil
 from auto_import import auto_import_manager, find_existing_account_by_label, parse_import_lines
 from guided_login import guided_login_manager
@@ -76,7 +77,8 @@ from store import (
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
-from proxy_pool import ProxyPoolError, ProxyPoolManager
+from proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
+                        guess_timezone, is_proxy_quality_eligible)
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -157,7 +159,11 @@ def _seed_overload_from_tasks(tasks, now: float | None = None):
     newest = 0.0
     for task in tasks:
         text = f"{task.get('error') or ''} {task.get('last_error') or ''}"
-        if "媒体服务暂时不可用" not in text:
+        if (
+            "媒体服务暂时不可用" not in text
+            and "media service overloaded" not in text.lower()
+            and "overloaded (503)" not in text.lower()
+        ):
             continue
         try:
             newest = max(newest, float(task.get("updated_at") or 0))
@@ -262,12 +268,12 @@ class AccountPoolManager:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
-                    raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
+                    raise MuseGenerationError("All accounts are busy, wait timed out")
 
                 if account_id:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
-                        raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                        raise MuseAuthError(f"Account {account_id} not found or disabled")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -292,23 +298,23 @@ class AccountPoolManager:
                             if hasattr(self.store, "has_live_account")
                             else any(a.get("enabled", True) and a.get("cookies") for a in self.store.accounts))
                 if not has_live:
-                    raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                    raise MuseAuthError("No available accounts, import cookies first")
                 if not account_id and extra:
                     has_non_extra = (self.store.has_live_account(extra)
                                      if hasattr(self.store, "has_live_account")
                                      else any(a.get("enabled", True) and a.get("cookies") and a["id"] not in extra
                                               for a in self.store.accounts))
                     if not has_non_extra:
-                        raise MuseGenerationError("所有可用账号均已尝试，无更多备用账号")
+                        raise MuseGenerationError("All available accounts tried, no fallback left")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
                     earliest = self.store.earliest_video_cooldown(extra)
                     if earliest and earliest > int(time.time()):
                         mins = max(1, int((earliest - time.time()) / 60))
                         wake = time.strftime("%H:%M", time.localtime(earliest))
                         raise MuseQuotaExhaustedError(
-                            f"当前可用账号的 24 小时视频额度均在冷却中，最早约 {mins} 分钟后（{wake}）自动恢复"
+                            f"All video accounts are cooling down, earliest recovery in ~{mins}m ({wake})"
                         )
-                    raise MuseQuotaExhaustedError("暂无未冷却的可用视频账号，请稍后再试或导入新账号")
+                    raise MuseQuotaExhaustedError("All video accounts are cooling down, retry later or add accounts")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -354,9 +360,9 @@ def _account_operation(aid: str):
     with ACCOUNT_POOL.cond:
         account = store.get_account(aid)
         if not account:
-            raise HTTPException(404, "账号不存在")
+            raise HTTPException(404, "Account not found")
         if aid in ACCOUNT_POOL.busy_accounts:
-            raise HTTPException(409, "账号正在执行任务或检测，请稍后再试")
+            raise HTTPException(409, "Account is busy, retry later")
         ACCOUNT_POOL.busy_accounts.add(aid)
         account = copy.deepcopy(account)
     try:
@@ -407,23 +413,21 @@ async def _validation_exc(request: Request, exc: RequestValidationError):
               for error in exc.errors()]
     if request.url.path.startswith("/v1/"):
         return JSONResponse(status_code=422, content={"error": {
-            "message": "请求参数校验失败：" + str(errors)[:400],
+            "message": "Request validation failed: " + str(errors)[:400],
             "type": "invalid_request_error", "param": None, "code": 422}})
     return JSONResponse(status_code=422, content={"detail": errors})
 
 MODELS = [
     {"id": "muse-spark", "object": "model", "owned_by": "muse",
-     "description": "Muse Spark —— 文本 / 代码对话（网页免费额度，支持流式）"},
+     "description": "Muse Spark: text and code chat (free web quota, streaming)"},
     {"id": "muse-image", "object": "model", "owned_by": "muse",
-     "description": "Muse Image —— 文生图 / 图像编辑（网页免费额度）"},
+     "description": "Muse Image: text to image and image editing (free web quota)"},
     {"id": "muse-video", "object": "model", "owned_by": "muse",
-     "description": "Muse Video —— 文生视频 / 图生视频（网页免费额度）"},
-    # Meta 2026-12-16 发布的新一代模型（官方 API 名）。网页按 agent 自动路由，
-    # 这两个名字与 muse-image / muse-video 走同一条网页通道，方便按官方模型名配置的客户端直接用。
+     "description": "Muse Video: text to video and image to video (free web quota)"},
     {"id": "muse-image-2.0", "object": "model", "owned_by": "muse",
-     "description": "Muse Image 2 —— 文生图 / 多图参考编辑，文字渲染更好（网页自动路由，等同 muse-image）"},
+     "description": "Muse Image 2: multi-reference editing and improved text rendering (auto-routed)"},
     {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
-     "description": "Muse Video 2 —— 4–30 秒、6 种画幅、原生音画同步，支持视频编辑 / 续拍（网页自动路由，等同 muse-video）"},
+     "description": "Muse Video 2: 4 to 30s, 6 aspect ratios, native synced audio, edit and extend"},
 ]
 
 # 下游（Codex / Cline / 各种客户端）习惯按 OpenAI、Anthropic 的名字传模型，
@@ -709,7 +713,7 @@ def auth(
 ):
     if _is_authenticated_request(request, authorization, x_api_key):
         return True
-    raise HTTPException(401, "API key 无效或缺失 (需提供 x-api-key 或 Authorization: Bearer)")
+    raise HTTPException(401, "Invalid or missing API key (provide x-api-key or Authorization: Bearer)")
 
 
 class AdminSetupRequest(BaseModel):
@@ -819,21 +823,21 @@ engine.cookie_sink = _persist_session_cookies
 
 
 def _format_keepalive_note(vm_state: str | None, one_tap_renewed: bool = False, auto: bool = True) -> str:
-    """Format a concise session/keepalive note without alarming raw VM: UNKNOWN states."""
+    """Format a concise English session/keepalive note without alarming raw VM: UNKNOWN states."""
     st = (vm_state or "").strip().upper()
     if st in ("", "RUNNING"):
         vm_tag = ""
     elif st in ("UNKNOWN", "IDLE", "STOPPED", "SUSPENDED", "PAUSED"):
-        vm_tag = "（VM 待机）"
+        vm_tag = " (VM standby)"
     elif st == "DISABLED":
-        vm_tag = "（VM 已禁用）"
+        vm_tag = " (VM disabled)"
     else:
-        vm_tag = f"（VM: {st}）"
+        vm_tag = f" (VM: {st})"
     if auto:
-        ot_note = "免密续签30天，" if one_tap_renewed else ""
-        return f"会话有效，{ot_note}自动保活{vm_tag}"
-    ot_tag = "，免密续签30天" if one_tap_renewed else ""
-    return f"会话正常{ot_tag}{vm_tag}"
+        ot_note = "One-Tap 30d renewed, " if one_tap_renewed else ""
+        return f"Session valid, {ot_note}auto keep-alive{vm_tag}"
+    ot_tag = ", One-Tap 30d renewed" if one_tap_renewed else ""
+    return f"Session valid{ot_tag}{vm_tag}"
 
 
 def _fetch_account_quota_http(aid: str, cookies: dict, cookies_exp: dict | None,
@@ -923,7 +927,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=timeout)
             if not slot_acquired:
-                _put(("error", MuseGenerationError("等待对话并发槽位超时")))
+                _put(("error", MuseGenerationError("Timed out waiting for chat slot")))
                 return
             for attempt in range(2):
                 if stop_event.is_set():
@@ -1175,6 +1179,10 @@ class AccountPatch(BaseModel):
     proxy_pool_id: str | None = None
 
 
+class AccountResetVmRequest(BaseModel):
+    proxy_pool_id: str | None = None
+
+
 class ProxyTestRequest(BaseModel):
     proxy: AccountProxy | None = None
     proxy_pool_id: str | None = None
@@ -1186,6 +1194,7 @@ class ProxyPoolAddRequest(BaseModel):
     username: str = ""
     password: str = ""
     batch: str = ""
+    verify: bool = True
 
 
 class ProxyPoolWgItem(BaseModel):
@@ -1197,6 +1206,7 @@ class ProxyPoolWgRequest(BaseModel):
     name: str = ""
     config: str = ""
     items: list[ProxyPoolWgItem] = Field(default_factory=list)
+    verify: bool = True
 
 
 class ProxyPoolPatchRequest(BaseModel):
@@ -1218,6 +1228,11 @@ class GuidedLoginStartRequest(BaseModel):
     proxy: AccountProxy | None = None
     proxy_pool_id: str = ""
     save_proxy: bool = True
+
+
+class OpenAccountBrowserRequest(BaseModel):
+    timeout: int = Field(default=1800, ge=60, le=3600)
+    start_url: str = ""
 
 
 class AutoImportParseRequest(BaseModel):
@@ -1257,7 +1272,7 @@ def _reference_list(images: list | None, legacy: list[Any], field: str,
     """
     primary = next((ref for value in legacy if (ref := _image_value(value))), None)
     if primary and images:
-        raise HTTPException(400, f"{field} 不能与旧版单图字段同时使用")
+        raise HTTPException(400, f"{field} cannot be used together with legacy single-image fields")
     groups: list[tuple[str, list]] = []
     if primary:
         groups.append((field, [primary]))
@@ -1266,17 +1281,17 @@ def _reference_list(images: list | None, legacy: list[Any], field: str,
     for name, values in (extra or {}).items():
         if values is not None:
             if not isinstance(values, list):
-                raise HTTPException(400, f"{name} 必须是数组")
+                raise HTTPException(400, f"{name} must be an array")
             groups.append((name, values))
     total = sum(len(values) for _, values in groups)
     if total > MAX_REFERENCE_IMAGES:
-        raise HTTPException(400, f"参考素材最多 {MAX_REFERENCE_IMAGES} 个（当前 {total} 个）")
+        raise HTTPException(400, f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed (got {total})")
     refs = []
     for name, values in groups:
         for index, value in enumerate(values):
             ref = _image_value(value)
             if not ref:
-                raise HTTPException(400, f"{name}[{index}] 不是有效素材引用")
+                raise HTTPException(400, f"{name}[{index}] is not a valid media reference")
             refs.append(ref)
     return refs
 
@@ -1775,26 +1790,106 @@ def parse_cookie_text(text: str) -> dict[str, str]:
     return out
 
 
-def parse_batch(text: str) -> list[tuple[str, dict]]:
-    """批量导入：支持 `标签 | cookie串` 与 `email|password|2fa|cookies`（标签可省略）。"""
-    out: list[tuple[str, dict]] = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CORE_MUSE_COOKIES = frozenset({
+    "hatch_sess",
+    "hatch_vml",
+    "__Host-hatch_one_tap",
+    "hatch_native_auth_device",
+    "hatch_native_auth_temp",
+    "hatch_gw",
+})
+
+
+def _parse_json_cookies(text: str) -> dict[str, str]:
+    s = (text or "").strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return {str(k): str(v) for k, v in obj.items() if str(k).strip()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _segment_cookie_keys(segment: str) -> list[str]:
+    keys: list[str] = []
+    for item in segment.split(";"):
+        item = item.strip()
+        if "=" not in item:
             continue
-        label = ""
-        body = line
-        if "|" in line:
-            parts = line.split("|")
-            if len(parts) >= 4 and "hatch_sess=" in "|".join(parts[3:]):
-                label = parts[0].strip()
-                body = "|".join(parts[3:]).strip()
-            else:
-                cookie_idx = next((i for i, p in enumerate(parts) if "=" in p), -1)
-                if cookie_idx > 0:
-                    label = parts[0].strip()
-                    body = "|".join(parts[cookie_idx:]).strip()
-        cookies = parse_cookie_text(body)
+        k = item.split("=", 1)[0].strip()
+        if k and _COOKIE_NAME_RE.match(k):
+            keys.append(k)
+    return keys
+
+
+def parse_cookie_line(line: str) -> tuple[str, dict[str, str]]:
+    """Auto-detect optional label and cookie span in one line, ignoring extra pipe columns."""
+    line = (line or "").strip()
+    if not line or line.startswith("#"):
+        return "", {}
+    if line.startswith("{"):
+        return "", parse_cookie_text(line)
+    if "|" not in line:
+        return "", parse_cookie_text(line)
+
+    parts = line.split("|")
+    for idx, part in enumerate(parts):
+        js = _parse_json_cookies(part)
+        if js:
+            return (parts[0].strip() if idx > 0 else ""), js
+
+    keys_by_part = [_segment_cookie_keys(p) for p in parts]
+    start = next(
+        (i for i, ks in enumerate(keys_by_part) if any(k in _CORE_MUSE_COOKIES for k in ks)),
+        -1,
+    )
+    if start < 0:
+        start = next(
+            (i for i, (p, ks) in enumerate(zip(parts, keys_by_part)) if ";" in p and ks),
+            -1,
+        )
+    if start < 0:
+        start = next((i for i, ks in enumerate(keys_by_part) if ks), -1)
+    if start < 0:
+        return "", {}
+
+    end = start
+    for j in range(start + 1, len(parts)):
+        # Keep segments that continue a cookie value containing '|' before another cookie.
+        if (";" in parts[j] and keys_by_part[j]) or any(k in _CORE_MUSE_COOKIES for k in keys_by_part[j]):
+            end = j
+
+    label = parts[0].strip() if start > 0 else ""
+    body = "|".join(parts[start : end + 1]).strip()
+    return label, parse_cookie_text(body)
+
+
+def parse_cookie_input(text: str) -> tuple[str, dict[str, str]]:
+    """Parse a single cookie_header input (raw cookies, JSON, or pipe-delimited line)."""
+    clean = (text or "").strip()
+    if not clean:
+        return "", {}
+    if clean.startswith("{") or "\n" in clean or "|" not in clean:
+        return "", parse_cookie_text(clean)
+    return parse_cookie_line(clean)
+
+
+def parse_batch(text: str) -> list[tuple[str, dict]]:
+    """批量导入：自动识别每行中的 cookie 段与可选标签，兼容多列与尾部附加字段。"""
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    if clean.startswith("{"):
+        js = _parse_json_cookies(clean)
+        if js:
+            return [("", js)]
+    out: list[tuple[str, dict]] = []
+    for raw in clean.splitlines():
+        label, cookies = parse_cookie_line(raw)
         if cookies:
             out.append((label, cookies))
     return out
@@ -1864,14 +1959,14 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
     if not store.has_live_account():
-        raise MuseGenerationError("没有可用的生成账号，请检查账号池")
+        raise MuseGenerationError("No accounts available for generation")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
     t0 = time.monotonic()
     acquired = GEN_LOCK.acquire(timeout=queue_timeout or None)
     queued = time.monotonic() - t0
     _generation_callback(on_queue, queued)
     if not acquired:
-        raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
+        raise MuseGenerationError("Queue timeout reached before generation started")
     if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count("video") >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
@@ -2004,23 +2099,28 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            region_hit = _is_region_error(last_exc)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
                 busy_used += 1
                 attempt_limit += 1
-            if quota_hit and not account_id and quota_used < QUOTA_RETRIES:
+            if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
             if cancelled():
-                raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
+                raise MuseCancelledError("Cancelled because parallel attempt finished first")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
+            # In pool mode, rotate away from a region/IP-blocked account so another clean proxy can succeed.
+            if (
+                (isinstance(last_exc, MuseModelRefusalError) and not (region_hit and not account_id))
+                or time.monotonic() >= deadline
+            ):
                 if last_exc is not None:
                     break
-                raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
+                raise MuseGenerationError("Generation time limit reached")
             if quota_hit and deadline - time.monotonic() < 60:
                 break
             if busy:
@@ -2029,15 +2129,16 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 log.warning("Muse 媒体服务暂时不可用，%.0f 秒后第 %d 次重试", BUSY_RETRY_DELAY, attempt + 1)
                 if stop_event is not None:
                     if stop_event.wait(BUSY_RETRY_DELAY):
-                        raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
+                        raise MuseCancelledError("Cancelled because parallel attempt finished first")
                 else:
                     time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
-                old_id = cur_acc["id"] if cur_acc else None
+                old_acc = cur_acc
+                old_id = old_acc["id"] if old_acc else None
                 if old_id:
                     if not busy:
                         tried_ids.add(old_id)
-                    ACCOUNT_POOL.release(old_id)
+                    _release_and_reconcile_account(old_acc)
                 cur_acc = None
                 try:
                     alt = lease(rotate=True, force_rotate=True, kind=kind,
@@ -2059,7 +2160,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine.start()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
+                    raise MuseGenerationError("Preparation timed out before sending prompt")
                 refs = list(reference_images or [])
                 engine_kwargs = {}
                 if len(refs) == 1 and not reference_image:
@@ -2079,7 +2180,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
-                    raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
+                    raise MuseCancelledError("Cancelled because parallel attempt finished first") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
                 last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
@@ -2092,12 +2193,16 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         raise last_exc
     finally:
         if cur_acc:
-            ACCOUNT_POOL.release(cur_acc.get("id"))
+            _release_and_reconcile_account(cur_acc)
         engine.close_current_page()
         if hasattr(engine, "stop_if_idle"):
             engine.stop_if_idle()
         _clear_account_proxy()
         _trim_memory()
+
+
+def _is_region_error(exc: Exception | None) -> bool:
+    return isinstance(exc, MuseGenerationError) and "region or ip" in str(exc).lower()
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
@@ -2107,7 +2212,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         engine.close_current_page()
         return exc
     if isinstance(exc, MuseProxyError):
-        store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}")
+        store.touch_keepalive(cur_acc["id"], None, f"Proxy error: {str(exc)[:160]}")
         engine.close_current_page()
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
@@ -2117,7 +2222,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                         cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
         else:
             clean_err = engine._clean_model_text(str(exc), 160)
-            store.mark(cur_acc["id"], True, f"额度受限: {clean_err}")
+            store.mark(cur_acc["id"], True, f"Quota limited: {clean_err}")
         try:
             engine.reset_thread()
         except Exception:
@@ -2125,23 +2230,46 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if isinstance(exc, MuseGenerationError):
         clean_err = engine._clean_model_text(str(exc), 180)
-        if kind == "video" and "等待生成超时" in clean_err:
+        clean_low = clean_err.lower()
+        is_gen_timeout = (
+            "等待生成超时" in clean_err
+            or "generation timed out" in clean_low
+            or "no output media" in clean_low
+        )
+        if _is_region_error(exc):
+            if kind == "video":
+                until = store.mark_video_cooldown(cur_acc["id"], clean_err, mode="region")
+                log.warning("Region block on account %s, cooled down until %s",
+                            cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            else:
+                store.mark(cur_acc["id"], True, clean_err)
+            _record_proxy_region_strike(cur_acc)
+        elif kind == "video" and is_gen_timeout:
             v_cnt = len(store._prune_video_ts(cur_acc))
             if v_cnt >= store.VIDEO_TIMEOUT_HIGH_USAGE or not _overload_recent():
                 until = store.mark_video_cooldown(cur_acc["id"], clean_err, mode="timeout")
                 log.warning("【超时冷却】账号 %s 视频生成超时，已自动冷却至 %s",
                             cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
             else:
-                store.mark(cur_acc["id"], True, f"过载期间任务超时: {clean_err}")
+                store.mark(cur_acc["id"], True, f"Timed out during overload: {clean_err}")
         else:
-            store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(("模型未生成媒体", "Muse ")) else f"任务异常: {clean_err}")
+            clean_prefix = (
+                "Muse ",
+                "Region or IP",
+                "Prompt rejected",
+                "7-day ",
+                "24h ",
+                "Video quota",
+                "Generation timed out",
+            )
+            store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
         try:
             engine.reset_thread()
         except Exception:
             pass
         return exc
     engine.close_current_page()
-    return MuseGenerationError(f"生成失败: {exc}")
+    return MuseGenerationError(f"Generation failed: {exc}")
 
 
 # ------------------------- 基础接口 -------------------------
@@ -2193,7 +2321,7 @@ def _image_response(req: ImageRequest, res: dict) -> dict:
     if req.response_format == "b64_json":
         fpath = res.get("path") or os.path.join(CFG.media_dir, res["filename"])
         if not os.path.isfile(fpath):
-            raise HTTPException(410, "媒体文件已过期或不存在")
+            raise HTTPException(410, "Media file expired or not found")
         with open(fpath, "rb") as f:
             item["b64_json"] = base64.b64encode(f.read()).decode()
         item.pop("url", None)
@@ -2220,7 +2348,7 @@ def _prepare_reference_images(images: list[str]) -> list[str]:
         total_bytes += len(data)
         if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
             raise HTTPException(
-                400, f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB 限制")
+                400, f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB limit")
         prepared.append(f"data:{mime};base64,{b64}")
     return prepared
 
@@ -2295,7 +2423,7 @@ def create_image_task(req: ImageRequest,
 def get_image_task(task_id: str, _=Depends(auth)):
     task = store.get_task(task_id)
     if not task or task.get("kind") != "image":
-        raise HTTPException(404, "image task 不存在")
+        raise HTTPException(404, "Image task not found")
     out = dict(task)
     if out.get("status") == "completed":
         req = ImageRequest(prompt=out["prompt"], size=out.get("size"),
@@ -2309,15 +2437,15 @@ def get_image_task(task_id: str, _=Depends(auth)):
 def get_image_task_content(task_id: str, _=Depends(auth)):
     task = store.get_task(task_id)
     if not task or task.get("kind") != "image":
-        raise HTTPException(404, "image task 不存在")
+        raise HTTPException(404, "Image task not found")
     result = task.get("result") if isinstance(task.get("result"), dict) else {}
     url = task.get("url") or result.get("url") or ""
     name = os.path.basename(str(result.get("filename") or str(url).split("?", 1)[0] or ""))
     if not name:
-        raise HTTPException(404, "该任务还没有可用的图片文件")
+        raise HTTPException(404, "Image file is not available for this task yet")
     path = os.path.join(CFG.media_dir, name)
     if not os.path.isfile(path):
-        raise HTTPException(404, "文件不存在")
+        raise HTTPException(404, "File not found")
     mime = mimetypes.guess_type(path)[0] or "image/webp"
     return FileResponse(path, media_type=mime, filename=name,
                         headers={"Cache-Control": "private, no-store"})
@@ -2374,34 +2502,34 @@ async def images_edits(request: Request, _=Depends(auth)):
         img_fields = [(name, value) for name in ("image", "image[]", "video", "audio", "file")
                       for value in form.getlist(name)]
         if len(img_fields) > MAX_REFERENCE_IMAGES:
-            raise HTTPException(400, f"参考素材最多 {MAX_REFERENCE_IMAGES} 个（当前 {len(img_fields)} 个）")
+            raise HTTPException(400, f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed (got {len(img_fields)})")
         total_upload_bytes = 0
         mib = 1024 * 1024
         for index, (name, img_field) in enumerate(img_fields):
             if img_field and hasattr(img_field, "read"):
                 ref_mime = (getattr(img_field, "content_type", "") or "").split(";", 1)[0].strip().lower()
                 if ref_mime and ref_mime not in REFERENCE_MIME_EXT and not _generic_upload_mime(ref_mime):
-                    raise HTTPException(400, f"{name}[{index}] 文件类型不受支持（{ref_mime}）")
+                    raise HTTPException(400, f"{name}[{index}] unsupported file type ({ref_mime})")
                 content = await img_field.read(MAX_REFERENCE_IMAGE_BYTES + 1)
                 if len(content) > MAX_REFERENCE_IMAGE_BYTES:
-                    raise HTTPException(400, f"{name}[{index}] 超过 {MAX_REFERENCE_IMAGE_BYTES // mib} MiB 限制")
+                    raise HTTPException(400, f"{name}[{index}] exceeds {MAX_REFERENCE_IMAGE_BYTES // mib} MiB limit")
                 total_upload_bytes += len(content)
                 if total_upload_bytes > MAX_REFERENCE_TOTAL_BYTES:
-                    raise HTTPException(400, f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // mib} MiB 限制")
+                    raise HTTPException(400, f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // mib} MiB limit")
                 ref_mime = ref_mime or "application/octet-stream"
                 ref_image_data.append(
                     f"data:{ref_mime};base64,{base64.b64encode(content).decode('ascii')}")
             elif isinstance(img_field, str) and img_field.strip():
                 ref_image_data.append(img_field.strip())
             else:
-                raise HTTPException(400, f"{name}[{index}] 不是有效素材引用")
+                raise HTTPException(400, f"{name}[{index}] is not a valid media reference")
     else:
         try:
             body = await request.json()
         except Exception:
-            raise HTTPException(400, "JSON 请求体格式无效")
+            raise HTTPException(400, "Invalid JSON request body")
         if not isinstance(body, dict):
-            raise HTTPException(400, "JSON 请求体必须是对象")
+            raise HTTPException(400, "JSON request body must be an object")
         async_mode = body.get("async", False)
         prompt = body.get("prompt") or ""
         model = body.get("model") or "muse-image"
@@ -2412,7 +2540,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         for field in ("images", "reference_images", "image_urls", "character_images"):
             val = body.get(field)
             if val is not None and not isinstance(val, list):
-                raise HTTPException(400, f"{field} 必须是数组")
+                raise HTTPException(400, f"{field} must be an array")
         raw_images = _merge_ref_lists(
             body.get("images"), body.get("reference_images"),
             body.get("image_urls"), body.get("character_images"),
@@ -2436,7 +2564,7 @@ async def images_edits(request: Request, _=Depends(auth)):
             **{"async": async_mode}
         )
     except ValidationError as exc:
-        raise HTTPException(400, f"请求参数无效: {exc.errors()[0].get('msg', 'invalid')}") from exc
+        raise HTTPException(400, f"Invalid request parameters: {exc.errors()[0].get('msg', 'invalid')}") from exc
     ref_image_data = await asyncio.to_thread(
         _prepare_reference_images, ref_image_data)
     full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
@@ -2505,7 +2633,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 def get_video(task_id: str, _=Depends(auth)):
     t = store.get_task(task_id)
     if not t:
-        raise HTTPException(404, "task 不存在")
+        raise HTTPException(404, "Task not found")
     out = dict(t)
     status = out.get("status")
     if status in ("succeeded", "success", "done"):
@@ -2536,18 +2664,18 @@ def get_video_content(task_id: str, _=Depends(auth)):
     """
     t = store.get_task(task_id)
     if not t:
-        raise HTTPException(404, "task 不存在")
+        raise HTTPException(404, "Task not found")
     if t.get("kind") and t.get("kind") != "video":
-        raise HTTPException(404, "该任务不是视频任务")
+        raise HTTPException(404, "Task is not a video task")
     result = t.get("result") if isinstance(t.get("result"), dict) else {}
     url = t.get("url") or result.get("url") or ""
     name = result.get("filename") or os.path.basename(str(url).split("?", 1)[0])
     name = os.path.basename(str(name or ""))
     if not name:
-        raise HTTPException(404, "该任务还没有可用的视频文件")
+        raise HTTPException(404, "Video file is not available for this task yet")
     path = os.path.join(CFG.media_dir, name)
     if not os.path.isfile(path):
-        raise HTTPException(404, "文件不存在")
+        raise HTTPException(404, "File not found")
     return FileResponse(path, media_type="video/mp4", filename=name,
                         headers={"Cache-Control": "private, no-store"})
 
@@ -2638,7 +2766,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     """
     prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
     if not prompt:
-        raise HTTPException(400, "messages 为空")
+        raise HTTPException(400, "messages is empty")
 
     # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
     # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
@@ -2656,7 +2784,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     timeout = int(req.timeout or CFG.chat_timeout)
     acc = store.pick_account(rotate=True)
     if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        raise HTTPException(400, "No available accounts, import cookies first")
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -2743,7 +2871,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                     pass
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
-                yield _sse({"error": {"message": f"内部错误: {exc}", "type": "server_error", "code": 500}})
+                yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
@@ -2826,7 +2954,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     messages = _responses_messages(req)
     prompt = build_chat_prompt(messages)
     if not prompt:
-        raise HTTPException(400, "input 为空")
+        raise HTTPException(400, "input is empty")
 
     # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
     refs = chat_images(messages)
@@ -2836,7 +2964,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     timeout = int(req.timeout or CFG.chat_timeout)
     acc = store.pick_account(rotate=True)
     if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        raise HTTPException(400, "No available accounts, import cookies first")
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
@@ -2983,12 +3111,12 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         full_parts.append(f"{r_name}: {t}")
     prompt = "\n\n".join(full_parts)
     if not turns or not prompt:
-        raise HTTPException(400, "messages 为空")
+        raise HTTPException(400, "messages is empty")
 
     model = resolve_model(req.model, default="muse-spark")
     acc = store.pick_account(rotate=True)
     if not acc:
-        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+        raise HTTPException(400, "No available accounts, import cookies first")
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
@@ -3088,10 +3216,10 @@ _SAFE_MEDIA_INLINE_MIMES = frozenset({
 @app.get("/v1/media/{name}")
 def get_media(name: str):
     if "/" in name or "\\" in name or ".." in name:
-        raise HTTPException(400, "非法文件名")
+        raise HTTPException(400, "Invalid filename")
     p = os.path.join(CFG.media_dir, name)
     if not os.path.isfile(p):
-        raise HTTPException(404, "文件不存在")
+        raise HTTPException(404, "File not found")
     guessed = (mimetypes.guess_type(p)[0] or "").lower()
     headers = {
         "Cache-Control": "public, max-age=259200, immutable",
@@ -3122,9 +3250,9 @@ def get_media_thumbnail(name: str):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except FileNotFoundError:
-        raise HTTPException(404, "文件不存在")
+        raise HTTPException(404, "File not found")
     except ThumbnailUnavailable:
-        raise HTTPException(503, "视频缩略图暂不可用")
+        raise HTTPException(503, "Video thumbnail unavailable")
     return FileResponse(path, media_type="image/jpeg",
                         headers={"Cache-Control": "public, max-age=86400"})
 
@@ -3181,13 +3309,15 @@ def add_account(req: AccountRequest, _=Depends(auth)):
             pending.append((label, cookies, None))
 
     cookies = dict(req.cookies)
+    header_label = ""
     if req.cookie_header:
-        cookies.update(parse_cookie_text(req.cookie_header))
+        header_label, parsed = parse_cookie_input(req.cookie_header)
+        cookies.update(parsed)
     if cookies:
-        pending.append((req.label, cookies, req.expires))
+        pending.append((req.label.strip() or header_label, cookies, req.expires))
 
     if not pending:
-        raise HTTPException(400, "未解析到任何 cookie，请检查格式")
+        raise HTTPException(400, "No cookies parsed, check format")
 
     added: list[dict] = []
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
@@ -3210,7 +3340,7 @@ def add_account(req: AccountRequest, _=Depends(auth)):
                if not any(n in c for c in seen)]
     return {"added": added, "count": len(added),
             "essential_missing": missing,
-            "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
+            "warning": (f"Missing required cookie: {', '.join(missing)}"
                         if missing else "")}
 
 
@@ -3230,19 +3360,25 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
     with ACCOUNT_POOL.cond:
         existing = store.get_account(aid)
         if not existing:
-            raise HTTPException(404, "账号不存在")
+            raise HTTPException(404, "Account not found")
         changes = {"label": req.label, "enabled": req.enabled}
         has_pool_pick = bool(req.proxy_pool_id)
         if has_pool_pick or "proxy" in req.model_fields_set:
             if aid in ACCOUNT_POOL.busy_accounts:
-                raise HTTPException(409, "账号正在执行任务或检测，请稍后再修改代理")
+                raise HTTPException(409, "Account is busy, retry later")
             if has_pool_pick:
+                pool_entry = proxy_pool.get_entry(str(req.proxy_pool_id))
+                if not pool_entry:
+                    raise HTTPException(404, "Pool proxy not found")
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
                 resolved = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
                 if not resolved:
-                    raise HTTPException(404, "代理池条目不存在")
+                    raise HTTPException(404, "Pool proxy not found")
                 proxy = resolved
             else:
                 proxy = req.proxy.configuration(existing.get("proxy")) if req.proxy else {}
+                _assert_proxy_server_eligible(proxy.get("server"))
             prev_server = (existing.get("proxy") or {}).get("server")
             if proxy and proxy.get("server") != prev_server:
                 cap_err = proxy_capacity_error(store.accounts, proxy, exclude_account_id=aid)
@@ -3251,13 +3387,14 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
             if proxy != (existing.get("proxy") or {}):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
-                               note="代理已修改，请重新测试")
+                               note="Proxy changed, retest required")
                 receipt = _PROXY_TEST_RECEIPTS.get(aid)
                 if (proxy and receipt and 0 <= time.monotonic() - receipt["at"] <= _PROXY_TEST_RECEIPT_TTL
                         and receipt["identity"] == _proxy_test_identity(proxy, existing.get("cookies"))):
                     changes["proxy_status"] = dict(receipt["result"])
-                    changes["note"] = "代理配置已保存，账号浏览器状态待测试"
+                    changes["note"] = "Proxy saved, browser check pending"
                 engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
             _PROXY_TEST_RECEIPTS.pop(aid, None)
         acc = store.update_account(aid, **changes)
         return store.public_account(acc)
@@ -3271,15 +3408,15 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
         if req is not None and req.proxy_pool_id:
             proxy = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
             if not proxy:
-                raise HTTPException(404, "代理池条目不存在")
+                raise HTTPException(404, "Pool proxy not found")
         elif req is not None and req.proxy is not None:
             proxy = req.proxy.configuration(acc.get("proxy"))
         elif req is not None:
-            raise HTTPException(400, "请输入代理链接")
+            raise HTTPException(400, "Proxy URL is required")
         else:
             proxy = _account_proxy(acc)
         if not proxy:
-            raise HTTPException(400, "请输入代理链接或先保存该账号的代理")
+            raise HTTPException(400, "Provide a proxy URL or save a proxy on this account first")
         identity = _proxy_test_identity(proxy, acc.get("cookies"))
         result = {"ok": False, "proxy_configured": True, "proxy_reachable": False,
                   "exit_ip": None, "session_ok": None, "workspace_status": None}
@@ -3291,15 +3428,15 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
                                        timeout=(5, 10), allow_redirects=False,
                                        **proxy_options)
             if response.status_code != 200:
-                raise MuseProxyError("代理出口检测未成功，请检查代理连接或认证")
+                raise MuseProxyError("Proxy egress check failed, verify proxy and credentials")
             result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
             result["proxy_reachable"] = True
             checked = engine.renew_session_http(acc.get("cookies") or {}, acc.get("cookies_exp"),
                                                 wake_vm=False, proxy=proxy)
             result.update(ok=True, session_ok=True, workspace_status=checked.get("status"),
-                          message="代理出口与 Muse 会话检查通过；生成能力请使用账号测试和实际任务验证")
+                          message="Proxy egress and Muse session verified")
         except MuseAuthError:
-            result.update(session_ok=False, message="代理可连接，但 Muse 会话认证失败，请重新导入 Cookie")
+            result.update(session_ok=False, message="Proxy reachable, Muse session failed")
         except MuseProxyError as exc:
             result["message"] = str(exc)
         except MuseSessionUnavailable as exc:
@@ -3308,7 +3445,7 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
         except MuseGenerationError as exc:
             result.update(session_ok=False, message=str(exc))
         except (requests.RequestException, ValueError, KeyError, TypeError):
-            result["message"] = "代理出口检测失败，请检查代理地址、认证和网络"
+            result["message"] = "Proxy egress check failed"
         recorded = {**result, "checked_at": int(time.time())}
         tested_saved = False
         with ACCOUNT_POOL.cond:
@@ -3328,7 +3465,7 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
 def del_account(aid: str, _=Depends(auth)):
     ok = store.delete_account(aid)
     if not ok:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     with ACCOUNT_POOL.cond:
         _PROXY_TEST_RECEIPTS.pop(aid, None)
     return {"deleted": True, "id": aid}
@@ -3339,9 +3476,9 @@ async def test_account(aid: str, _=Depends(auth)):
     """真实打开 muse.ai 验证该账号 cookie 是否仍可登录。"""
     acc = store.get_account(aid)
     if not acc:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     if not acc.get("cookies"):
-        raise HTTPException(400, "该账号没有 cookie")
+        raise HTTPException(400, "Account has no cookies")
 
     def _probe():
         with GEN_LOCK, _account_operation(aid) as acc:
@@ -3365,19 +3502,19 @@ async def test_account(aid: str, _=Depends(auth)):
                             quota["checked_at"] = int(time.time())
                             store.update_account(aid, quota=quota)
                         else:
-                            quota_error = "额度面板未读到有效数据；旧缓存未覆盖"
+                            quota_error = "Could not read quota from Muse, kept previous cache"
                             quota = None
                 except Exception as exc:  # noqa: BLE001
-                    quota_error = f"{type(exc).__name__}；额度缓存未更新"
-                store.mark(aid, True, "会话有效" + ("；额度读取失败" if quota_error else ""))
-                return {"ok": True, "message": "会话有效，可正常生成",
+                    quota_error = f"Quota cache not updated ({type(exc).__name__})"
+                store.mark(aid, True, "Session valid, quota read failed" if quota_error else "Session valid")
+                return {"ok": True, "message": "Session valid",
                         "synced": synced, "quota": quota,
                         "quota_error": quota_error}
             except MuseAuthError as exc:
                 store.mark(aid, False, str(exc)[:200])
                 return {"ok": False, "message": str(exc)[:200]}
             except Exception as exc:  # noqa: BLE001
-                store.touch_keepalive(aid, None, f"测试未确认（保留账号状态）: {str(exc)[:200]}")
+                store.touch_keepalive(aid, None, f"Check unconfirmed (status kept): {str(exc)[:200]}")
                 return {"ok": False, "message": str(exc)[:200]}
 
     res = await asyncio.to_thread(_probe)
@@ -3396,19 +3533,18 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
     """更新某个账号的 cookie（用于会话过期后补新 cookie）。"""
     cookies = dict(payload.get("cookies") or {})
     if payload.get("cookie_header"):
-        cookies.update(parse_cookie_text(payload["cookie_header"]))
+        _, parsed = parse_cookie_input(payload["cookie_header"])
+        cookies.update(parsed)
     if not cookies:
-        raise HTTPException(400, "未解析到 cookie")
+        raise HTTPException(400, "No cookies parsed")
     exp = {k: int(v) for k, v in (payload.get("expires") or {}).items()
            if _pos(v)}
-    # 补入的是「全新会话」的 cookie，有效期估算锚点必须重置到当下，
-    # 否则会沿用旧会话的锚点，把剩余天数算少。
     acc = store.update_account(aid, cookies=cookies, ok=None,
-                               note="已更新 cookie",
+                               note="Cookies updated",
                                expiry_anchor=int(time.time()),
                                cookies_exp=exp or None)
     if not acc:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     return {"ok": True, "id": aid, "cookie_count": len(cookies),
             "expires_at": acc.get("expires_at")}
 
@@ -3417,7 +3553,7 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
 def relogin(_=Depends(auth)):
     acc = store.pick_account(rotate=True)
     if not acc:
-        raise HTTPException(400, "没有可用账号")
+        raise HTTPException(400, "No available accounts")
     try:
         with GEN_LOCK, _account_operation(acc["id"]) as selected:
             engine.start()
@@ -3440,9 +3576,9 @@ async def query_quota(aid: str, _=Depends(auth)):
     """
     acc = store.get_account(aid)
     if not acc:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     if not acc.get("cookies"):
-        raise HTTPException(400, "该账号没有 cookie")
+        raise HTTPException(400, "Account has no cookies")
 
     def _probe():
         # Fast-path: pure HTTP fetchSubscriptionAction (returns exact resetsAt without Chromium or GEN_LOCK).
@@ -3461,7 +3597,7 @@ async def query_quota(aid: str, _=Depends(auth)):
             engine.start()
             q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
             if not q.get("found"):
-                raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
+                raise MuseGenerationError("Could not read quota from Muse, kept previous cache")
             q["checked_at"] = int(time.time())
             store.update_account(aid, quota=q)
             return q
@@ -3476,15 +3612,161 @@ async def query_quota(aid: str, _=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"额度查询失败: {exc}") from exc
+        raise HTTPException(502, f"Quota check failed: {exc}") from exc
 
 
 @app.post("/admin/accounts/{aid}/clear-cooldown")
 async def clear_account_cooldown(aid: str, _=Depends(auth)):
     if not store.get_account(aid):
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     store.clear_video_cooldown(aid)
     return {"ok": True}
+
+
+@app.post("/admin/accounts/{aid}/reset-vm")
+async def reset_account_vm(
+    aid: str,
+    req: AccountResetVmRequest = Body(default_factory=AccountResetVmRequest),
+    _=Depends(auth),
+):
+    """Reset an account's Muse VM and provision a fresh standard VM purely via HTTP."""
+    acc_snap = store.get_account(aid)
+    if not acc_snap:
+        raise HTTPException(404, "Account not found")
+    if not (acc_snap.get("cookies") or {}).get("hatch_sess"):
+        raise HTTPException(400, "Missing required cookie: hatch_sess")
+
+    def _run():
+        with _account_operation(aid) as acc:
+            effective_proxy = dict(acc.get("proxy") or {}) or None
+            pool_entry = None
+
+            if req.proxy_pool_id:
+                pool_entry = proxy_pool.get_entry(str(req.proxy_pool_id))
+                if not pool_entry:
+                    raise HTTPException(404, "Pool proxy not found")
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+                resolved = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
+                if not resolved:
+                    raise HTTPException(404, "Pool proxy not found")
+                prev_srv = (effective_proxy or {}).get("server")
+                if resolved.get("server") != prev_srv:
+                    cap_err = proxy_capacity_error(store.accounts, resolved, exclude_account_id=aid)
+                    if cap_err:
+                        raise HTTPException(409, cap_err)
+                effective_proxy = resolved
+            elif effective_proxy and effective_proxy.get("server"):
+                pool_entry = proxy_pool.find_by_server(str(effective_proxy["server"]))
+
+            tz = "America/Los_Angeles"
+            if effective_proxy is None and proxy_pool.entries:
+                raise HTTPException(400, "Switch to a healthy supported-region proxy before resetting VM")
+            if pool_entry is not None:
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Switch to a healthy supported-region proxy before resetting VM")
+                st = pool_entry.get("status") or {}
+                if not st.get("checked_at"):
+                    pool_entry = proxy_pool.test_entry(
+                        pool_entry["id"],
+                        auto_disable_bad=True,
+                        access_probe_cookies=_pick_access_probe_cookies(),
+                    )
+                    st = pool_entry.get("status") or {}
+                    if not st.get("ok"):
+                        _reconcile_disabled_proxies([pool_entry["id"]])
+                        raise HTTPException(
+                            400,
+                            f"Proxy failed IP quality check before reset: {st.get('error') or 'unhealthy'}",
+                        )
+                cc = str(st.get("country") or "").strip().upper()
+                if cc and cc not in MUSE_SUPPORTED_COUNTRIES:
+                    raise HTTPException(400, f"Unsupported country ({cc}) for Muse, switch proxy before reset")
+                tz = guess_timezone(cc, str(st.get("region") or ""))
+
+            # Persist proxy switch only after the proxy passes eligibility & quality checks.
+            if req.proxy_pool_id and effective_proxy != (acc.get("proxy") or {}):
+                store.update_account(aid, proxy=effective_proxy, proxy_status={}, synced_at=0)
+                invalidate_token_cache(aid)
+
+            res = engine.reset_vm_http(
+                acc["cookies"],
+                acc.get("cookies_exp"),
+                proxy=effective_proxy,
+                timezone=tz,
+            )
+            now_ts = int(time.time())
+            new_cookies = res["cookies"]
+            new_exp = res["cookies_exp"]
+            new_vm_id = str(res["new_vm_id"])
+            old_vm_id = res.get("old_vm_id")
+            short_new = new_vm_id[:8]
+            updated = store.update_account(
+                aid,
+                cookies=new_cookies,
+                cookies_exp=new_exp,
+                expires_at=account_expiry(new_exp, acc.get("expiry_anchor") or acc.get("created_at")),
+                synced_at=now_ts,
+                last_keepalive=now_ts,
+                checked_at=now_ts,
+                ok=True,
+                note=f"VM reset ({short_new})",
+            )
+            store.clear_video_cooldown(aid)
+            engine._last_http_renew.pop(aid, None)
+            invalidate_token_cache(aid)
+            seed_session_vm(aid, effective_proxy, new_vm_id, res.get("endpoint_url"))
+            return {
+                "ok": True,
+                "old_vm_id": old_vm_id,
+                "new_vm_id": new_vm_id,
+                "vm_state": res.get("vm_state"),
+                "timezone": res.get("timezone"),
+                "account": store.public_account(updated or store.get_account(aid)),
+            }
+
+    def _cleanup_partial_reset(exc: Exception) -> None:
+        if not getattr(exc, "vm_deleted", False):
+            ck = getattr(exc, "cookies", None)
+            if ck:
+                _persist_session_cookies(aid, ck, getattr(exc, "cookies_exp", None))
+            return
+        cur = store.get_account(aid)
+        if cur:
+            base_ck = dict(cur.get("cookies") or {})
+            base_exp = dict(cur.get("cookies_exp") or {})
+            for k, v in (getattr(exc, "cookies", None) or {}).items():
+                if v:
+                    base_ck[k] = v
+            for k, v in (getattr(exc, "cookies_exp", None) or {}).items():
+                if v:
+                    base_exp[k] = v
+            base_ck.pop("hatch_vml", None)
+            base_ck.pop("hatch_gw", None)
+            base_exp.pop("hatch_vml", None)
+            base_exp.pop("hatch_gw", None)
+            cleaned_ck, cleaned_exp = clean_auth_cookies(base_ck, base_exp)
+            store.update_account(aid, cookies=cleaned_ck, cookies_exp=cleaned_exp, synced_at=0)
+        engine._last_http_renew.pop(aid, None)
+        invalidate_token_cache(aid)
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except MuseVmResetBlockedError as exc:
+        _cleanup_partial_reset(exc)
+        raise HTTPException(409, str(exc)) from exc
+    except MuseAuthError as exc:
+        _cleanup_partial_reset(exc)
+        store.mark(aid, False, str(exc)[:200])
+        raise HTTPException(401, str(exc)) from exc
+    except (MuseProxyError, MuseGenerationError) as exc:
+        _cleanup_partial_reset(exc)
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _cleanup_partial_reset(exc)
+        raise HTTPException(502, f"VM reset failed: {exc}") from exc
 
 
 @app.post("/admin/quota")
@@ -3493,11 +3775,205 @@ async def query_any_quota(_=Depends(auth)):
     通常只有一人使用时够用；多账号时建议按账号查）。"""
     acc = store.pick_account(rotate=True)
     if not acc:
-        raise HTTPException(400, "没有可用账号")
+        raise HTTPException(400, "No available accounts")
     return await query_quota(acc["id"], _)
 
 
 # ------------------------- 管理：代理池 (Proxy Pool) -------------------------
+_PROXY_REGION_STRIKES_LOCK = threading.Lock()
+_PROXY_REGION_STRIKES: dict[str, list[tuple[float, str]]] = {}
+_PROXY_REGION_STRIKE_INFLIGHT: set[str] = set()
+_PROXY_REGION_STRIKE_WINDOW = 1800.0
+
+
+def _release_and_reconcile_account(acc: dict | None) -> None:
+    """Release an account lease and immediately migrate it if its proxy was quarantined while busy."""
+    if not acc:
+        return
+    ACCOUNT_POOL.release(acc.get("id"))
+    rel_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+    if rel_srv:
+        pe = proxy_pool.find_by_server(rel_srv)
+        if pe is not None and not is_proxy_quality_eligible(pe):
+            _reconcile_disabled_proxies([pe["id"]])
+
+
+def _clear_proxy_region_strikes(server: str | None) -> None:
+    srv = str(server or "").strip()
+    if not srv:
+        return
+    with _PROXY_REGION_STRIKES_LOCK:
+        _PROXY_REGION_STRIKES.pop(srv, None)
+
+
+def _assert_proxy_server_eligible(server: str | None) -> None:
+    """Reject binding or using a pool proxy that failed IP quality checks or is disabled."""
+    srv = str(server or "").strip()
+    if not srv:
+        return
+    pool_entry = proxy_pool.find_by_server(srv)
+    if pool_entry is not None and not is_proxy_quality_eligible(pool_entry):
+        raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+
+
+def _pick_access_probe_cookies() -> dict | None:
+    """Return an unactivated (no hatch_vml) disabled account's hatch_sess for live Meta /access checks."""
+    for a in list(store.accounts):
+        if a.get("enabled", True):
+            continue
+        ck = a.get("cookies")
+        if isinstance(ck, dict) and ck.get("hatch_sess") and not ck.get("hatch_vml"):
+            return {"hatch_sess": ck["hatch_sess"]}
+    return None
+
+
+def _reconcile_all_disabled_proxies() -> dict:
+    """Catch any previously busy accounts still bound to disabled or bad pool proxies."""
+    bad_ids = [
+        e["id"] for e in list(proxy_pool.entries)
+        if not is_proxy_quality_eligible(e)
+    ]
+    return _reconcile_disabled_proxies(bad_ids) if bad_ids else {
+        "migrated_accounts": [],
+        "disabled_accounts": [],
+        "skipped_busy": [],
+    }
+
+
+def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
+    """Migrate accounts off auto-disabled proxies onto healthy pool proxies, never falling back to direct IP."""
+    if not disabled_ids:
+        return {"migrated_accounts": [], "disabled_accounts": [], "skipped_busy": []}
+    bad_entries = [e for e in (proxy_pool.get_entry(pid) for pid in disabled_ids) if e is not None]
+    bad_servers = {str(e.get("server") or "") for e in bad_entries if e.get("server")}
+    if not bad_servers:
+        return {"migrated_accounts": [], "disabled_accounts": [], "skipped_busy": []}
+
+    migrated: list[dict] = []
+    disabled_accs: list[dict] = []
+    skipped_busy: list[str] = []
+    server_to_name = {str(e.get("server") or ""): str(e.get("name") or e.get("id") or "") for e in bad_entries}
+
+    with ACCOUNT_POOL.cond:
+        affected = [
+            a for a in list(store.accounts)
+            if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in bad_servers
+        ]
+        for acc in affected:
+            aid = acc["id"]
+            if aid in ACCOUNT_POOL.busy_accounts:
+                skipped_busy.append(aid)
+                continue
+            bad_srv = str((acc.get("proxy") or {}).get("server") or "")
+            bad_name = server_to_name.get(bad_srv, bad_srv)
+            picked = proxy_pool.pick_proxy(
+                list(store.accounts),
+                allow_sharing=True,
+                exclude_account_id=aid,
+                exclude_servers=bad_servers,
+            )
+            if picked:
+                cfg = picked["config"]
+                store.update_account(
+                    aid,
+                    proxy=cfg,
+                    synced_at=0,
+                    last_keepalive=0,
+                    checked_at=0,
+                    proxy_status={},
+                    note=f"Auto-switched from blocked proxy {bad_name}",
+                )
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                migrated.append({
+                    "account_id": aid,
+                    "label": acc.get("label") or aid,
+                    "from_proxy": bad_name,
+                    "to_proxy": picked["name"],
+                })
+            else:
+                # Keep the old (stopped) proxy binding while disabling the account so flipping
+                # enabled=True by mistake can never leak the host's direct IP.
+                store.update_account(
+                    aid,
+                    enabled=False,
+                    synced_at=0,
+                    last_keepalive=0,
+                    checked_at=0,
+                    proxy_status={},
+                    note=f"Disabled: proxy {bad_name} failed IP check, no healthy fallback",
+                )
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                disabled_accs.append({
+                    "account_id": aid,
+                    "label": acc.get("label") or aid,
+                    "from_proxy": bad_name,
+                })
+    if migrated or disabled_accs:
+        log.warning(
+            "Proxy quarantine reconciled: migrated=%d disabled_accounts=%d skipped_busy=%d",
+            len(migrated), len(disabled_accs), len(skipped_busy),
+        )
+    return {
+        "migrated_accounts": migrated,
+        "disabled_accounts": disabled_accs,
+        "skipped_busy": skipped_busy,
+    }
+
+
+def _record_proxy_region_strike(cur_acc: dict) -> None:
+    """Verify or quarantine a pool proxy after an account hits a Muse region/IP block."""
+    srv = str((cur_acc.get("proxy") or {}).get("server") or "").strip()
+    if not srv:
+        return
+    entry = proxy_pool.find_by_server(srv)
+    if not entry or not entry.get("enabled", True):
+        return
+    pid = entry["id"]
+    now_m = time.monotonic()
+    with _PROXY_REGION_STRIKES_LOCK:
+        hist = [
+            (ts, aid) for ts, aid in _PROXY_REGION_STRIKES.get(srv, [])
+            if now_m - ts <= _PROXY_REGION_STRIKE_WINDOW
+        ]
+        hist.append((now_m, str(cur_acc.get("id") or "")))
+        _PROXY_REGION_STRIKES[srv] = hist
+        distinct_accounts = {aid for _, aid in hist if aid}
+        immediate_quarantine = len(distinct_accounts) >= 2
+        if not immediate_quarantine:
+            if pid in _PROXY_REGION_STRIKE_INFLIGHT:
+                return
+            _PROXY_REGION_STRIKE_INFLIGHT.add(pid)
+
+    def _check_or_quarantine():
+        try:
+            if immediate_quarantine:
+                proxy_pool.mark_bad(
+                    pid,
+                    "Proxy IP blocked by Muse region check",
+                    quality_code="muse_geo_blocked",
+                    disable=True,
+                )
+                _reconcile_disabled_proxies([pid])
+                return
+            tested = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=True,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+            if not (tested.get("status") or {}).get("ok"):
+                _reconcile_disabled_proxies([pid])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Proxy region strike check failed for %s: %s", pid, exc)
+        finally:
+            if not immediate_quarantine:
+                with _PROXY_REGION_STRIKES_LOCK:
+                    _PROXY_REGION_STRIKE_INFLIGHT.discard(pid)
+
+    threading.Thread(target=_check_or_quarantine, daemon=True).start()
+
+
 def _proxies_payload() -> dict:
     items = proxy_pool.list_public(store.accounts)
     healthy = sum(1 for p in items if (p.get("status") or {}).get("ok") is True)
@@ -3523,34 +3999,86 @@ def list_proxies(_=Depends(auth)):
     return _proxies_payload()
 
 
-@app.post("/admin/proxies")
-def add_proxies(req: ProxyPoolAddRequest, _=Depends(auth)):
-    if req.batch and req.batch.strip():
-        res = proxy_pool.add_batch_text(req.batch)
-        return {
-            "ok": True,
-            "added_count": len(res["added"]),
-            "skipped_count": len(res["skipped"]),
-            "errors": res["errors"],
-            "added": [proxy_pool.public_entry(e, store.accounts) for e in res["added"]],
-            **_proxies_payload(),
+def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
+    """Build test counts and optionally reconcile accounts off auto-disabled proxies."""
+    ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
+    disabled_ids = [
+        e["id"] for e in tested
+        if (e.get("status") or {}).get("auto_disabled") is True
+    ]
+    out: dict = {
+        "tested_count": len(tested),
+        "ok_count": ok_count,
+        "auto_disabled_count": len(disabled_ids),
+        "auto_disabled": disabled_ids,
+    }
+    if reconcile:
+        reconciled = _reconcile_disabled_proxies(disabled_ids) if disabled_ids else {
+            "migrated_accounts": [],
+            "disabled_accounts": [],
+            "skipped_busy": [],
         }
+        out.update(reconciled)
+    return out
+
+
+def _verify_added_proxies(entries: list[dict]) -> tuple[list[dict], dict]:
+    """Run IP quality checks on newly added proxies and immediately quarantine bad ones."""
+    if not entries:
+        return [], _summarize_proxy_tests([])
+    tested = proxy_pool.test_entries(
+        [e["id"] for e in entries],
+        auto_disable_bad=True,
+        access_probe_cookies=_pick_access_probe_cookies(),
+    )
+    return tested, _summarize_proxy_tests(tested)
+
+
+@app.post("/admin/proxies")
+async def add_proxies(req: ProxyPoolAddRequest, _=Depends(auth)):
+    if req.batch and req.batch.strip():
+        def _run_batch():
+            res = proxy_pool.add_batch_text(req.batch)
+            added = list(res["added"])
+            verify_meta: dict = {}
+            if req.verify and added:
+                added, verify_meta = _verify_added_proxies(added)
+            return {
+                "ok": True,
+                "added_count": len(added),
+                "skipped_count": len(res["skipped"]),
+                "errors": res["errors"],
+                "added": [proxy_pool.public_entry(e, store.accounts) for e in added],
+                **verify_meta,
+                **_proxies_payload(),
+            }
+        return await asyncio.to_thread(_run_batch)
     if not req.server or not req.server.strip():
-        raise HTTPException(400, "请输入代理链接或批量列表")
-    try:
-        entry = proxy_pool.add_http_or_socks(
-            req.server,
-            name=req.name,
-            username=req.username,
-            password=req.password,
-        )
+        raise HTTPException(400, "Provide a proxy URL or batch list")
+
+    def _run_one():
+        try:
+            entry = proxy_pool.add_http_or_socks(
+                req.server,
+                name=req.name,
+                username=req.username,
+                password=req.password,
+            )
+        except (ProxyPoolError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        verify_meta: dict = {}
+        if req.verify:
+            tested, verify_meta = _verify_added_proxies([entry])
+            if tested:
+                entry = tested[0]
         return {
             "ok": True,
             "proxy": proxy_pool.public_entry(entry, store.accounts),
+            **verify_meta,
             **_proxies_payload(),
         }
-    except (ProxyPoolError, ValueError) as exc:
-        raise HTTPException(400, str(exc)) from None
+
+    return await asyncio.to_thread(_run_one)
 
 
 @app.post("/admin/proxies/wireguard")
@@ -3563,7 +4091,7 @@ async def add_wireguard_proxies(req: ProxyPoolWgRequest, _=Depends(auth)):
     elif req.config and req.config.strip():
         items.append((req.name, req.config))
     if not items:
-        raise HTTPException(400, "请提供至少一个 WireGuard .conf 配置")
+        raise HTTPException(400, "Provide at least one WireGuard .conf")
 
     def _run():
         added = []
@@ -3575,11 +4103,15 @@ async def add_wireguard_proxies(req: ProxyPoolWgRequest, _=Depends(auth)):
                 errors.append(str(exc))
         if not added and errors:
             raise HTTPException(400, errors[0])
+        verify_meta: dict = {}
+        if req.verify and added:
+            added, verify_meta = _verify_added_proxies(added)
         return {
             "ok": True,
             "added_count": len(added),
             "errors": errors,
             "added": [proxy_pool.public_entry(e, store.accounts) for e in added],
+            **verify_meta,
             **_proxies_payload(),
         }
 
@@ -3587,14 +4119,17 @@ async def add_wireguard_proxies(req: ProxyPoolWgRequest, _=Depends(auth)):
 
 
 @app.post("/admin/proxies/test-all")
-async def test_all_pool_proxies(_=Depends(auth)):
+async def test_all_pool_proxies(auto_disable: bool = True, _=Depends(auth)):
     def _run():
-        tested = proxy_pool.test_all(only_enabled=True)
-        ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
+        tested = proxy_pool.test_all(
+            only_enabled=True,
+            auto_disable_bad=auto_disable,
+            access_probe_cookies=_pick_access_probe_cookies(),
+        )
+        summary = _summarize_proxy_tests(tested, reconcile=True)
         return {
             "ok": True,
-            "tested_count": len(tested),
-            "ok_count": ok_count,
+            **summary,
             **_proxies_payload(),
         }
 
@@ -3611,19 +4146,37 @@ def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_fact
         )
         for item in res["assigned"]:
             engine._last_http_renew.pop(item["account_id"], None)
+            invalidate_token_cache(item["account_id"])
         return {"ok": True, **res, **_proxies_payload()}
 
 
 @app.patch("/admin/proxies/{pid}")
 async def patch_pool_proxy(pid: str, req: ProxyPoolPatchRequest, _=Depends(auth)):
     def _run():
+        prev = proxy_pool.get_entry(pid)
+        was_enabled = bool(prev.get("enabled", True)) if prev else False
         try:
             updated = proxy_pool.update_entry(pid, name=req.name, enabled=req.enabled)
         except ProxyPoolError as exc:
             raise HTTPException(400, str(exc)) from None
         if not updated:
-            raise HTTPException(404, "代理条目不存在")
-        return {"ok": True, "proxy": proxy_pool.public_entry(updated, store.accounts), **_proxies_payload()}
+            raise HTTPException(404, "Proxy not found")
+        extra: dict = {}
+        if req.enabled is True and not was_enabled:
+            updated = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=True,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+            if (updated.get("status") or {}).get("ok") is True:
+                _clear_proxy_region_strikes(updated.get("server"))
+            extra = _summarize_proxy_tests([updated], reconcile=True)
+        return {
+            "ok": True,
+            "proxy": proxy_pool.public_entry(updated, store.accounts),
+            **extra,
+            **_proxies_payload(),
+        }
 
     return await asyncio.to_thread(_run)
 
@@ -3633,17 +4186,17 @@ async def delete_pool_proxy(pid: str, force: bool = False, _=Depends(auth)):
     def _run():
         entry = proxy_pool.get_entry(pid)
         if not entry:
-            raise HTTPException(404, "代理条目不存在")
+            raise HTTPException(404, "Proxy not found")
         with ACCOUNT_POOL.cond:
             bound = [
                 a for a in store.accounts
                 if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == entry.get("server")
             ]
             if bound and not force:
-                raise HTTPException(409, f"仍有 {len(bound)} 个账号绑定该代理，请先解绑或确认强制删除")
+                raise HTTPException(409, f"{len(bound)} accounts are still bound to this proxy, unbind first or confirm force delete")
             for a in bound:
                 if a["id"] in ACCOUNT_POOL.busy_accounts:
-                    raise HTTPException(409, f"账号 {a.get('label') or a['id']} 正在执行任务，无法解绑")
+                    raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
             for a in bound:
                 store.update_account(
                     a["id"],
@@ -3653,24 +4206,39 @@ async def delete_pool_proxy(pid: str, force: bool = False, _=Depends(auth)):
                     checked_at=0,
                     proxy_status={},
                     ok=None,
-                    note="代理已从代理池移除",
+                    note="Proxy removed from pool",
                 )
                 engine._last_http_renew.pop(a["id"], None)
+                invalidate_token_cache(a["id"])
         proxy_pool.delete_entry(pid)
+        _clear_proxy_region_strikes(entry.get("server"))
         return {"ok": True, "unbound_count": len(bound), **_proxies_payload()}
 
     return await asyncio.to_thread(_run)
 
 
 @app.post("/admin/proxies/{pid}/test")
-async def test_pool_proxy(pid: str, _=Depends(auth)):
+async def test_pool_proxy(pid: str, auto_disable: bool = True, _=Depends(auth)):
     def _run():
         try:
-            entry = proxy_pool.test_entry(pid)
+            entry = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=auto_disable,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
         except ProxyPoolError as exc:
-            code = 404 if "不存在" in str(exc) else 400
+            code = 404 if ("not found" in str(exc).lower() or "不存在" in str(exc)) else 400
             raise HTTPException(code, str(exc)) from None
-        return {"ok": bool((entry.get("status") or {}).get("ok")), "proxy": proxy_pool.public_entry(entry, store.accounts), **_proxies_payload()}
+        summary = _summarize_proxy_tests([entry], reconcile=True)
+        return {
+            "ok": bool((entry.get("status") or {}).get("ok")),
+            "auto_disabled": summary["auto_disabled_count"] > 0,
+            "proxy": proxy_pool.public_entry(entry, store.accounts),
+            "migrated_accounts": summary["migrated_accounts"],
+            "disabled_accounts": summary["disabled_accounts"],
+            "skipped_busy": summary["skipped_busy"],
+            **_proxies_payload(),
+        }
 
     return await asyncio.to_thread(_run)
 
@@ -3722,7 +4290,7 @@ def _is_invite_available(item: dict) -> bool:
 def _fetch_account_invite_sync(aid: str, force: bool = False) -> dict:
     acc = store.get_account(aid)
     if not acc:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     if not force and _has_cached_invite(acc):
         return {
             "ok": True,
@@ -3740,7 +4308,7 @@ def _fetch_account_invite_sync(aid: str, force: bool = False) -> dict:
             "label": acc.get("label") or aid,
             "enabled": acc.get("enabled", True),
             "invite": acc.get("invite"),
-            "error": "账号无有效 cookie",
+            "error": "Account has no valid cookies",
         }
     try:
         with _account_operation(aid) as locked_acc:
@@ -3795,7 +4363,7 @@ def _invite_export_items(
     if target_aid:
         one = store.get_account(target_aid)
         if not one:
-            raise HTTPException(404, "账号不存在")
+            raise HTTPException(404, "Account not found")
         accounts_snapshot = [one]
     else:
         accounts_snapshot = list(store.accounts)
@@ -3831,7 +4399,7 @@ def _invite_export_items(
 async def fetch_account_invite(aid: str, force: bool = False, _=Depends(auth)):
     acc = store.get_account(aid)
     if not acc:
-        raise HTTPException(404, "账号不存在")
+        raise HTTPException(404, "Account not found")
     if not force and _has_cached_invite(acc):
         return {
             "ok": True,
@@ -3842,11 +4410,11 @@ async def fetch_account_invite(aid: str, force: bool = False, _=Depends(auth)):
             "invite": acc["invite"],
         }
     if not acc.get("cookies"):
-        raise HTTPException(400, "该账号没有 cookie")
+        raise HTTPException(400, "Account has no cookies")
     res = await asyncio.to_thread(_fetch_account_invite_sync, aid, force)
     if not res.get("ok"):
         status = 409 if res.get("busy") else 502
-        raise HTTPException(status, res.get("error") or "获取邀请码失败")
+        raise HTTPException(status, res.get("error") or "Failed to fetch invite code")
     return res
 
 
@@ -3959,7 +4527,7 @@ def rotate_apikey(_=Depends(auth)):
     CFG.api_key = new_key
     _persist_env("MUSE2API_KEY", new_key)
     return {"ok": True, "api_key": new_key, "previous": old,
-            "message": "已生成新 Key 并立即生效；旧 Key 已失效，请更新下游项目"}
+            "message": "New API key active, previous key invalidated"}
 
 
 def _persist_env(key: str, value: str):
@@ -3997,7 +4565,7 @@ def admin_tasks(limit: int = 50, _=Depends(auth)):
 @app.delete("/admin/tasks/{tid}")
 def del_task(tid: str, _=Depends(auth)):
     if not store.delete_task(tid):
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, "Task not found")
     return {"deleted": True}
 
 
@@ -4034,13 +4602,13 @@ def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
     if isinstance(names, str):
         names = [names]
     if not isinstance(names, list):
-        raise HTTPException(400, "names 必须是文件名数组")
+        raise HTTPException(400, "names must be an array of filenames")
     d = CFG.media_dir
     removed = 0
     errors = []
     for name in names:
         if not isinstance(name, str) or "/" in name or "\\" in name or ".." in name:
-            errors.append(f"非法文件名: {name}")
+            errors.append(f"Invalid filename: {name}")
             continue
         p = os.path.join(d, name)
         if os.path.isfile(p):
@@ -4056,16 +4624,16 @@ def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
 @app.delete("/admin/media/{name}")
 def delete_single_media(name: str, _=Depends(auth)):
     if "/" in name or "\\" in name or ".." in name:
-        raise HTTPException(400, "非法文件名")
+        raise HTTPException(400, "Invalid filename")
     p = os.path.join(CFG.media_dir, name)
     if not os.path.isfile(p):
-        raise HTTPException(404, "文件不存在")
+        raise HTTPException(404, "File not found")
     try:
         os.remove(p)
         _clear_media_thumbnail(name)
         return {"status": "ok", "deleted": name}
     except OSError as e:
-        raise HTTPException(500, f"删除失败: {e}")
+        raise HTTPException(500, f"Delete failed: {e}")
 
 
 # ------------------------- 前端页面 -------------------------
@@ -4077,8 +4645,8 @@ def _admin_html() -> str:
     except OSError:
         return ("<!doctype html><meta charset=utf-8><body style='background:#0b0f19;"
                 "color:#e6e8ee;font-family:system-ui;padding:40px'>"
-                "<h2>muse2api</h2><p>管理页面文件 admin.html 缺失。</p>"
-                "<p>接口可用：<code>/v1/images/generations</code>、"
+                "<h2>muse2api</h2><p>Admin UI file admin.html is missing.</p>"
+                "<p>Available API endpoints: <code>/v1/images/generations</code>, "
                 "<code>/v1/videos</code></p></body>")
 
 
@@ -4116,7 +4684,7 @@ async def guided_login_start(
     account_id = str(payload.account_id or "").strip()
     existing = store.get_account(account_id) if account_id else None
     if account_id and not existing:
-        raise HTTPException(400, f"账号不存在: {account_id}")
+        raise HTTPException(400, f"Account not found: {account_id}")
 
     mode = payload.proxy_mode
     if mode is None:
@@ -4131,19 +4699,26 @@ async def guided_login_start(
     should_save_proxy = False
     if mode == "account":
         if not (existing and existing.get("proxy")):
-            raise HTTPException(400, "所选账号尚未配置代理")
+            raise HTTPException(400, "Selected account has no saved proxy")
+        _assert_proxy_server_eligible(existing["proxy"].get("server"))
         effective_proxy = dict(existing["proxy"])
     elif mode == "proxy":
         if payload.proxy_pool_id:
+            pool_entry = proxy_pool.get_entry(str(payload.proxy_pool_id))
+            if not pool_entry:
+                raise HTTPException(404, "Pool proxy not found")
+            if not is_proxy_quality_eligible(pool_entry):
+                raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
             resolved = proxy_pool.resolve_proxy_config(str(payload.proxy_pool_id))
             if not resolved:
-                raise HTTPException(404, "代理池条目不存在")
+                raise HTTPException(404, "Pool proxy not found")
             effective_proxy = resolved
             should_save_proxy = bool(payload.save_proxy)
         else:
             if payload.proxy is None:
-                raise HTTPException(400, "请输入代理链接")
+                raise HTTPException(400, "Proxy URL is required")
             effective_proxy = payload.proxy.configuration(existing.get("proxy") if existing else None)
+            _assert_proxy_server_eligible(effective_proxy.get("server"))
             should_save_proxy = bool(payload.save_proxy)
 
     if should_save_proxy and effective_proxy:
@@ -4175,22 +4750,64 @@ async def guided_login_start(
 def guided_login_status(session_id: str, _=Depends(auth)):
     session = guided_login_manager.get_status(session_id)
     if session is None:
-        raise HTTPException(404, "引导登录会话不存在")
+        raise HTTPException(404, "Guided login session not found")
     return session
+
+
+@app.post("/admin/accounts/{aid}/open-browser")
+async def open_account_browser(
+    aid: str,
+    payload: OpenAccountBrowserRequest = Body(default_factory=OpenAccountBrowserRequest),
+    _=Depends(auth),
+):
+    """Open an interactive remote Chromium session pre-loaded with this account's cookies and proxy."""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    start_url = str(payload.start_url or "").strip()
+    if start_url and not start_url.startswith("https://"):
+        raise HTTPException(400, "start_url must use https://")
+    effective_proxy = dict(acc["proxy"]) if acc.get("proxy") else None
+    try:
+        return await guided_login_manager.start_session(
+            store=store,
+            label=str(acc.get("label") or "").strip() or aid,
+            account_id=aid,
+            timeout=payload.timeout,
+            headless=True,
+            configured_chromium=CFG.chromium,
+            proxy=effective_proxy,
+            save_proxy=False,
+            start_url=start_url or "https://muse.ai/",
+            mode="browse",
+            initial_cookies=dict(acc.get("cookies") or {}),
+            initial_cookies_exp=dict(acc.get("cookies_exp") or {}),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/admin/guided-login/sync/{session_id}")
+async def guided_login_sync(session_id: str, close: bool = False, _=Depends(auth)):
+    if guided_login_manager.get_status(session_id) is None:
+        raise HTTPException(404, "Guided login session not found")
+    return await guided_login_manager.sync_session_cookies(session_id, close_after=close)
 
 
 @app.post("/admin/guided-login/cancel/{session_id}")
 async def guided_login_cancel(session_id: str, _=Depends(auth)):
     cancelled = await guided_login_manager.cancel_session(session_id)
     if not cancelled:
-        raise HTTPException(404, "引导登录会话不存在")
+        raise HTTPException(404, "Guided login session not found")
     return {"ok": True, "status": "cancelled"}
 
 
 @app.get("/guided-login/{session_id}", response_class=HTMLResponse)
 def guided_login_page(session_id: str, token: str = ""):
     if not guided_login_manager.verify_session_token(session_id, token):
-        raise HTTPException(403, "引导登录链接无效或已过期")
+        raise HTTPException(403, "Guided login link invalid or expired")
     return HTMLResponse(
         _guided_login_html(),
         headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
@@ -4221,7 +4838,7 @@ async def guided_login_ws(websocket: WebSocket, session_id: str):
 def _auto_import_http_test_sync(aid: str) -> dict[str, Any]:
     acc = store.get_account(aid)
     if not acc:
-        return {"ok": False, "message": "账号不存在"}
+        return {"ok": False, "message": "Account not found"}
     if (acc.get("proxy") or {}).get("server"):
         try:
             res = test_account_proxy(aid, None, None)
@@ -4248,10 +4865,10 @@ def _auto_import_http_test_sync(aid: str) -> dict[str, Any]:
                 "proxy_reachable": None,
                 "session_ok": True,
                 "workspace_status": checked.get("status"),
-                "message": "Muse 会话检查通过（未配置代理）",
+                "message": "Muse session valid (default network)",
             }
         except MuseAuthError:
-            return {"ok": False, "session_ok": False, "message": "Muse 会话认证失败"}
+            return {"ok": False, "session_ok": False, "message": "Muse session authentication failed"}
         except MuseSessionUnavailable as exc:
             _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
             return {"ok": False, "session_ok": False, "message": str(exc)[:200]}
@@ -4272,9 +4889,9 @@ async def _auto_import_browser_test(aid: str) -> dict[str, Any]:
         try:
             data = json.loads(bytes(res.body).decode("utf-8"))
         except Exception:  # noqa: BLE001
-            data = {"ok": False, "message": "测试响应解析失败"}
+            data = {"ok": False, "message": "Failed to parse test response"}
     else:
-        data = res if isinstance(res, dict) else {"ok": False, "message": "测试响应格式异常"}
+        data = res if isinstance(res, dict) else {"ok": False, "message": "Unexpected test response format"}
     quota = data.get("quota") if isinstance(data.get("quota"), dict) else None
     return {
         "ok": bool(data.get("ok")),
@@ -4289,7 +4906,7 @@ async def _auto_import_browser_test(aid: str) -> dict[str, Any]:
 def _read_import_lines(secret: SecretStr) -> str:
     raw = secret.get_secret_value()
     if len(raw) > 200000:
-        raise HTTPException(413, "提交内容过大，请分批导入")
+        raise HTTPException(413, "Payload too large, import in smaller batches")
     return raw
 
 
@@ -4320,9 +4937,9 @@ async def auto_import_start(payload: AutoImportStartRequest, _=Depends(auth)):
         for c in creds:
             c.wipe()
         first = errors[0]
-        raise HTTPException(400, f"第 {first['line']} 行格式错误：{first['error']}")
+        raise HTTPException(400, f"Line {first['line']}: {first['error']}")
     if not creds:
-        raise HTTPException(400, "未解析到任何有效账号行")
+        raise HTTPException(400, "No valid account lines found")
     try:
         return await auto_import_manager.start_job(
             creds=creds,
@@ -4358,7 +4975,7 @@ def auto_import_latest(_=Depends(auth)):
 def auto_import_status(job_id: str, _=Depends(auth)):
     job = auto_import_manager.get_job(job_id)
     if job is None:
-        raise HTTPException(404, "自动导入任务不存在")
+        raise HTTPException(404, "Auto-import job not found")
     return job
 
 
@@ -4366,7 +4983,7 @@ def auto_import_status(job_id: str, _=Depends(auth)):
 def auto_import_screenshot(job_id: str, index: int, _=Depends(auth)):
     path = auto_import_manager.get_screenshot_path(job_id, index, CFG.data_dir)
     if not path:
-        raise HTTPException(404, "未找到错误截图")
+        raise HTTPException(404, "Error screenshot not found")
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
@@ -4374,7 +4991,7 @@ def auto_import_screenshot(job_id: str, index: int, _=Depends(auth)):
 def auto_import_resume(job_id: str, _=Depends(auth)):
     job = auto_import_manager.resume_current(job_id)
     if job is None:
-        raise HTTPException(404, "没有可继续的运行中任务")
+        raise HTTPException(404, "No running job to resume")
     return job
 
 
@@ -4382,7 +4999,7 @@ def auto_import_resume(job_id: str, _=Depends(auth)):
 async def auto_import_skip(job_id: str, _=Depends(auth)):
     job = await auto_import_manager.skip_current(job_id, guided_login_manager)
     if job is None:
-        raise HTTPException(404, "没有可跳过的运行中账号")
+        raise HTTPException(404, "No active account row to skip")
     return job
 
 
@@ -4390,7 +5007,7 @@ async def auto_import_skip(job_id: str, _=Depends(auth)):
 async def auto_import_cancel(job_id: str, _=Depends(auth)):
     job = await auto_import_manager.cancel_job(job_id, guided_login_manager)
     if job is None:
-        raise HTTPException(404, "自动导入任务不存在")
+        raise HTTPException(404, "Auto-import job not found")
     return job
 
 
@@ -4410,7 +5027,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
     try:
         with _account_operation(aid) as acc:
             if not acc.get("cookies"):
-                return {"ok": False, "id": aid, "label": acc.get("label", aid), "error": "账号无有效 cookie"}
+                return {"ok": False, "id": aid, "label": acc.get("label", aid), "error": "Account has no valid cookies"}
             res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True,
                                             **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
             store.update_account(
@@ -4454,7 +5071,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                             quota = engine.quota(res["cookies"], res["cookies_exp"],
                                                  account_id=aid)
                             if not quota.get("found"):
-                                raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
+                                raise MuseGenerationError("Could not read quota from Muse, kept previous cache")
                             quota["checked_at"] = int(time.time())
                             store.update_account(aid, quota=quota)
                         except Exception as bqe:  # noqa: BLE001
@@ -4479,14 +5096,14 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
     except HTTPException as exc:
         return {"ok": False, "id": aid, "busy": exc.status_code == 409, "error": str(exc.detail)}
     except MuseAuthError as exc:
-        store.touch_keepalive(aid, False, f"保活认证失败: {str(exc)[:200]}")
+        store.touch_keepalive(aid, False, f"Keep-alive auth failed: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc)}
     except MuseSessionUnavailable as exc:
         _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
-        store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
+        store.touch_keepalive(aid, None, f"Keep-alive unconfirmed (status kept): {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc), "cookies_rotated": exc.rotated}
     except Exception as exc:
-        store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
+        store.touch_keepalive(aid, None, f"Keep-alive unconfirmed (status kept): {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc)}
 
 
@@ -4652,6 +5269,17 @@ async def _keepalive_loop():
                 await asyncio.to_thread(_cleanup_storage_sync)
             except Exception:
                 pass
+            try:
+                def _sweep_proxies():
+                    proxy_pool.test_all(
+                        only_enabled=True,
+                        auto_disable_bad=True,
+                        access_probe_cookies=_pick_access_probe_cookies(),
+                    )
+                    _reconcile_all_disabled_proxies()
+                await asyncio.to_thread(_sweep_proxies)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Periodic proxy IP quality sweep error: %s", e)
         try:
             await asyncio.to_thread(_check_update_sync, True)
         except Exception:
@@ -4667,7 +5295,7 @@ async def _keepalive_loop():
 async def trigger_keepalive_all(force: bool = True, _=Depends(auth)):
     """管理员手动触发一次全账号保活续期。"""
     if KEEPALIVE_STATE["running"]:
-        return {"status": "busy", "message": "保活任务正在执行中，请稍候"}
+        return {"status": "busy", "message": "Keep-alive is already running"}
     return await run_keepalive_all(force=force)
 
 
@@ -4804,7 +5432,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         if commits:
             remote_sha, remote_msg, remote_time = (commits[0][k] for k in ("sha", "message", "date"))
     except Exception:
-        errors.append("远端提交读取失败")
+        errors.append("Failed to fetch remote commits")
     # Pin release notes and version to the same commit as the reported remote SHA.
     try:
         response = requests.get(
@@ -4817,7 +5445,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         highlights_en = list(remote.get("highlights_en") or [])
         highlights_vi = list(remote.get("highlights_vi") or [])
     except Exception:
-        errors.append("远端版本文件读取失败")
+        errors.append("Failed to fetch remote version")
     verified = bool(local_sha and remote_sha and remote_version)
     local_ver_t = tuple(int(x) for x in re.findall(r"\d+", local_version))
     remote_ver_t = tuple(int(x) for x in re.findall(r"\d+", remote_version))
@@ -4842,14 +5470,14 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
 def _upgrade_from_github_sync() -> dict:
     """Explicit upgrades pin one verified remote commit and preserve deployment data."""
     if MANAGED_DEPLOYMENT:
-        raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
+        raise HTTPException(409, "Managed image deployment, rebuild container to update")
     if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.snapshot_tasks()):
-        raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
+        raise HTTPException(409, "Tasks are still running, wait before updating")
     import requests
     import tarfile
     target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
     if not re.fullmatch(r"[0-9a-f]{40}", target):
-        raise HTTPException(502, "无法确认远端目标提交，未执行更新")
+        raise HTTPException(502, "Could not verify remote commit, update aborted")
     upgraded_via = ""
     try:
         _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
@@ -4864,7 +5492,7 @@ def _upgrade_from_github_sync() -> dict:
     if not upgraded_via:
         response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
         if response.status_code != 200:
-            raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
+            raise HTTPException(502, f"Failed to download update package (HTTP {response.status_code})")
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
             for member in archive.getmembers():
                 parts = member.name.split("/", 1)
@@ -4890,7 +5518,7 @@ def _upgrade_from_github_sync() -> dict:
     status["has_update"] = bool(status.get("remote_sha") and status["remote_sha"] != target[:7])
     status["up_to_date"] = not status["has_update"] if status.get("remote_sha") else None
     return {"ok": True, "via": upgraded_via, "installed_sha": target,
-            "message": f"已安装版本 {_read_local_version().get('version')} ({target[:7]})", "status": status}
+            "message": f"Installed version {_read_local_version().get('version')} ({target[:7]})", "status": status}
 
 
 @app.get("/admin/update/check")
@@ -4939,19 +5567,19 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
             if c_res.returncode != 0:
                 err_c = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
                                (c_res.stderr or c_res.stdout or "").strip())
-                raise HTTPException(500, f"Git commit 失败: {err_c[:300]}")
+                raise HTTPException(500, f"Git commit failed: {err_c[:300]}")
             committed = True
         p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
         if p_res.returncode != 0:
             err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
                          (p_res.stderr or p_res.stdout or "").strip())
-            raise HTTPException(500, f"Git push 失败: {err[:300]}")
+            raise HTTPException(500, f"Git push failed: {err[:300]}")
         _UPDATE_CACHE["ts"] = 0.0
         status = _check_update_sync(force=True)
         return {
             "ok": True,
             "committed": committed,
-            "message": "已成功提交并推送到 GitHub 仓库",
+            "message": "Committed and pushed to GitHub",
             "status": status,
         }
 
@@ -4969,7 +5597,7 @@ async def _startup():
         log.warning("【Rust 引擎】启动异常: %s", exc)
     for task in list(store.tasks.values()):
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
-            store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
+            store.update_task(task["id"], status="failed", error="Interrupted by server restart, please resubmit")
     try:
         await asyncio.to_thread(proxy_pool.start_all)
     except Exception as exc:  # noqa: BLE001

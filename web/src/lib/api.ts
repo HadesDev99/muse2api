@@ -30,31 +30,16 @@ const HTTP_STATUS_HINTS: Record<Lang, Record<number, string>> = {
     503: "Service temporarily unavailable (HTTP 503)",
     504: "Gateway timeout (HTTP 504)",
   },
-  zh: {
-    400: "请求参数有误 (HTTP 400)",
-    403: "服务器拒绝了该请求 (HTTP 403)",
-    404: "接口不存在 (HTTP 404)",
-    405: "服务端不支持该请求方式 (HTTP 405)",
-    409: "账号或任务正在使用中 (HTTP 409)",
-    413: "提交内容过大 (HTTP 413)",
-    429: "请求过于频繁 (HTTP 429)",
-    500: "服务端内部错误 (HTTP 500)",
-    502: "服务返回网关错误 (HTTP 502)",
-    503: "服务暂时不可用 (HTTP 503)",
-    504: "网关超时 (HTTP 504)",
-  },
 }
 
 const AUTH_401_MSG: Record<Lang, string> = {
   vi: "API Key chưa nhập hoặc không đúng",
   en: "API Key is missing or invalid",
-  zh: "API Key 未填写或填写错误",
 }
 
 const UNKNOWN_NON_JSON: Record<Lang, (status: number) => string> = {
   vi: (s) => `Phản hồi không hợp lệ (HTTP ${s})`,
   en: (s) => `Unparseable response (HTTP ${s})`,
-  zh: (s) => `服务返回了无法解析的响应 (HTTP ${s})`,
 }
 
 export interface ApiClientDeps {

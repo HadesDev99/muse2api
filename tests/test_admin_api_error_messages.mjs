@@ -14,7 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const apiPath = join(here, "..", "web", "src", "lib", "api.ts");
 const { createApiClient } = await import(apiPath);
 
-function makeApi({ status, text, lang = "zh" }, onAuthChange = () => {}) {
+function makeApi({ status, text, lang = "vi" }, onAuthChange = () => {}) {
   return createApiClient({
     getKey: () => "test-key",
     getLang: () => lang,
@@ -36,10 +36,10 @@ const cloudflareHtml =
   "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>" +
   "<center>cloudflare</center> lots of markup ... aa</body></html>";
 
-await run("502 Cloudflare HTML -> neutral hint, no HTML leak, no nginx claim", async () => {
-  const api = makeApi({ status: 502, text: cloudflareHtml, lang: "zh" });
+await run("502 Cloudflare HTML in EN -> neutral hint, no HTML leak, no nginx claim", async () => {
+  const api = makeApi({ status: 502, text: cloudflareHtml, lang: "en" });
   await assert.rejects(() => api("/admin/accounts/1/quota", { method: "POST" }), (e) => {
-    assert.match(e.message, /服务返回网关错误 \(HTTP 502\)/);
+    assert.match(e.message, /Bad gateway error \(HTTP 502\)/);
     assert.ok(!e.message.includes("<"), "must not leak HTML source");
     assert.ok(!/Nginx|nginx/i.test(e.message), "must not hard-code Nginx");
     return true;
@@ -50,19 +50,19 @@ await run("502 nginx HTML in VI -> clean VI hint, no timeout claim", async () =>
   const api = makeApi({ status: 502, text: "<html><h1>502 Bad Gateway</h1></html>", lang: "vi" });
   await assert.rejects(() => api("/admin/accounts"), (e) => {
     assert.match(e.message, /HTTP 502/);
-    assert.ok(!/timeout|超时/.test(e.message));
+    assert.ok(!/timeout|quá thời gian/i.test(e.message));
     return true;
   });
 });
 
 for (const [status, snippet] of [
-  [503, "服务暂时不可用"],
-  [504, "网关超时"],
-  [500, "服务端内部错误"],
-  [429, "请求过于频繁"],
+  [503, "Service temporarily unavailable"],
+  [504, "Gateway timeout"],
+  [500, "Internal server error"],
+  [429, "Too many requests"],
 ]) {
-  await run(`${status} non-JSON -> status hint`, async () => {
-    const api = makeApi({ status, text: "<html></html>", lang: "zh" });
+  await run(`${status} non-JSON -> EN status hint`, async () => {
+    const api = makeApi({ status, text: "<html></html>", lang: "en" });
     await assert.rejects(() => api("/admin/accounts"), (e) => {
       assert.ok(e.message.includes(snippet));
       assert.ok(e.message.includes(`HTTP ${status}`));
@@ -71,10 +71,15 @@ for (const [status, snippet] of [
   });
 }
 
-await run("JSON detail preserved", async () => {
-  const api = makeApi({ status: 409, text: '{"detail":"账号额度查询失败: session expired"}', lang: "zh" });
-  await assert.rejects(() => api("/admin/accounts/1/quota"), (e) => {
-    assert.equal(e.message, "账号额度查询失败: session expired");
+await run("JSON detail translated in VI and preserved cleanly in EN", async () => {
+  const apiEn = makeApi({ status: 409, text: '{"detail":"Quota check failed: session expired"}', lang: "en" });
+  await assert.rejects(() => apiEn("/admin/accounts/1/quota"), (e) => {
+    assert.equal(e.message, "Quota check failed: session expired");
+    return true;
+  });
+  const apiVi = makeApi({ status: 409, text: '{"detail":"Quota check failed: session expired"}', lang: "vi" });
+  await assert.rejects(() => apiVi("/admin/accounts/1/quota"), (e) => {
+    assert.equal(e.message, "Lỗi kiểm tra hạn mức: session expired");
     return true;
   });
 });
@@ -87,15 +92,17 @@ await run("JSON error.message and error object still handled", async () => {
 });
 
 await run("401 branch returns localized auth message", async () => {
-  const api = makeApi({ status: 401, text: '{"detail":"Unauthorized"}', lang: "zh" });
-  await assert.rejects(() => api("/admin/accounts"), (e) => e.message === "API Key 未填写或填写错误");
+  const apiVi = makeApi({ status: 401, text: '{"detail":"Unauthorized"}', lang: "vi" });
+  await assert.rejects(() => apiVi("/admin/accounts"), (e) => e.message === "API Key chưa nhập hoặc không đúng");
+  const apiEn = makeApi({ status: 401, text: '{"detail":"Unauthorized"}', lang: "en" });
+  await assert.rejects(() => apiEn("/admin/accounts"), (e) => e.message === "API Key is missing or invalid");
 });
 
 await run("401 on /admin/auth/login preserves localized password error", async () => {
   const apiVi = makeApi({ status: 401, text: '{"detail":"Invalid password"}', lang: "vi" });
   await assert.rejects(() => apiVi("/admin/auth/login", { method: "POST" }), (e) => e.message === "Sai mật khẩu");
-  const apiZh = makeApi({ status: 401, text: '{"detail":"Invalid password"}', lang: "zh" });
-  await assert.rejects(() => apiZh("/admin/auth/login", { method: "POST" }), (e) => e.message === "密码错误");
+  const apiEn = makeApi({ status: 401, text: '{"detail":"Invalid password"}', lang: "en" });
+  await assert.rejects(() => apiEn("/admin/auth/login", { method: "POST" }), (e) => e.message === "Invalid password");
 });
 
 await run("success response passthrough unchanged", async () => {

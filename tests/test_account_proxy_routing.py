@@ -105,12 +105,18 @@ assert aid not in app.ACCOUNT_POOL.busy_accounts
 assert not hasattr(app.engine._ensure_local(), "proxy_snapshot")
 
 # Quota and account tests use the selected account's exact proxy lease.
+def http_quota_miss(*args, **kwargs):
+    assert aid in app.ACCOUNT_POOL.busy_accounts
+    assert kwargs["proxy"] == PROXY
+    raise app.MuseGenerationError("fallback to browser")
+
 def quota(*args, **kwargs):
     assert aid in app.ACCOUNT_POOL.busy_accounts
     assert app._account_proxy(app.store.get_account(aid)) == PROXY
     assert kwargs["account_id"] == aid
     return {"found": True, "extra_left": "1B tokens left"}
-with patch.object(app.engine, "start"), patch.object(app.engine, "quota", side_effect=quota):
+with patch.object(app.engine, "fetch_quota_http", side_effect=http_quota_miss), \
+     patch.object(app.engine, "start"), patch.object(app.engine, "quota", side_effect=quota):
     assert asyncio.run(app.query_quota(aid))["found"]
 assert aid not in app.ACCOUNT_POOL.busy_accounts
 assert not hasattr(app.engine._ensure_local(), "proxy_snapshot")

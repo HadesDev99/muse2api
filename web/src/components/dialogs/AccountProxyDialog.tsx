@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
+import { isProxyEligible } from "@/lib/utils"
 
 interface AccountProxyDialogProps {
   account: Account | null
@@ -74,12 +75,12 @@ export function AccountProxyDialog({
     setError("")
     setTestResult(null)
     const match = acc.proxy?.server
-      ? proxiesRef.current.find((p) => p.enabled !== false && p.server === acc.proxy?.server)
+      ? proxiesRef.current.find((p) => isProxyEligible(p) && p.server === acc.proxy?.server)
       : undefined
     setPoolId(match ? match.id : "__manual__")
   }, [accountId])
 
-  const enabledProxies = proxies.filter((p) => p.enabled !== false)
+  const enabledProxies = proxies.filter(isProxyEligible)
 
   const handlePickPool = (value: string) => {
     setPoolId(value)

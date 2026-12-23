@@ -45,7 +45,7 @@
   }
   .badge.ok{border-color:rgba(52,211,153,.45);background:rgba(52,211,153,.12);color:var(--ok)}
   .badge.bad{border-color:rgba(248,113,113,.45);background:rgba(248,113,113,.12);color:var(--bad)}
-  main{flex:1;display:flex;align-items:center;justify-content:center;padding:14px;min-height:0}
+  main{flex:1;display:flex;align-items:center;justify-content:center;padding:12px;min-height:0;overflow:hidden}
   #viewportWrap{
     position:relative;width:100%;max-width:1280px;aspect-ratio:16/10;max-height:100%;
     border:1px solid var(--line2);border-radius:12px;background:#0e1421;
@@ -78,13 +78,15 @@
     <button type="button" id="btnBack" onclick="sendAction({type:'back'})">← <span data-t="Quay lại">Quay lại</span></button>
     <button type="button" id="btnReload" onclick="sendAction({type:'reload'})">↻ <span data-t="Tải lại">Tải lại</span></button>
     <input id="currentUrlInput" class="url" type="text" readonly value="https://muse.ai/">
+    <span id="accountBadge" class="badge" style="display:none"></span>
     <span id="proxyBadge" class="badge" style="display:none"></span>
     <span id="statusBadge" class="badge" data-t="Đang kết nối trình duyệt từ xa…">Đang kết nối trình duyệt từ xa…</span>
+    <button type="button" id="btnSync" style="display:none" onclick="syncCookies()" data-t="Lưu cookie">Lưu cookie</button>
+    <button type="button" class="primary" id="btnSaveClose" style="display:none" onclick="saveAndClose()" data-t="Lưu & đóng">Lưu & đóng</button>
     <button type="button" class="danger" id="btnCancel" onclick="cancelSession()" data-t="Hủy đăng nhập">Hủy đăng nhập</button>
-    <select id="langSel" onchange="setLang(this.value)" title="Ngôn ngữ / Language / 语言">
+    <select id="langSel" onchange="setLang(this.value)" title="Ngôn ngữ / Language">
       <option value="vi">Tiếng Việt</option>
       <option value="en">English</option>
-      <option value="zh">中文</option>
     </select>
   </div>
   <div class="bar">
@@ -113,7 +115,7 @@
 <script>
 const LANG_STORE = 'muse2api_lang';
 const LANG = (() => {
-  try { const v = localStorage.getItem(LANG_STORE); if (v === 'vi' || v === 'en' || v === 'zh') return v; } catch (e) {}
+  try { const v = localStorage.getItem(LANG_STORE); if (v === 'vi' || v === 'en') return v; } catch (e) {}
   return 'vi';
 })();
 function setLang(v) {
@@ -142,27 +144,17 @@ const DICT = {
     'Mất kết nối, đang thử kết nối lại…': 'Disconnected, reconnecting…',
     'Đã cập nhật tài khoản: ': 'Account updated: ',
     'Đã thêm tài khoản mới: ': 'Account added: ',
-  },
-  zh: {
-    'muse2api: Đăng nhập Muse trực tuyến': 'muse2api: 在线引导登录',
-    'Quay lại': '返回',
-    'Tải lại': '刷新',
-    'Đang kết nối trình duyệt từ xa…': '正在连接远程浏览器…',
-    'Hủy đăng nhập': '取消登录',
-    'Dán email / mật khẩu / mã OTP rồi nhấn Enter để gửi vào ô đang chọn…': '粘贴邮箱 / 密码 / 验证码并按回车发送到当前输入框…',
-    'Gửi văn bản': '发送文本',
-    'Đang kết nối màn hình trình duyệt…': '正在连接浏览器画面…',
-    'Đóng trang này': '关闭此页',
-    'Đang khởi động trình duyệt tạm…': '正在启动临时浏览器…',
-    'Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai': '已连接，请点击画面完成 Muse.ai 登录',
-    'Đang lưu Cookie vào Pool tài khoản…': '正在保存 Cookie 到账号池…',
-    'Đăng nhập thành công!': '登录成功！',
-    'Đã hủy đăng nhập': '登录已取消',
-    'Đăng nhập thất bại': '登录失败',
-    'Liên kết đăng nhập đã bị hủy hoặc hết hạn.': '此登录链接已取消或已过期。',
-    'Mất kết nối, đang thử kết nối lại…': '连接已断开，正在重连…',
-    'Đã cập nhật tài khoản: ': '已更新账号: ',
-    'Đã thêm tài khoản mới: ': '已添加账号: ',
+    'Lưu cookie': 'Save cookies',
+    'Lưu & đóng': 'Save & close',
+    'Đóng trình duyệt': 'Close browser',
+    'Đang mở trình duyệt': 'Browser active',
+    'Đã lưu cookie': 'Cookies saved',
+    'Đã lưu cookie và đóng trình duyệt': 'Cookies saved and browser closed',
+    'Đã đóng trình duyệt': 'Browser closed',
+    'Phiên trình duyệt đã kết thúc.': 'Browser session has ended.',
+    'Lỗi lưu cookie: ': 'Cookie sync failed: ',
+    'Nhập địa chỉ https:// rồi nhấn Enter': 'Enter https:// URL and press Enter',
+    'Dán văn bản rồi nhấn Enter để gửi vào ô đang chọn…': 'Paste text and press Enter to send to focused input…',
   },
 };
 
@@ -185,21 +177,44 @@ const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const wsUrl = `${wsProto}//${window.location.host}/admin/guided-login/ws/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(token)}`;
 
 const screen = document.getElementById('remoteScreen');
+const mainEl = document.querySelector('main');
 const wrap = document.getElementById('viewportWrap');
 const loadingOverlay = document.getElementById('loadingOverlay');
 const doneOverlay = document.getElementById('doneOverlay');
 const doneTitle = document.getElementById('doneTitle');
 const doneDesc = document.getElementById('doneDesc');
 const statusBadge = document.getElementById('statusBadge');
+const accountBadge = document.getElementById('accountBadge');
 const proxyBadge = document.getElementById('proxyBadge');
+const btnSync = document.getElementById('btnSync');
+const btnSaveClose = document.getElementById('btnSaveClose');
+const btnCancel = document.getElementById('btnCancel');
 const currentUrlInput = document.getElementById('currentUrlInput');
 const pasteInput = document.getElementById('pasteInput');
 
 let ws = null;
 let finished = false;
+let sessionMode = 'login';
 let frameW = 1280;
 let frameH = 800;
 let lastMoveAt = 0;
+
+function applyModeUI(mode, label) {
+  sessionMode = mode === 'browse' ? 'browse' : 'login';
+  if (label) {
+    accountBadge.textContent = label;
+    accountBadge.style.display = '';
+  }
+  if (sessionMode === 'browse') {
+    btnSync.style.display = '';
+    btnSaveClose.style.display = '';
+    btnCancel.textContent = tr('Đóng trình duyệt');
+    currentUrlInput.readOnly = false;
+    currentUrlInput.title = tr('Nhập địa chỉ https:// rồi nhấn Enter');
+    pasteInput.placeholder = tr('Dán văn bản rồi nhấn Enter để gửi vào ô đang chọn…');
+    if (label) document.title = `muse2api: ${label}`;
+  }
+}
 
 function setBadge(text, tone = 'info') {
   statusBadge.className = 'badge' + (tone === 'ok' ? ' ok' : tone === 'bad' ? ' bad' : '');
@@ -212,11 +227,56 @@ function sendAction(payload) {
   }
 }
 
-function mapCoords(clientX, clientY) {
-  const target = screen.classList.contains('show') ? screen : wrap;
-  const rect = target.getBoundingClientRect();
-  const relX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-  const relY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+function fitViewport() {
+  if (!mainEl) return;
+  const style = getComputedStyle(mainEl);
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const availW = Math.max(160, mainEl.clientWidth - padX);
+  const availH = Math.max(120, mainEl.clientHeight - padY);
+  const ratio = Math.max(0.1, frameW / Math.max(1, frameH));
+  let boxW = Math.min(frameW, availW);
+  let boxH = boxW / ratio;
+  if (boxH > availH) {
+    boxH = availH;
+    boxW = boxH * ratio;
+  }
+  wrap.style.width = `${Math.floor(boxW)}px`;
+  wrap.style.height = `${Math.floor(boxH)}px`;
+}
+
+if (typeof ResizeObserver !== 'undefined' && mainEl) {
+  new ResizeObserver(fitViewport).observe(mainEl);
+}
+window.addEventListener('resize', fitViewport);
+fitViewport();
+
+function getPaintedRect() {
+  const showing = screen.classList.contains('show');
+  const rect = (showing ? screen : wrap).getBoundingClientRect();
+  const natW = (showing && screen.naturalWidth) ? screen.naturalWidth : frameW;
+  const natH = (showing && screen.naturalHeight) ? screen.naturalHeight : frameH;
+  const scale = Math.min(rect.width / Math.max(1, natW), rect.height / Math.max(1, natH));
+  const drawW = natW * scale;
+  const drawH = natH * scale;
+  return {
+    left: rect.left + (rect.width - drawW) / 2,
+    top: rect.top + (rect.height - drawH) / 2,
+    width: Math.max(1, drawW),
+    height: Math.max(1, drawH),
+  };
+}
+
+function mapCoords(clientX, clientY, clamp = true) {
+  const box = getPaintedRect();
+  if (!clamp && (
+    clientX < box.left - 2 || clientX > box.left + box.width + 2 ||
+    clientY < box.top - 2 || clientY > box.top + box.height + 2
+  )) {
+    return null;
+  }
+  const relX = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
+  const relY = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
   return { x: Math.round(relX * frameW), y: Math.round(relY * frameH) };
 }
 
@@ -231,25 +291,29 @@ function buttonName(btn) {
 }
 
 wrap.addEventListener('mousedown', (e) => {
-  wrap.focus();
-  const { x, y } = mapCoords(e.clientX, e.clientY);
-  sendAction({ type: 'mouse', event: 'mousePressed', x, y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
+  wrap.focus({ preventScroll: true });
+  const pt = mapCoords(e.clientX, e.clientY, false);
+  if (!pt) return;
+  sendAction({ type: 'mouse', event: 'mousePressed', x: pt.x, y: pt.y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
 });
 wrap.addEventListener('mouseup', (e) => {
-  const { x, y } = mapCoords(e.clientX, e.clientY);
-  sendAction({ type: 'mouse', event: 'mouseReleased', x, y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
+  const pt = mapCoords(e.clientX, e.clientY, true);
+  if (!pt) return;
+  sendAction({ type: 'mouse', event: 'mouseReleased', x: pt.x, y: pt.y, button: buttonName(e.button), clickCount: e.detail || 1, modifiers: modifierMask(e) });
 });
 wrap.addEventListener('mousemove', (e) => {
   const now = performance.now();
   if (now - lastMoveAt < 35) return;
   lastMoveAt = now;
-  const { x, y } = mapCoords(e.clientX, e.clientY);
-  sendAction({ type: 'mouse', event: 'mouseMoved', x, y, modifiers: modifierMask(e) });
+  const pt = mapCoords(e.clientX, e.clientY, false);
+  if (!pt) return;
+  sendAction({ type: 'mouse', event: 'mouseMoved', x: pt.x, y: pt.y, modifiers: modifierMask(e) });
 });
 wrap.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const { x, y } = mapCoords(e.clientX, e.clientY);
-  sendAction({ type: 'mouse', event: 'mouseWheel', x, y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifierMask(e) });
+  const pt = mapCoords(e.clientX, e.clientY, false);
+  if (!pt) return;
+  sendAction({ type: 'mouse', event: 'mouseWheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY, modifiers: modifierMask(e) });
 }, { passive: false });
 wrap.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -270,6 +334,18 @@ wrap.addEventListener('paste', (e) => {
   }
 });
 
+currentUrlInput.addEventListener('keydown', (e) => {
+  if (sessionMode !== 'browse' || e.key !== 'Enter') return;
+  e.preventDefault();
+  let target = (currentUrlInput.value || '').trim();
+  if (!target) return;
+  if (!/^https?:\/\//i.test(target)) target = 'https://' + target;
+  if (!target.toLowerCase().startsWith('https://')) return;
+  currentUrlInput.value = target;
+  sendAction({ type: 'navigate', url: target });
+  wrap.focus();
+});
+
 pasteInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
@@ -285,6 +361,14 @@ function sendPasteInput() {
   wrap.focus();
 }
 
+function syncCookies() {
+  sendAction({ type: 'sync_cookies' });
+}
+
+function saveAndClose() {
+  sendAction({ type: 'save_and_close' });
+}
+
 function cancelSession() {
   sendAction({ type: 'cancel' });
 }
@@ -292,21 +376,41 @@ function cancelSession() {
 function connect() {
   ws = new WebSocket(wsUrl);
   ws.onopen = () => {
-    setBadge(tr('Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
+    setBadge(
+      sessionMode === 'browse'
+        ? tr('Đang mở trình duyệt')
+        : tr('Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai'),
+      sessionMode === 'browse' ? 'ok' : 'info'
+    );
   };
   ws.onmessage = (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch (_) { return; }
     if (msg.type === 'frame' && msg.data) {
-      frameW = msg.width || 1280;
-      frameH = msg.height || 800;
+      const nextW = msg.width || 1280;
+      const nextH = msg.height || 800;
+      const resized = nextW !== frameW || nextH !== frameH;
+      frameW = nextW;
+      frameH = nextH;
+      if (resized) fitViewport();
       screen.src = `data:image/jpeg;base64,${msg.data}`;
       screen.classList.add('show');
       loadingOverlay.classList.add('hidden');
       return;
     }
+    if (msg.type === 'sync_result') {
+      if (msg.ok) {
+        setBadge(`${tr('Đã lưu cookie')} (${msg.cookie_count || 0})`, 'ok');
+      } else {
+        setBadge(`${tr('Lỗi lưu cookie: ')}${msg.error || ''}`, 'bad');
+      }
+      return;
+    }
     if (msg.type === 'status') {
-      if (msg.url) currentUrlInput.value = msg.url;
+      if (msg.mode || msg.label) applyModeUI(msg.mode || sessionMode, msg.label || '');
+      if (msg.url && document.activeElement !== currentUrlInput) {
+        currentUrlInput.value = msg.url;
+      }
       if (msg.proxy && msg.proxy.server) {
         proxyBadge.textContent = 'Proxy: ' + msg.proxy.server;
         proxyBadge.style.display = '';
@@ -315,6 +419,8 @@ function connect() {
       }
       if (msg.status === 'starting') {
         setBadge(tr('Đang khởi động trình duyệt tạm…'), 'info');
+      } else if (msg.status === 'browsing') {
+        setBadge(tr('Đang mở trình duyệt'), 'ok');
       } else if (msg.status === 'waiting_login') {
         setBadge(tr('Đã kết nối, hãy click vào màn hình và đăng nhập Muse.ai'), 'info');
       } else if (msg.status === 'saving') {
@@ -323,15 +429,18 @@ function connect() {
         finished = true;
         const prefix = msg.updated ? tr('Đã cập nhật tài khoản: ') : tr('Đã thêm tài khoản mới: ');
         const desc = `${prefix}${msg.label || ''} (${msg.account_id || ''}), ${msg.cookie_count || 0} cookies`;
-        setBadge(tr('Đăng nhập thành công!'), 'ok');
-        doneTitle.textContent = tr('Đăng nhập thành công!');
+        const title = sessionMode === 'browse' ? tr('Đã lưu cookie và đóng trình duyệt') : tr('Đăng nhập thành công!');
+        setBadge(title, 'ok');
+        doneTitle.textContent = title;
         doneDesc.textContent = desc;
         doneOverlay.classList.remove('hidden');
       } else if (msg.status === 'cancelled') {
         finished = true;
-        setBadge(tr('Đã hủy đăng nhập'), 'bad');
-        doneTitle.textContent = tr('Đã hủy đăng nhập');
-        doneDesc.textContent = tr('Liên kết đăng nhập đã bị hủy hoặc hết hạn.');
+        const title = sessionMode === 'browse' ? tr('Đã đóng trình duyệt') : tr('Đã hủy đăng nhập');
+        const desc = sessionMode === 'browse' ? tr('Phiên trình duyệt đã kết thúc.') : tr('Liên kết đăng nhập đã bị hủy hoặc hết hạn.');
+        setBadge(title, sessionMode === 'browse' ? 'info' : 'bad');
+        doneTitle.textContent = title;
+        doneDesc.textContent = desc;
         doneOverlay.classList.remove('hidden');
       } else if (msg.status === 'failed') {
         finished = true;

@@ -67,7 +67,21 @@ export function ProxiesTab({
     try {
       const r = await api<ProxyPoolResponse>("/admin/proxies/test-all", { method: "POST" })
       onApplied(r)
-      toast.success(tr("toast_proxy_test_done", { ok: r.ok_count || 0, total: r.tested_count || 0 }))
+      const autoBad = r.auto_disabled_count || 0
+      if (autoBad > 0 || (r.migrated_accounts?.length || 0) > 0 || (r.disabled_accounts?.length || 0) > 0) {
+        await onRefreshPool()
+      }
+      if (autoBad > 0) {
+        toast.warning(
+          tr("toast_proxy_test_done_quarantine", {
+            ok: r.ok_count || 0,
+            total: r.tested_count || 0,
+            bad: autoBad,
+          })
+        )
+      } else {
+        toast.success(tr("toast_proxy_test_done", { ok: r.ok_count || 0, total: r.tested_count || 0 }))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
     } finally {
@@ -98,16 +112,27 @@ export function ProxiesTab({
   }
 
   const handleToggle = async (p: ProxyPoolEntry, enabled: boolean) => {
+    setTestingId(p.id)
     try {
       const r = await api<ProxyPoolResponse>(`/admin/proxies/${encodeURIComponent(p.id)}`, {
         method: "PATCH",
         body: { enabled },
       })
       onApplied(r)
-      toast.success(enabled ? tr("toast_enabled") : tr("toast_disabled"))
+      const st = r.proxy?.status || {}
+      if (enabled && st.auto_disabled) {
+        if ((r.migrated_accounts?.length || 0) > 0 || (r.disabled_accounts?.length || 0) > 0) {
+          await onRefreshPool()
+        }
+        toast.warning(tr("toast_proxy_auto_disabled", { err: translateServerMessage(st.error || "Error", lang) }))
+      } else {
+        toast.success(enabled ? tr("toast_enabled") : tr("toast_disabled"))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
       await onRefresh()
+    } finally {
+      setTestingId((cur) => (cur === p.id ? null : cur))
     }
   }
 
@@ -119,8 +144,16 @@ export function ProxiesTab({
       })
       onApplied(r)
       const st = r.proxy?.status || {}
-      if (r.ok) toast.success(`${st.exit_ip || "OK"} (${st.latency_ms || 0}ms)`)
-      else toast.error(translateServerMessage(st.error || "Error", lang))
+      if (st.auto_disabled || (r.migrated_accounts?.length || 0) > 0 || (r.disabled_accounts?.length || 0) > 0) {
+        await onRefreshPool()
+      }
+      if (r.ok) {
+        toast.success(`${st.exit_ip || "OK"} (${st.latency_ms || 0}ms)`)
+      } else if (st.auto_disabled) {
+        toast.warning(tr("toast_proxy_auto_disabled", { err: translateServerMessage(st.error || "Error", lang) }))
+      } else {
+        toast.error(translateServerMessage(st.error || "Error", lang))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
     } finally {
@@ -249,7 +282,21 @@ export function ProxiesTab({
                         </div>
                       )}
                     </TableCell>
-                    <TableCell>{statusBadge}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {statusBadge}
+                        {st.ok === true && (st.muse_geo_ok === true || st.muse_reachable === true) && (
+                          <Badge variant="outline" className="text-[10px] font-normal">
+                            {tr("badge_muse_ok")}
+                          </Badge>
+                        )}
+                        {st.auto_disabled === true && p.enabled === false && (
+                          <Badge variant="warning" className="text-[10px] font-normal">
+                            {tr("badge_auto_disabled")}
+                          </Badge>
+                        )}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap items-center gap-1">
                         <Badge variant={bound.length >= maxAccountsPerProxy ? "destructive" : "secondary"}>
@@ -265,6 +312,7 @@ export function ProxiesTab({
                     <TableCell>
                       <Switch
                         checked={p.enabled !== false}
+                        disabled={testingId === p.id}
                         onCheckedChange={(checked) => void handleToggle(p, checked)}
                         aria-label={p.name}
                       />

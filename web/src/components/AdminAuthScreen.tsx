@@ -84,7 +84,6 @@ export function AdminAuthScreen({
           <SelectContent>
             <SelectItem value="vi">VI</SelectItem>
             <SelectItem value="en">EN</SelectItem>
-            <SelectItem value="zh">ZH</SelectItem>
           </SelectContent>
         </Select>
         <Button type="button" variant="outline" size="icon" onClick={onToggleTheme} aria-label="Theme">

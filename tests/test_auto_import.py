@@ -669,6 +669,82 @@ class LocalMockChromiumTests(unittest.TestCase):
         self.assertEqual(creds[0].totp_secret, "JBSWY3DPEHPK3PXP")
         self.assertIsNone(creds[0].proxy)
 
+    def test_cookie_auto_detect_extra_pipe_columns(self):
+        batch_text = "\n".join([
+            "ray@sc.us|dpr=1; hatch_sess=sess1",
+            "nat@sc.us|_fbp=1; hatch_sess=sess2; hatch_native_auth_device=dev2|BQQ7EI",
+            "nic@sc.us|_fbp=2; dpr=2; hatch_sess=sess3|QV6MA9",
+            "ste@sc.us|Pass=Eq!1|hatch_sess=sess4; dpr=1.25|E3AMQO|https://muse.ai/join?code=E3AMQO",
+            "hatch_sess=sess5; dpr=1|INV123",
+            'json@sc.us|{"hatch_sess": "sess6", "dpr": "1"}|INV456',
+            "email@only.us|Pass123!|JBSWY3DPEHPK3PXP|http://user:pass@1.2.3.4:8080",
+        ])
+        parsed = app.parse_batch(batch_text)
+        self.assertEqual(parsed, [
+            ("ray@sc.us", {"dpr": "1", "hatch_sess": "sess1"}),
+            ("nat@sc.us", {"_fbp": "1", "hatch_sess": "sess2", "hatch_native_auth_device": "dev2"}),
+            ("nic@sc.us", {"_fbp": "2", "dpr": "2", "hatch_sess": "sess3"}),
+            ("ste@sc.us", {"hatch_sess": "sess4", "dpr": "1.25"}),
+            ("", {"hatch_sess": "sess5", "dpr": "1"}),
+            ("json@sc.us", {"hatch_sess": "sess6", "dpr": "1"}),
+        ])
+
+        # Single-line cookie_header input extracts both label and clean cookies
+        lbl, ck = app.parse_cookie_input(
+            "nic@sc.us|_fbp=2; hatch_sess=sess3|QV6MA9"
+        )
+        self.assertEqual(lbl, "nic@sc.us")
+        self.assertEqual(ck, {"_fbp": "2", "hatch_sess": "sess3"})
+
+        # Multi-line pretty JSON works in batch mode too
+        pretty = app.parse_batch('{\n  "hatch_sess": "pretty1",\n  "dpr": "1"\n}')
+        self.assertEqual(pretty, [("", {"hatch_sess": "pretty1", "dpr": "1"})])
+
+        # End-to-end POST /admin/accounts and POST /admin/accounts/{id}/cookies
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        try:
+            app.store.accounts = []
+            headers = {"Authorization": "Bearer auto-import-test-key"}
+
+            async def _run():
+                async with Client(app.app, headers) as client:
+                    r1 = await client.post("/admin/accounts", json_data={
+                        "label": "",
+                        "cookie_header": "nat@sc.us|_fbp=1; hatch_sess=sess2|BQQ7EI",
+                    })
+                    self.assertEqual(r1.status_code, 200, r1.body)
+                    aid = r1.json()["added"][0]["id"]
+                    self.assertEqual(r1.json()["added"][0]["label"], "nat@sc.us")
+                    self.assertEqual(app.store.get_account(aid)["cookies"], {
+                        "_fbp": "1",
+                        "hatch_sess": "sess2",
+                    })
+
+                    r_override = await client.post("/admin/accounts", json_data={
+                        "label": "custom-label",
+                        "cookie_header": "nic@sc.us|hatch_sess=sess3; dpr=2|QV6MA9",
+                    })
+                    self.assertEqual(r_override.status_code, 200, r_override.body)
+                    self.assertEqual(r_override.json()["added"][0]["label"], "custom-label")
+                    oid = r_override.json()["added"][0]["id"]
+                    self.assertEqual(app.store.get_account(oid)["cookies"], {
+                        "hatch_sess": "sess3",
+                        "dpr": "2",
+                    })
+
+                    r2 = await client.post(f"/admin/accounts/{aid}/cookies", json_data={
+                        "cookie_header": "nat@sc.us|hatch_sess=sess_new; dpr=2|QV6MA9",
+                    })
+                    self.assertEqual(r2.status_code, 200, r2.body)
+                    self.assertEqual(app.store.get_account(aid)["cookies"], {
+                        "hatch_sess": "sess_new",
+                        "dpr": "2",
+                    })
+
+            asyncio.run(_run())
+        finally:
+            app.store.accounts = saved_accounts
+
 
 if __name__ == "__main__":
     unittest.main()

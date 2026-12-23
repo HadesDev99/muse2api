@@ -1,4 +1,4 @@
-export type Lang = "vi" | "en" | "zh"
+export type Lang = "vi" | "en"
 
 export type AdminTab =
   | "pool"
@@ -117,12 +117,19 @@ export interface AdminStatusResponse {
 
 export interface ProxyPoolStatus {
   ok?: boolean | null
+  reachable?: boolean | null
+  quality_ok?: boolean | null
+  quality_code?: string | null
   exit_ip?: string | null
   city?: string | null
   country?: string | null
+  cf_country?: string | null
+  muse_reachable?: boolean | null
+  muse_geo_ok?: boolean | null
   latency_ms?: number | null
   error?: string | null
   checked_at?: number | null
+  auto_disabled?: boolean | null
 }
 
 export interface ProxyPoolEntry {
@@ -153,11 +160,25 @@ export interface ProxyPoolResponse {
   added_count?: number
   ok_count?: number
   tested_count?: number
+  auto_disabled_count?: number
+  auto_disabled?: string[]
+  migrated_accounts?: Array<{
+    account_id: string
+    label: string
+    from_proxy: string
+    to_proxy: string
+  }>
+  disabled_accounts?: Array<{
+    account_id: string
+    label: string
+    from_proxy: string
+  }>
   assigned_count?: number
   remaining_unassigned?: number
   errors?: string[]
   ok?: boolean
   proxy?: ProxyPoolEntry
+  added?: ProxyPoolEntry[]
 }
 
 export interface TaskItem {

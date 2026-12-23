@@ -216,7 +216,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
         res = self._post("/v1/chat/completions", self._payload(
             [{"type": "image_url", "image_url": {"url": "data:text/plain;base64,aGVsbG8="}}]))
         self.assertEqual(res["status"], 400)
-        self.assertIn("不受支持", json.loads(res["body"])["error"]["message"])
+        self.assertIn("Unsupported reference file type", json.loads(res["body"])["error"]["message"])
         self.assertEqual(self.calls, [])
 
     def test_oversized_image_is_rejected(self):
@@ -225,7 +225,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
             res = self._post("/v1/chat/completions", self._payload(
                 [{"type": "image_url", "image_url": {"url": payload}}]))
         self.assertEqual(res["status"], 400)
-        self.assertIn("单个参考素材超过", json.loads(res["body"])["error"]["message"])
+        self.assertIn("Reference file exceeds", json.loads(res["body"])["error"]["message"])
         self.assertEqual(self.calls, [])
 
 

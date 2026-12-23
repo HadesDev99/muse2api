@@ -380,6 +380,7 @@ class Store:
                 float(acc.get("last_used") or 0.0),
                 int(acc.get("use_count") or 0),
                 int(acc.get("video_cooldown_until") or 0),
+                int(acc.get("video_quota_streak") or 0),
                 len(raw_ts),
                 raw_ts[0] if raw_ts else 0,
             )
@@ -466,7 +467,8 @@ class Store:
             heapq.heappush(self._video_cooling_heap, (cool_until, aid))
         else:
             self._video_ready_ids.add(aid)
-            heapq.heappush(self._video_ready_heap, (len(dq), last_used, use_count, seq, vid_gen, aid))
+            q_streak = int(acc.get("video_quota_streak") or 0)
+            heapq.heappush(self._video_ready_heap, (q_streak, len(dq), last_used, use_count, seq, vid_gen, aid))
 
     def _advance_time(self, now: float) -> None:
         cur_int = int(now)
@@ -499,9 +501,10 @@ class Store:
                 self._video_gen[aid] = vid_gen
                 self._video_ready_ids.add(aid)
                 seq = self._account_seq.get(aid, 0)
+                q_streak = int(acc.get("video_quota_streak") or 0)
                 heapq.heappush(
                     self._video_ready_heap,
-                    (len(dq), float(acc.get("last_used") or 0.0), int(acc.get("use_count") or 0), seq, vid_gen, aid),
+                    (q_streak, len(dq), float(acc.get("last_used") or 0.0), int(acc.get("use_count") or 0), seq, vid_gen, aid),
                 )
 
         # Expire old 24h video timestamps so video-ready counts drop accurately in amortized O(log N).
@@ -523,9 +526,10 @@ class Store:
                     vid_gen = self._video_gen.get(aid, 0) + 1
                     self._video_gen[aid] = vid_gen
                     seq = self._account_seq.get(aid, 0)
+                    q_streak = int(acc.get("video_quota_streak") or 0)
                     heapq.heappush(
                         self._video_ready_heap,
-                        (len(dq), float(acc.get("last_used") or 0.0), int(acc.get("use_count") or 0), seq, vid_gen, aid),
+                        (q_streak, len(dq), float(acc.get("last_used") or 0.0), int(acc.get("use_count") or 0), seq, vid_gen, aid),
                     )
 
     def _compact_heaps_if_needed(self) -> None:
@@ -586,13 +590,13 @@ class Store:
     def _pop_best_video(self, blocked: set[str], now: float) -> dict | None:
         cur_int = int(now)
         cutoff = cur_int - self.VIDEO_WINDOW_SEC
-        skipped: list[tuple[int, float, int, int, int, str]] = []
+        skipped: list[tuple[int, int, float, int, int, int, str]] = []
         chosen: dict | None = None
         heap = self._video_ready_heap
         try:
             while heap:
                 entry = heapq.heappop(heap)
-                vlen, lu, uc, seq, gen, aid = entry
+                q_streak, vlen, lu, uc, seq, gen, aid = entry
                 acc = self._accounts_by_id.get(aid)
                 if acc is None or not self._is_entry_live(aid, acc, gen, need_healthy=True, need_video_ready=True, now=now):
                     continue
@@ -605,13 +609,14 @@ class Store:
                 else:
                     while dq and dq[0] <= cutoff:
                         dq.popleft()
+                cur_streak = int(acc.get("video_quota_streak") or 0)
                 cur_vlen = len(dq)
                 cur_lu = float(acc.get("last_used") or 0.0)
                 cur_uc = int(acc.get("use_count") or 0)
-                if cur_vlen != vlen or cur_lu != lu or cur_uc != uc:
+                if cur_streak != q_streak or cur_vlen != vlen or cur_lu != lu or cur_uc != uc:
                     new_gen = self._video_gen.get(aid, 0) + 1
                     self._video_gen[aid] = new_gen
-                    heapq.heappush(heap, (cur_vlen, cur_lu, cur_uc, seq, new_gen, aid))
+                    heapq.heappush(heap, (cur_streak, cur_vlen, cur_lu, cur_uc, seq, new_gen, aid))
                     continue
                 if aid in blocked:
                     skipped.append(entry)
@@ -855,11 +860,12 @@ class Store:
             return True
 
     VIDEO_WINDOW_SEC = 86400
-    VIDEO_QUOTA_MIN_COOLDOWN = 1800      # 至少冷却 30 分钟
-    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 单次最长冷却 6 小时后自动复探
-    VIDEO_QUOTA_BUFFER_SEC = 300         # 超过 24h 最旧记录再多留 5 分钟缓冲
-    VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 新号偶发超时冷却 20 分钟
-    VIDEO_TIMEOUT_HIGH_USAGE = 25        # 24h 已跑 >=25 条再超时视为大概率额度满
+    VIDEO_QUOTA_MIN_COOLDOWN = 1800      # minimum 30m cooldown for 24h rolling limit
+    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # max 6h cooldown for 24h rolling limit
+    VIDEO_7D_COOLDOWN_STEPS = (6 * 3600, 12 * 3600, 24 * 3600)  # 6h, 12h, 24h for 7-day video limit
+    VIDEO_QUOTA_BUFFER_SEC = 300         # 5m buffer past oldest 24h timestamp
+    VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 20m cooldown on occasional timeout
+    VIDEO_TIMEOUT_HIGH_USAGE = 25        # >=25 videos in 24h before timeout suggests quota exhaustion
 
     @classmethod
     def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
@@ -931,22 +937,35 @@ class Store:
 
     @staticmethod
     def _summarize_cooldown_reason(reason: str, mode: str = "quota") -> str:
-        """Turn verbose Muse replies into a short, clean reason for account notes."""
+        """Turn verbose Muse replies into a short, clean English reason for account notes."""
         txt = re.sub(r"\[\[hatch_widget:[^\]]*\]\]", "", reason or "")
         txt = re.sub(r"\[\[hatch_widge.*$", "", txt)
         txt = re.sub(r"\s+", " ", txt).strip()
-        for prefix in ("账号视频/媒体额度已耗尽:", "模型未生成媒体，仅返回文本:", "任务异常:", "额度受限:"):
+        for prefix in (
+            "账号视频/媒体额度已耗尽:",
+            "模型未生成媒体，仅返回文本:",
+            "任务异常:",
+            "额度受限:",
+            "Video quota exhausted:",
+            "Muse returned text only:",
+            "Task error:",
+            "Quota limited:",
+        ):
             if txt.startswith(prefix):
                 txt = txt[len(prefix):].strip()
         low = txt.lower()
+        if mode == "region" or "region or ip" in low:
+            return "Region or IP not supported by Muse"
         if mode == "timeout" or "等待生成超时" in txt or "timed out" in low or "timeout" in low:
-            return "生成超时"
+            return "Generation timed out"
         if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", txt, re.I):
-            return "近7天视频额度已达上限"
+            return "7-day video limit reached"
         if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", txt, re.I):
-            return "24h视频额度已达上限"
+            return "24h video limit reached"
         if any(k in low for k in ("quota", "limit", "credits")) or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽")):
-            return "视频额度已达上限"
+            return "Video quota reached"
+        if re.search(r"[\u3400-\u9fff]", txt):
+            return "Generation timed out" if mode == "timeout" else "Video quota reached"
         return txt[:80]
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
@@ -960,17 +979,24 @@ class Store:
             vts = self._prune_video_ts(a, now)
             a["video_timestamps"] = vts
             rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
+            short_reason = self._summarize_cooldown_reason(reason, mode)
 
-            if mode == "quota":
+            if mode == "region":
+                until = now + 1800
+            elif mode == "quota":
                 streak = int(a.get("video_quota_streak") or 0) + 1
                 a["video_quota_streak"] = streak
-                esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
-                if streak == 1 and rolling_wake > now:
-                    until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
-                                min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
+                if short_reason == "7-day video limit reached":
+                    esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[min(streak - 1, len(self.VIDEO_7D_COOLDOWN_STEPS) - 1)]
+                    until = now + esc_7d
                 else:
-                    cand = max(now + esc, rolling_wake) if rolling_wake > now else (now + esc)
-                    until = min(cand, now + self.VIDEO_QUOTA_MAX_COOLDOWN)
+                    esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
+                    if streak == 1 and rolling_wake > now:
+                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
+                                    min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
+                    else:
+                        cand = max(now + esc, rolling_wake) if rolling_wake > now else (now + esc)
+                        until = min(cand, now + self.VIDEO_QUOTA_MAX_COOLDOWN)
             else:
                 t_streak = int(a.get("video_timeout_streak") or 0) + 1
                 a["video_timeout_streak"] = t_streak
@@ -982,14 +1008,14 @@ class Store:
                 else:
                     until = now + self.VIDEO_TIMEOUT_SHORT_COOLDOWN
 
-            short_reason = self._summarize_cooldown_reason(reason, mode)
             a["video_cooldown_until"] = int(until)
             a["video_cooldown_reason"] = short_reason
-            wake_str = time.strftime("%H:%M", time.localtime(until))
-            tag = "额度冷却" if mode == "quota" else "超时冷却"
+            wake_fmt = "%m-%d %H:%M" if (until - now) >= 18 * 3600 else "%H:%M"
+            wake_str = time.strftime(wake_fmt, time.localtime(until))
+            tag = "Region cooldown" if mode == "region" else ("Video cooldown" if mode == "quota" else "Timeout cooldown")
             a["ok"] = True
             suffix = f": {short_reason}" if short_reason else ""
-            a["note"] = f"视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）{suffix}"
+            a["note"] = f"{tag} until {wake_str} (24h: {len(vts)}){suffix}"
             a["checked_at"] = now
             self._index_account(a, now=now)
             self._db_upsert_account(a)
@@ -1007,8 +1033,15 @@ class Store:
             a["video_quota_streak"] = 0
             a["video_timeout_streak"] = 0
             a["video_cooldown_cleared_at"] = now
-            if (a.get("note") or "").startswith(("⏳ 视频", "视频额度冷却至", "视频超时冷却至")):
-                a["note"] = "已手动解除视频冷却"
+            if (a.get("note") or "").startswith((
+                "⏳ 视频",
+                "视频额度冷却至",
+                "视频超时冷却至",
+                "Video cooldown until",
+                "Timeout cooldown until",
+                "Region cooldown until",
+            )):
+                a["note"] = "Video cooldown cleared"
             self._index_account(a, now=now)
             self._db_upsert_account(a)
             return True
@@ -1034,7 +1067,14 @@ class Store:
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
-                if st == "failed" and any(ign in err_s for ign in ("服务重启中断", "已取消", "另一路并行生成已先出片")):
+                if st == "failed" and any(ign in err_s for ign in (
+                    "服务重启中断",
+                    "已取消",
+                    "另一路并行生成已先出片",
+                    "Interrupted by server restart",
+                    "Cancelled because parallel attempt",
+                    "Task cancelled",
+                )):
                     continue
                 prev = by_acc_latest.get(aid)
                 if prev is None or ts > int(prev.get("created_at") or 0):
@@ -1060,22 +1100,34 @@ class Store:
                     cur_until = int(a.get("video_cooldown_until") or 0)
                     err_txt = str(latest.get("error") or "")
                     if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
-                        is_quota = any(k in err_txt for k in ("额度", "耗尽", "用完", "限额", "quota", "limit reached"))
-                        is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                        err_low = err_txt.lower()
+                        is_quota = any(k in err_low for k in ("quota", "limit reached", "out of credits")) or any(
+                            k in err_txt for k in ("额度", "耗尽", "用完", "限额")
+                        )
+                        is_hi_timeout = (
+                            ("等待生成超时" in err_txt or "generation timed out" in err_low)
+                            and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE
+                        )
                         if is_quota or is_hi_timeout:
+                            short_reason = self._summarize_cooldown_reason(
+                                err_txt, "quota" if is_quota else "timeout",
+                            )
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
-                            until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
-                                        min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN)) if rolling_wake > now else (fts + 2 * 3600)
+                            if is_quota and short_reason == "7-day video limit reached":
+                                until = fts + self.VIDEO_7D_COOLDOWN_STEPS[0]
+                            elif rolling_wake > now:
+                                until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
+                                            min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
+                            else:
+                                until = fts + 2 * 3600
                             if until > now:
-                                short_reason = self._summarize_cooldown_reason(
-                                    err_txt, "quota" if is_quota else "timeout",
-                                )
                                 a["video_cooldown_until"] = int(until)
                                 a["video_cooldown_reason"] = short_reason
                                 a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
-                                wake_str = time.strftime("%H:%M", time.localtime(until))
+                                wake_fmt = "%m-%d %H:%M" if (until - now) >= 18 * 3600 else "%H:%M"
+                                wake_str = time.strftime(wake_fmt, time.localtime(until))
                                 suffix = f": {short_reason}" if short_reason else ""
-                                a["note"] = f"视频额度冷却至 {wake_str}（24h已出 {len(merged)} 条）{suffix}"
+                                a["note"] = f"Video cooldown until {wake_str} (24h: {len(merged)}){suffix}"
                                 changed = True
             if changed:
                 self._db_replace_all_accounts()

@@ -66,16 +66,16 @@ with tempfile.TemporaryDirectory() as home:
     assert app.MuseEngine._SUBSCRIPTION_ACTION_ID == "11223344556677889900aabbccddeeff00112233"
     print("PASS: fetch_quota_http auto-discovers rotated Next-Action ID and succeeds")
 
-    # 3. Clean keepalive notes (no raw VM: UNKNOWN, no middot)
+    # 3. Clean English keepalive notes (no raw VM: UNKNOWN, no middot, no CJK)
     n_run = app._format_keepalive_note("RUNNING", one_tap_renewed=False, auto=True)
     n_unk = app._format_keepalive_note("UNKNOWN", one_tap_renewed=False, auto=True)
     n_ot = app._format_keepalive_note("UNKNOWN", one_tap_renewed=True, auto=True)
-    assert "UNKNOWN" not in n_unk and "\u00b7" not in n_unk and "待机" in n_unk, n_unk
+    assert "UNKNOWN" not in n_unk and "\u00b7" not in n_unk and "VM standby" in n_unk, n_unk
     assert "VM" not in n_run and "\u00b7" not in n_run, n_run
-    assert "免密续签30天" in n_ot and "待机" in n_ot and "\u00b7" not in n_ot, n_ot
+    assert "One-Tap 30d renewed" in n_ot and "VM standby" in n_ot and "\u00b7" not in n_ot, n_ot
     print("PASS: keepalive notes hide noisy VM: UNKNOWN and middots")
 
-    # 4. Cooldown reason summarization & widget tag stripping
+    # 4. Cooldown reason summarization & widget tag stripping (clean English, zero CJK)
     acc = app.store.add_account({"hatch_sess": "s1"}, "acc-1")
     noisy = (
         "账号视频/媒体额度已耗尽: 这次生成失败，没有产出视频文件：近 7 天的视频生成额度已达上限。"
@@ -83,10 +83,10 @@ with tempfile.TemporaryDirectory() as home:
     )
     app.store.mark_video_cooldown(acc["id"], noisy, mode="quota")
     saved = app.store.get_account(acc["id"])
-    assert saved["video_cooldown_reason"] == "近7天视频额度已达上限", saved["video_cooldown_reason"]
-    assert "hatch_widget" not in saved["note"] and len(saved["note"]) < 60, saved["note"]
+    assert saved["video_cooldown_reason"] == "7-day video limit reached", saved["video_cooldown_reason"]
+    assert "hatch_widget" not in saved["note"] and len(saved["note"]) < 80, saved["note"]
     assert app.store.clear_video_cooldown(acc["id"]) is True
-    assert app.store.get_account(acc["id"])["note"] == "已手动解除视频冷却"
+    assert app.store.get_account(acc["id"])["note"] == "Video cooldown cleared"
 
     cleaned = app.MuseEngine._clean_model_text("abc [[hatch_widget:123]] def [[hatch_widge")
     assert cleaned == "abc def", cleaned
