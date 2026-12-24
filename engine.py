@@ -3102,7 +3102,7 @@ class MuseEngine:
             if not isinstance(a, dict) or not a.get("data_url"):
                 continue
             mime = str(a.get("mime") or "").lower()
-            if mime.startswith(("image/", "video/", "audio/")) or mime == "application/pdf":
+            if mime in REFERENCE_MIME_EXT:
                 browser_refs.append(a["data_url"])
             else:
                 skipped_atts += 1

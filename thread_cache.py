@@ -16,11 +16,19 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
 
 
+def _strip_none(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_strip_none(item) for item in value]
+    return value
+
+
 def _normalize_message(msg: Any) -> Any:
     if hasattr(msg, "model_dump"):
-        return msg.model_dump(exclude_none=False)
+        return _strip_none(msg.model_dump(exclude_none=True))
     if isinstance(msg, dict):
-        return msg
+        return _strip_none(msg)
     return str(msg)
 
 

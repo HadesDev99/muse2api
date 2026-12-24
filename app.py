@@ -3544,6 +3544,8 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         turn_meta = {"session_id": None, "seq": 0}
     acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -3566,6 +3568,8 @@ async def chat_completions(req: ChatRequest, response: Response = None,
             cached_seq = hit.baseline_seq
             suffix = struct_note or tool_note
             send_prompt = delta_prompt + ("\n\n" + suffix if suffix else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -3701,6 +3705,9 @@ async def chat_completions(req: ChatRequest, response: Response = None,
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
                 yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
@@ -3733,6 +3740,9 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
     if use_upgraded_tools and tool_note and isinstance(result, tuple):
         reply_for_cache = result[1]
@@ -3852,6 +3862,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
         turn_meta = {"session_id": None, "seq": 0}
     acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     rid = "resp_" + uuid.uuid4().hex[:24]
@@ -3872,6 +3884,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
             cached_sid = hit.session_id
             cached_seq = hit.baseline_seq
             send_prompt = delta_prompt + ("\n\n" + struct_note if struct_note else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
@@ -3952,6 +3966,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
                     "response": envelope("failed")})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
@@ -3977,6 +3994,9 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
     _finalize_thread_session(
         acc_id, turn_meta, messages, header_key, session_key,
@@ -4084,6 +4104,8 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         turn_meta = {"session_id": None, "seq": 0}
     acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
@@ -4109,6 +4131,8 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines) + ("\n\n" + tool_note if tool_note else "")
                 cached_sid = hit.session_id
                 cached_seq = hit.baseline_seq
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     if req.stream:
         def sync_stream():
@@ -4278,6 +4302,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             except Exception as exc:  # noqa: BLE001
                 log.warning("anthropic messages 流式失败: %s", exc)
                 yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
 
         return StreamingResponse(
             sync_stream(),
@@ -4308,6 +4335,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
     if use_upgraded_tools and tool_note and isinstance(result, tuple):
         reply_for_cache = result[1]

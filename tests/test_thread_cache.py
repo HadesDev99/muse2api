@@ -136,9 +136,35 @@ class NoiseClientSessionTests(unittest.TestCase):
         mock_rust.assert_called_once()
         mock_conn.assert_not_called()
 
+    def test_prefix_digest_matches_model_dump_and_dict(self):
+        class FakeMessage:
+            def __init__(self, **fields):
+                self._fields = fields
+
+            def model_dump(self, exclude_none=True):
+                if exclude_none:
+                    return {k: v for k, v in self._fields.items() if v is not None}
+                return dict(self._fields)
+
+        cache = ThreadCache(max_entries=4, ttl_seconds=60)
+        stored = [
+            FakeMessage(role="user", content="Hello", name=None, tool_calls=None, tool_call_id=None),
+            {"role": "assistant", "content": "ok-1"},
+        ]
+        lookup = [
+            FakeMessage(role="user", content="Hello", name=None, tool_calls=None, tool_call_id=None),
+            FakeMessage(role="assistant", content="ok-1", name=None, tool_calls=None, tool_call_id=None),
+            FakeMessage(role="user", content="Follow up", name=None, tool_calls=None, tool_call_id=None),
+        ]
+        cache.remember("s-norm", "a1", stored, "chat:muse-spark:tp=0:st=0", baseline_seq=2)
+        hit, is_resync, _ = cache.find(lookup, "chat:muse-spark:tp=0:st=0")
+        self.assertIsNotNone(hit)
+        self.assertFalse(is_resync)
+        self.assertEqual(hit.session_id, "s-norm")
+
     def test_generate_handles_seq_events_without_name_error(self):
         client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
-        nd = json.dumps({"seq": 5, "event": "delta.presentation", "payload": {"path": "workspace/out.png"}}) + "\n"
+        nd = json.dumps({"seq": 5, "event": "delta.presentation", "payload": {"data": {"images": [{"path": "workspace/out.png"}]}}}) + "\n"
         with patch("rust_bridge.is_running", return_value=False), \
              patch.object(client, "connect", return_value=None), \
              patch.object(client, "_prepare_items", return_value=([{"type": "text", "text": "draw a cat"}], set(), [])), \
