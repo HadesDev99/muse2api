@@ -288,6 +288,38 @@ def generate_via_rust(
     _raise_worker_error(str(data.get("error_kind") or "generation"), str(data.get("message") or "Rust worker error"))
 
 
+def _prepare_attachments_payload(engine, attachments: list[dict]) -> list[dict]:
+    from engine import (
+        CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
+        MuseGenerationError, _MIB,
+    )
+    if len(attachments) > MAX_CHAT_ATTACHMENTS:
+        raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} chat attachments allowed")
+    out: list[dict] = []
+    total = 0
+    for idx, att in enumerate(attachments, 1):
+        norm = att if (isinstance(att, dict) and att.get("data_url") and att.get("mime")) else engine.normalize_chat_attachment(att)
+        _, _, b64 = str(norm["data_url"]).partition(",")
+        mime = str(norm["mime"])
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise MuseGenerationError(f"Invalid encoding for chat attachment #{idx}") from None
+        total += len(raw)
+        if total > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+            raise MuseGenerationError(
+                f"Total attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // _MIB} MiB limit"
+            )
+        out.append({
+            "mime": mime,
+            "data_base64": b64,
+            "ext": CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin"),
+            "filename": norm.get("filename"),
+            "kind": norm.get("kind"),
+        })
+    return out
+
+
 def chat_stream_via_rust(
     client,
     creds: dict,
@@ -295,9 +327,12 @@ def chat_stream_via_rust(
     timeout: float,
     reference_images: list[str],
     stop_event=None,
+    attachments: list[dict] | None = None,
 ):
     """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text."""
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
+    if attachments:
+        refs_payload.extend(_prepare_attachments_payload(client.engine, attachments))
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
         "creds": {
