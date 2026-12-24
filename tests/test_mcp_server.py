@@ -154,10 +154,11 @@ class McpServerTests(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 16,
             "method": "tools/call",
-            "params": {"name": "muse_chat", "arguments": "not-a-dict"},
+            "params": {"name": "ask_muse", "arguments": "not-a-dict"},
         }))
         self.assertEqual(st_bad, 200)
         self.assertEqual(json.loads(b_bad)["error"]["code"], -32602)
+        self.assertIn("object", json.loads(b_bad)["error"]["message"])
 
     def test_stdio_forwarder_framing(self):
         class _FakeResp:
@@ -183,6 +184,33 @@ class McpServerTests(unittest.TestCase):
             out2 = mcp_server.forward_mcp_http('{"jsonrpc":"2.0","method":"notifications/initialized"}', url="http://127.0.0.1:8000", api_key="k")
         self.assertEqual(out1, '{"jsonrpc":"2.0","id":1,"result":{}}')
         self.assertIsNone(out2)
+
+    def test_stdio_forwarder_errors_and_default_port(self):
+        import urllib.error
+        captured_urls = []
+
+        def fake_urlopen(req, timeout=300.0):
+            captured_urls.append(req.full_url)
+            raise urllib.error.URLError("connection refused")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSE2API_URL", None)
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                out = mcp_server.forward_mcp_http('{"jsonrpc":"2.0","id":7,"method":"ping"}', api_key="k")
+        self.assertEqual(captured_urls, ["http://127.0.0.1:18610/mcp"])
+        parsed = json.loads(out)
+        self.assertEqual(parsed["id"], 7)
+        self.assertEqual(parsed["error"]["code"], -32000)
+
+        http_err = urllib.error.HTTPError(
+            "http://127.0.0.1:18610/mcp", 401, "Unauthorized", {}, io.BytesIO(b'{"detail":"Invalid API key"}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=http_err):
+            out_err = mcp_server.forward_mcp_http('{"jsonrpc":"2.0","id":9,"method":"ping"}', api_key="bad")
+        parsed_err = json.loads(out_err)
+        self.assertEqual(parsed_err["id"], 9)
+        self.assertEqual(parsed_err["error"]["code"], -32000)
+        self.assertIn("Invalid API key", parsed_err["error"]["message"])
 
 
 if __name__ == "__main__":

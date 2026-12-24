@@ -75,6 +75,15 @@ class ThreadCacheUnitTests(unittest.TestCase):
         self.assertEqual(hit.session_id, "s1")
         self.assertEqual(hit.messages_count, 1)
 
+        # In-flight lock prevents concurrent callers from sharing one session
+        locked_hit, _, _ = cache.find(m2, "chat:muse-spark", mark_in_flight=True)
+        self.assertIsNotNone(locked_hit)
+        concurrent_hit, _, _ = cache.find(m2, "chat:muse-spark", mark_in_flight=True)
+        self.assertIsNone(concurrent_hit)
+        cache.release(locked_hit.session_id)
+        unlocked_hit, _, _ = cache.find(m2, "chat:muse-spark")
+        self.assertIsNotNone(unlocked_hit)
+
         # Rewound/diverged history with same session_key triggers resync
         rewound = [{"role": "user", "content": "different branch"}]
         hit2, resync2, _ = cache.find(rewound, "chat:muse-spark", session_key="conv-1")
@@ -116,6 +125,31 @@ class NoiseClientSessionTests(unittest.TestCase):
             self.assertTrue(client.delete_session("sess-409"))
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][1], "/api/session/delete")
+
+    def test_delete_session_returns_rust_false_without_python_retry(self):
+        client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
+        with patch("rust_bridge.is_running", return_value=True), \
+             patch.object(client, "_fetch_credentials", return_value={"vm_id": "v", "token": "t"}), \
+             patch("rust_bridge.delete_session_via_rust", return_value=False) as mock_rust, \
+             patch.object(client, "connect") as mock_conn:
+            self.assertFalse(client.delete_session("sess-false"))
+        mock_rust.assert_called_once()
+        mock_conn.assert_not_called()
+
+    def test_generate_handles_seq_events_without_name_error(self):
+        client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
+        nd = json.dumps({"seq": 5, "event": "delta.presentation", "payload": {"path": "workspace/out.png"}}) + "\n"
+        with patch("rust_bridge.is_running", return_value=False), \
+             patch.object(client, "connect", return_value=None), \
+             patch.object(client, "_prepare_items", return_value=([{"type": "text", "text": "draw a cat"}], set(), [])), \
+             patch.object(client, "_post_chat_stream", return_value="sess-img"), \
+             patch.object(client, "_open_subscribe", return_value=(3, nd)), \
+             patch.object(client, "_send_reset", return_value=None), \
+             patch.object(client, "_download_candidate", return_value={"path": "/tmp/out.png", "kind": "image"}), \
+             patch.object(client, "release_to_pool", return_value=None), \
+             patch.object(client, "close", return_value=None):
+            res = client.generate("draw a cat", expect="image", timeout=5.0)
+        self.assertEqual(res["path"], "/tmp/out.png")
 
     def test_chat_stream_filters_baseline_seq_and_populates_turn_meta(self):
         client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
@@ -238,7 +272,8 @@ class AppThreadCacheIntegrationTests(unittest.TestCase):
         # Account mismatch fallback: cached on a1, but _pick_chat_account returns a2
         app.THREAD_CACHE.remember(
             "sess-a1", self.a1["id"],
-            [{"role": "user", "content": "Hi"}], "chat:muse-spark:tp=0", baseline_seq=2,
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            "chat:muse-spark:tp=0:st=0", baseline_seq=2,
         )
         with patch.object(app, "safe_chat_stream", side_effect=fake_chat_stream), \
              patch.object(app, "_pick_chat_account", return_value=self.a2), \

@@ -296,6 +296,25 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(d3["choices"][0]["finish_reason"], "stop")
             self.assertEqual(d3["choices"][0]["message"]["content"], "plain text")
 
+    def test_auto_tool_choice_preserves_normal_prose_with_brackets(self):
+        from chat_protocol import parse_upgraded_tool_response
+        prose = "In Python, [1, 2, 3] is mutable and {a: 1} is not valid JSON."
+        calls, text, malformed = parse_upgraded_tool_response(
+            prose, allowed_names=["get_weather"], tool_choice="auto",
+        )
+        self.assertIsNone(calls)
+        self.assertEqual(text, prose)
+        self.assertFalse(malformed)
+
+        # Still scans past non-JSON brackets to find a valid tool call envelope
+        mixed = 'Result note [draft]: {"type":"tool_call","name":"get_weather","arguments":{"city":"Paris"}}'
+        calls2, text2, malformed2 = parse_upgraded_tool_response(
+            mixed, allowed_names=["get_weather"], tool_choice="auto",
+        )
+        self.assertFalse(malformed2)
+        self.assertEqual(text2, "")
+        self.assertEqual(calls2[0]["function"]["name"], "get_weather")
+
 
 if __name__ == "__main__":
     unittest.main()

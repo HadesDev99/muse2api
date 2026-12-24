@@ -144,7 +144,14 @@ def forward_mcp_http(
     timeout: float = 300.0,
 ) -> str | None:
     """Forward one JSON-RPC line to Muse2API POST /mcp and return response JSON line (or None for 202)."""
-    target = (url or os.environ.get("MUSE2API_URL") or "http://127.0.0.1:8000/mcp").rstrip("/")
+    req_id: Any = None
+    try:
+        parsed_req = json.loads(line)
+        if isinstance(parsed_req, dict):
+            req_id = parsed_req.get("id")
+    except Exception:
+        pass
+    target = (url or os.environ.get("MUSE2API_URL") or "http://127.0.0.1:18610/mcp").rstrip("/")
     if not target.endswith("/mcp"):
         target = f"{target}/mcp"
     headers = {"Content-Type": "application/json"}
@@ -160,7 +167,19 @@ def forward_mcp_http(
             return raw or None
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace").strip()
-        return body or json.dumps(_rpc_error(None, -32000, f"HTTP {exc.code}"))
+        if body:
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0":
+                    return body
+                if isinstance(parsed, dict) and "detail" in parsed:
+                    detail = str(parsed["detail"])
+                    return json.dumps(_rpc_error(req_id, -32000, f"HTTP {exc.code}: {detail}"))
+            except Exception:
+                pass
+        return json.dumps(_rpc_error(req_id, -32000, f"HTTP {exc.code}" + (f": {body[:200]}" if body else "")))
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return json.dumps(_rpc_error(req_id, -32000, f"Connection error: {exc}"))
 
 
 def run_stdio_cli() -> None:

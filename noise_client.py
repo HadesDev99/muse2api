@@ -1166,8 +1166,7 @@ class NoiseClient:
             import rust_bridge
             if rust_bridge.is_running(self.engine.cfg):
                 creds = self._fetch_credentials(force_refresh=False)
-                if rust_bridge.delete_session_via_rust(self, creds, session_id, timeout=timeout):
-                    return True
+                return bool(rust_bridge.delete_session_via_rust(self, creds, session_id, timeout=timeout))
         except Exception:
             pass
 
@@ -1539,16 +1538,6 @@ class NoiseClient:
                         except Exception:
                             continue
                         evn = obj.get("event") or ""
-                        try:
-                            ev_seq = int(obj.get("seq") or 0)
-                            if ev_seq > max_seq:
-                                max_seq = ev_seq
-                                if turn_meta is not None:
-                                    turn_meta["seq"] = max_seq
-                            if baseline_seq > 0 and 0 < ev_seq <= baseline_seq:
-                                continue
-                        except (TypeError, ValueError):
-                            pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
@@ -1801,20 +1790,7 @@ class NoiseClient:
                         can_reuse = True
                         return out
 
-                asst_msgs = [
-                    e for e in events
-                    if e.get("event_name") == "message.assistant"
-                    and (not baseline_seq or int(e.get("seq") or 0) > baseline_seq)
-                ]
-                for e in events:
-                    try:
-                        ev_seq = int(e.get("seq") or 0)
-                        if ev_seq > max_seq:
-                            max_seq = ev_seq
-                            if turn_meta is not None:
-                                turn_meta["seq"] = max_seq
-                    except (TypeError, ValueError):
-                        pass
+                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
                 if not asst_msgs:
                     continue
                 if not progress_40 and on_progress:

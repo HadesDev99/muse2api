@@ -68,16 +68,20 @@ def _extract_json_candidate(raw_text: str) -> Any:
             return json.loads(inner)
         except Exception:
             continue
-    start_obj = s.find("{")
-    start_arr = s.find("[")
-    starts = [i for i in (start_obj, start_arr) if i >= 0]
-    if starts:
+    dec = json.JSONDecoder()
+    idx = 0
+    while idx < len(s):
+        start_obj = s.find("{", idx)
+        start_arr = s.find("[", idx)
+        starts = [i for i in (start_obj, start_arr) if i >= 0]
+        if not starts:
+            break
         start = min(starts)
-        dec = json.JSONDecoder()
-        obj, end = dec.raw_decode(s[start:])
-        if s[start + end:].strip() == "":
+        try:
+            obj, _end = dec.raw_decode(s[start:])
             return obj
-        return obj
+        except Exception:
+            idx = start + 1
     raise ValueError("response is not valid JSON")
 
 
@@ -206,11 +210,70 @@ def _make_call(name: str, args: Any) -> dict:
 
 def _looks_like_envelope(s: str) -> bool:
     st = s.lstrip()
-    if st.startswith("{") or st.startswith("["):
-        return True
-    if "```" in st and ('"tool_call' in st or '"type"' in st or '"arguments"' in st):
+    tool_markers = ('"tool_call', '"tool_calls"', '"type"', '"arguments"')
+    if st.startswith("{"):
+        return any(m in st for m in tool_markers)
+    if st.startswith("["):
+        return any(m in st for m in ('"name"', '"tool"', '"function"', '"arguments"'))
+    if "```" in st and any(m in st for m in ('"tool_call', '"type"', '"arguments"')):
         return True
     return False
+
+
+def _is_tool_envelope_obj(obj: Any, allowed: set[str]) -> bool:
+    if isinstance(obj, dict):
+        etype = obj.get("type")
+        if etype in ("final", "tool_call", "tool_calls"):
+            return True
+        name = obj.get("name") or obj.get("tool") or obj.get("function")
+        if isinstance(name, str) and name.strip():
+            return (not allowed) or (name.strip() in allowed)
+        return False
+    if isinstance(obj, list) and obj:
+        for item in obj:
+            if not isinstance(item, dict):
+                return False
+            name = item.get("name") or item.get("tool") or item.get("function")
+            if not isinstance(name, str) or not name.strip():
+                return False
+            if allowed and name.strip() not in allowed:
+                return False
+        return True
+    return False
+
+
+def _iter_json_candidates(raw_text: str):
+    s = (raw_text or "").strip()
+    if not s:
+        return
+    try:
+        yield json.loads(s)
+        return
+    except Exception:
+        pass
+    for m in _FENCE_RE.finditer(s):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        try:
+            yield json.loads(inner)
+        except Exception:
+            continue
+    dec = json.JSONDecoder()
+    idx = 0
+    while idx < len(s):
+        start_obj = s.find("{", idx)
+        start_arr = s.find("[", idx)
+        starts = [i for i in (start_obj, start_arr) if i >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            obj, end = dec.raw_decode(s[start:])
+            yield obj
+            idx = start + max(1, end)
+        except Exception:
+            idx = start + 1
 
 
 def parse_upgraded_tool_response(
@@ -229,9 +292,15 @@ def parse_upgraded_tool_response(
     if mode == "named" and forced_name:
         allowed = {forced_name}
 
-    try:
-        obj = _extract_json_candidate(s)
-    except Exception:
+    obj: Any = None
+    matched = False
+    for cand in _iter_json_candidates(s):
+        if _is_tool_envelope_obj(cand, allowed):
+            obj = cand
+            matched = True
+            break
+
+    if not matched:
         if _looks_like_envelope(s):
             return None, "", True
         if mode in ("required", "named"):

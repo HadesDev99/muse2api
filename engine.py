@@ -3082,7 +3082,12 @@ class MuseEngine:
                 if isinstance(exc, MuseSessionUnavailable) and exc.cookies:
                     cookies = exc.cookies
                     expires = exc.cookies_exp or expires
-                if yielded or mode == "noise" or (stop_event is not None and stop_event.is_set()):
+                if (
+                    yielded
+                    or mode == "noise"
+                    or session_id
+                    or (stop_event is not None and stop_event.is_set())
+                ):
                     raise MuseGenerationError(str(exc)) from None
                 log.warning("【Noise 对话回退浏览器】%s", exc)
                 if not self.browser:
@@ -3091,7 +3096,18 @@ class MuseEngine:
             self.start()
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
-        browser_refs = list(refs) + [a["data_url"] for a in atts if isinstance(a, dict) and a.get("data_url")]
+        browser_refs = list(refs)
+        skipped_atts = 0
+        for a in atts:
+            if not isinstance(a, dict) or not a.get("data_url"):
+                continue
+            mime = str(a.get("mime") or "").lower()
+            if mime.startswith(("image/", "video/", "audio/")) or mime == "application/pdf":
+                browser_refs.append(a["data_url"])
+            else:
+                skipped_atts += 1
+        if skipped_atts:
+            log.warning("【浏览器回退】跳过 %d 个不支持的附件类型", skipped_atts)
         upload = self._attach_images(browser_refs) if browser_refs else None
         try:
             for chunk in self._chat_stream_turn(prompt, timeout, stop_event):

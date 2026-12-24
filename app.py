@@ -1055,7 +1055,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      emit_events: bool = False,
                      session_id: str | None = None,
                      baseline_seq: int = 0,
-                     turn_meta: dict | None = None):
+                     turn_meta: dict | None = None,
+                     full_prompt: str | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -1074,6 +1075,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         cur_id = account_id
         cur_cookies = cookies
         cur_exp = expires
+        cur_prompt = prompt
         cur_session_id = session_id
         cur_baseline_seq = int(baseline_seq or 0)
         last_exc = None
@@ -1091,6 +1093,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 if attempt > 0:
                     cur_session_id = None
                     cur_baseline_seq = 0
+                    cur_prompt = full_prompt or prompt
                     if leased_id:
                         tried_ids.add(leased_id)
                         ACCOUNT_POOL.release(leased_id)
@@ -1121,10 +1124,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         cur_exp = alt.get("cookies_exp")
                         cur_session_id = None
                         cur_baseline_seq = 0
+                        cur_prompt = full_prompt or prompt
 
                 yielded = False
                 try:
                     if cur_id:
+                        if turn_meta is not None:
+                            turn_meta["account_id"] = cur_id
                         _bind_account_proxy(store.get_account(cur_id) or {})
                         refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
                         if refreshed:
@@ -1150,7 +1156,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if turn_meta is not None:
                         chat_kw["turn_meta"] = turn_meta
                     for chunk in engine.chat_stream(
-                        cur_cookies, prompt, cur_exp, timeout, **chat_kw
+                        cur_cookies, cur_prompt, cur_exp, timeout, **chat_kw
                     ):
                         yielded = True
                         if not _put(("data", chunk)):
@@ -1643,7 +1649,8 @@ def chat_attachments(messages: list[ChatMessage]) -> list[dict]:
             t = item.get("type")
             if t in ("file", "input_file"):
                 fobj = item.get("file") if isinstance(item.get("file"), dict) else item
-                src = (fobj.get("file_data") or fobj.get("file_url") or fobj.get("url") or "").strip()
+                raw_src = fobj.get("file_data") or fobj.get("file_url") or fobj.get("url")
+                src = raw_src.strip() if isinstance(raw_src, str) else ""
                 if src:
                     atts.append({
                         "source": src,
@@ -1715,6 +1722,30 @@ def _prepare_chat_attachments(raw_atts: list[dict]) -> list[dict]:
             )
         prepared.append(norm)
     return prepared
+
+
+def _enforce_combined_media_budget(images: list[str], attachments: list[dict]) -> None:
+    """Enforce one shared count and byte budget across images and attachments."""
+    if not images and not attachments:
+        return
+    if len(images) + len(attachments) > MAX_CHAT_ATTACHMENTS:
+        raise HTTPException(
+            400,
+            f"Combined images and attachments exceed {MAX_CHAT_ATTACHMENTS} file limit "
+            f"(got {len(images) + len(attachments)})",
+        )
+    total_bytes = 0
+    for data_url in images:
+        _, _, b64 = str(data_url).partition(",")
+        total_bytes += (len(b64) * 3) // 4
+    for att in attachments:
+        total_bytes += int(att.get("size") or 0)
+    if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+        raise HTTPException(
+            400,
+            f"Combined image and attachment size exceeds "
+            f"{MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+        )
 
 
 def chat_images(messages: list[ChatMessage]) -> list[str]:
@@ -3158,6 +3189,7 @@ def _open_chat_stream(
     baseline_seq: int = 0,
     turn_meta: dict | None = None,
     has_ref_arg: bool = True,
+    full_prompt: str | None = None,
 ):
     kw: dict[str, Any] = {"account_id": account_id}
     if has_ref_arg:
@@ -3173,6 +3205,8 @@ def _open_chat_stream(
         extra["baseline_seq"] = baseline_seq
     if turn_meta is not None:
         extra["turn_meta"] = turn_meta
+    if full_prompt and full_prompt != prompt:
+        extra["full_prompt"] = full_prompt
     if extra:
         try:
             return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **extra)
@@ -3211,6 +3245,7 @@ def _iter_chat_stream_events(
     baseline_seq: int = 0,
     turn_meta: dict | None = None,
     has_ref_arg: bool = True,
+    full_prompt: str | None = None,
 ):
     """Yield normalized (kind, text) events from safe_chat_stream(emit_events=True)."""
     gen = _open_chat_stream(
@@ -3226,6 +3261,7 @@ def _iter_chat_stream_events(
         baseline_seq=baseline_seq,
         turn_meta=turn_meta,
         has_ref_arg=has_ref_arg,
+        full_prompt=full_prompt,
     )
     for item in gen:
         if isinstance(item, tuple) and len(item) == 2:
@@ -3241,7 +3277,9 @@ def _prepare_thread_context(
 ) -> tuple[ThreadEntry | None, bool, dict | None]:
     if not getattr(CFG, "thread_cache_enabled", True) or not messages:
         return None, False, None
-    hit, is_resync, expired = THREAD_CACHE.find(messages, header_key, session_key=session_key)
+    hit, is_resync, expired = THREAD_CACHE.find(
+        messages, header_key, session_key=session_key, mark_in_flight=True,
+    )
     if expired:
         _schedule_deleted_entries(expired)
     return hit, is_resync, {"session_id": None, "seq": 0}
@@ -3253,18 +3291,27 @@ def _finalize_thread_session(
     messages: list[Any],
     header_key: str,
     session_key: str | None,
+    *,
+    assistant_reply: str | None = None,
+    cached_session_id: str | None = None,
 ) -> None:
+    if cached_session_id:
+        THREAD_CACHE.release(cached_session_id)
     if not turn_meta:
         return
     used_sid = turn_meta.get("session_id")
     if not used_sid:
         return
+    actual_acc_id = str(turn_meta.get("account_id") or acc_id)
     used_seq = int(turn_meta.get("seq") or 0)
     if getattr(CFG, "thread_cache_enabled", True) and messages:
+        cache_msgs = list(messages)
+        if assistant_reply:
+            cache_msgs.append({"role": "assistant", "content": assistant_reply})
         evicted = THREAD_CACHE.remember(
             used_sid,
-            acc_id,
-            messages,
+            actual_acc_id,
+            cache_msgs,
             header_key,
             baseline_seq=used_seq,
             session_key=session_key,
@@ -3272,7 +3319,7 @@ def _finalize_thread_session(
         if evicted:
             _schedule_deleted_entries([e for e in evicted if e.session_id != used_sid])
     else:
-        _schedule_session_delete(acc_id, used_sid)
+        _schedule_session_delete(actual_acc_id, used_sid)
 
 
 def _stream_events_with_session_retry(
@@ -3304,14 +3351,19 @@ def _stream_events_with_session_retry(
             baseline_seq=baseline_seq,
             turn_meta=turn_meta,
             has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
         ):
             yielded = True
             yield ev
         return
     except MuseAuthError:
+        if cached_session_id:
+            THREAD_CACHE.release(cached_session_id)
         raise
     except Exception:
         if yielded or not cached_session_id:
+            if cached_session_id:
+                THREAD_CACHE.release(cached_session_id)
             raise
         THREAD_CACHE.remove(cached_session_id)
         if turn_meta is not None:
@@ -3327,6 +3379,7 @@ def _stream_events_with_session_retry(
             attachments=attachments,
             turn_meta=turn_meta,
             has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
         ):
             yield ev
 
@@ -3480,6 +3533,7 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
     raw_atts = chat_attachments(req.messages)
     attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -3632,7 +3686,10 @@ async def chat_completions(req: ChatRequest, response: Response = None,
                                 "created": created, "model": model,
                                 "choices": [],
                                 "usage": _chat_usage(prompt, "".join(raw_out))})
-                _finalize_thread_session(acc_id, turn_meta, req.messages, header_key, session_key)
+                _finalize_thread_session(
+                    acc_id, turn_meta, req.messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                )
                 yield "data: [DONE]\n\n"
             except MuseAuthError as exc:
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
@@ -3677,7 +3734,16 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
-    _finalize_thread_session(acc_id, turn_meta, req.messages, header_key, session_key)
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, req.messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
     if use_upgraded_tools and tool_note:
@@ -3775,6 +3841,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
     raw_atts = chat_attachments(messages)
     attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -3873,7 +3940,10 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
                              "status": "completed",
                              "content": [{"type": "output_text", "text": full,
                                           "annotations": []}]}})
-                _finalize_thread_session(acc_id, turn_meta, messages, header_key, session_key)
+                _finalize_thread_session(
+                    acc_id, turn_meta, messages, header_key, session_key,
+                    assistant_reply=full, cached_session_id=cached_sid,
+                )
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", full)})
@@ -3908,7 +3978,10 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
-    _finalize_thread_session(acc_id, turn_meta, messages, header_key, session_key)
+    _finalize_thread_session(
+        acc_id, turn_meta, messages, header_key, session_key,
+        assistant_reply=text, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
     return envelope("completed", text)
@@ -4090,7 +4163,10 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                                 })
                                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                             block_idx += 1
-                        _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+                        _finalize_thread_session(
+                            acc_id, turn_meta, cache_messages, header_key, session_key,
+                            assistant_reply=rest or None, cached_session_id=cached_sid,
+                        )
                         final_usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
                         yield _sse_event("message_delta", {
                             "type": "message_delta",
@@ -4112,7 +4188,10 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                                 "delta": {"type": "text_delta", "text": piece},
                             })
                     yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
-                    _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+                    _finalize_thread_session(
+                        acc_id, turn_meta, cache_messages, header_key, session_key,
+                        assistant_reply=rest or None, cached_session_id=cached_sid,
+                    )
                     final_usage = _chat_usage(prompt, rest)
                     yield _sse_event("message_delta", {
                         "type": "message_delta",
@@ -4181,7 +4260,10 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                         "content_block": {"type": "text", "text": ""},
                     })
                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
-                _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+                _finalize_thread_session(
+                    acc_id, turn_meta, cache_messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                )
                 final_usage = _chat_usage(prompt, "".join(raw_out))
                 yield _sse_event("message_delta", {
                     "type": "message_delta",
@@ -4227,7 +4309,16 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
-    _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, cache_messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
     if use_upgraded_tools and tool_note:
@@ -4329,25 +4420,8 @@ async def mcp_endpoint(request: Request, _=Depends(auth)):
         )
         return await images_generations(img_req)
 
-    def _quota(_args: dict) -> dict:
-        accs = store.accounts
-        enabled = [a for a in accs if a.get("enabled", True) and a.get("cookies")]
-        ok_accs = [a for a in enabled if a.get("ok") is True]
-        return {
-            "total": len(accs),
-            "enabled": len(enabled),
-            "healthy": len(ok_accs),
-            "accounts": [
-                {
-                    "id": a.get("id"),
-                    "label": a.get("label"),
-                    "enabled": a.get("enabled", True),
-                    "ok": a.get("ok"),
-                    "quota": a.get("quota"),
-                }
-                for a in accs
-            ],
-        }
+    async def _quota(_args: dict) -> dict:
+        return await asyncio.to_thread(store.quota_snapshot, 50)
 
     status, body = await handle_mcp_request(
         payload,

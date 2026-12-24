@@ -334,9 +334,20 @@ def chat_stream_via_rust(
     attachments: list[dict] | None = None,
 ):
     """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text or (kind, text)."""
+    from engine import MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MuseGenerationError, _MIB
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
     if attachments:
         refs_payload.extend(_prepare_attachments_payload(client.engine, attachments))
+    if len(refs_payload) > MAX_CHAT_ATTACHMENTS:
+        raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} combined images and attachments allowed")
+    combined_bytes = 0
+    for item in refs_payload:
+        b64 = item.get("data_base64") or ""
+        combined_bytes += (len(b64) * 3) // 4
+    if combined_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+        raise MuseGenerationError(
+            f"Total image and attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // _MIB} MiB limit"
+        )
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
         "creds": {

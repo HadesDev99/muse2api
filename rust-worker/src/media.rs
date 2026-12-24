@@ -262,10 +262,24 @@ pub fn pick_ext(mime: &str, path: &str, expect: &str) -> &'static str {
     if expect == "video" { ".mp4" } else { ".png" }
 }
 
+fn is_commentary_payload(pl: &Value) -> bool {
+    if let Some(meta) = pl.get("metadata").and_then(|m| m.as_object()) {
+        if meta.get("message_kind").and_then(|v| v.as_str()) == Some("commentary")
+            || meta.get("recipient").and_then(|v| v.as_str()) == Some("commentary")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn extract_done_text(pl: &Value) -> String {
     if let Some(msgs) = pl.get("transcript").and_then(|t| t.get("messages")).and_then(|m| m.as_array()) {
         let mut parts = Vec::new();
         for m in msgs {
+            if is_commentary_payload(m) {
+                continue;
+            }
             if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
                 for c in arr {
                     if c.get("type").and_then(|t| t.as_str()) == Some("text") {

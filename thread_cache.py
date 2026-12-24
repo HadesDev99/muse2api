@@ -58,11 +58,12 @@ class ThreadCache:
         self._now = now_fn or time.time
         self._lock = threading.Lock()
         self._entries: dict[str, ThreadEntry] = {}
+        self._in_flight: set[str] = set()
 
     def _prune_locked(self, now: float) -> list[ThreadEntry]:
         expired: list[ThreadEntry] = []
         for sid in list(self._entries.keys()):
-            if self._entries[sid].expires_at <= now:
+            if self._entries[sid].expires_at <= now and sid not in self._in_flight:
                 expired.append(self._entries.pop(sid))
         return expired
 
@@ -70,11 +71,20 @@ class ThreadCache:
         with self._lock:
             return self._prune_locked(self._now())
 
+    def release(self, session_id: str | None) -> None:
+        """Release an in-flight lease on a cached session."""
+        if not session_id:
+            return
+        with self._lock:
+            self._in_flight.discard(session_id)
+
     def find(
         self,
         messages: list[Any],
         header_key: str,
         session_key: str | None = None,
+        *,
+        mark_in_flight: bool = False,
     ) -> tuple[ThreadEntry | None, bool, list[ThreadEntry]]:
         """Find longest matching prefix or pinned session_key.
 
@@ -85,6 +95,8 @@ class ThreadCache:
             expired = self._prune_locked(now)
             hit: ThreadEntry | None = None
             for entry in self._entries.values():
+                if entry.session_id in self._in_flight:
+                    continue
                 if entry.header_key != header_key:
                     continue
                 if entry.messages_count >= len(messages):
@@ -96,14 +108,20 @@ class ThreadCache:
             if hit is not None:
                 hit.last_used = now
                 hit.expires_at = now + self.ttl_seconds
+                if mark_in_flight:
+                    self._in_flight.add(hit.session_id)
                 return hit, False, expired
 
             if session_key:
                 sk_hash = _digest(session_key)
                 for entry in self._entries.values():
+                    if entry.session_id in self._in_flight:
+                        continue
                     if entry.session_key_hash == sk_hash:
                         entry.last_used = now
                         entry.expires_at = now + self.ttl_seconds
+                        if mark_in_flight:
+                            self._in_flight.add(entry.session_id)
                         return entry, True, expired
             return None, False, expired
 
@@ -124,8 +142,11 @@ class ThreadCache:
         sk_hash = _digest(session_key) if session_key else None
 
         with self._lock:
+            self._in_flight.discard(session_id)
             evicted = self._prune_locked(now)
             for sid in list(self._entries.keys()):
+                if sid in self._in_flight:
+                    continue
                 entry = self._entries[sid]
                 same_prefix = (
                     entry.header_key == header_key
@@ -152,19 +173,24 @@ class ThreadCache:
             )
 
             while len(self._entries) > self.max_entries:
-                oldest_sid = min(self._entries.keys(), key=lambda s: self._entries[s].last_used)
+                candidates = [s for s in self._entries.keys() if s not in self._in_flight]
+                if not candidates:
+                    break
+                oldest_sid = min(candidates, key=lambda s: self._entries[s].last_used)
                 evicted.append(self._entries.pop(oldest_sid))
 
             return evicted
 
     def remove(self, session_id: str) -> ThreadEntry | None:
         with self._lock:
+            self._in_flight.discard(session_id)
             return self._entries.pop(session_id, None)
 
     def clear(self) -> list[ThreadEntry]:
         with self._lock:
             items = list(self._entries.values())
             self._entries.clear()
+            self._in_flight.clear()
             return items
 
     def __len__(self) -> int:
