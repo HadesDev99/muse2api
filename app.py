@@ -57,6 +57,17 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import CFG
+from chat_protocol import (
+    build_repair_prompt,
+    build_structured_output_prompt,
+    build_upgraded_tools_prompt,
+    extract_and_validate_json,
+    normalize_response_format,
+    normalize_tool_choice,
+    parse_upgraded_tool_response,
+    to_anthropic_tool_blocks,
+    tool_names_from_tools,
+)
 from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
 from thread_cache import ThreadCache, ThreadEntry
@@ -1269,6 +1280,7 @@ class ChatRequest(BaseModel):
     # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
     tools: list | None = None
     tool_choice: object | None = None
+    parallel_tool_calls: bool | None = None
     response_format: object | None = None
     stream_options: object | None = None
     reasoning_effort: str | None = None
@@ -1284,6 +1296,7 @@ class ResponsesRequest(BaseModel):
     max_output_tokens: int | None = None
     timeout: int | None = None
     tools: list | None = None
+    text: dict | None = None
     store: bool | None = None
     reasoning: dict | None = None
 
@@ -3333,6 +3346,82 @@ def _collect_chat_with_reasoning(
     return "".join(text_parts), "".join(reason_parts)
 
 
+def _run_structured_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                         timeout: int, acc_id: str, spec: dict,
+                         reference_images: list[str] | None = None,
+                         attachments: list[dict] | None = None,
+                         full_prompt: str | None = None,
+                         cached_session_id: str | None = None,
+                         baseline_seq: int = 0,
+                         turn_meta: dict | None = None) -> str:
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta,
+    )
+    ok, normalized, errs = extract_and_validate_json(raw, spec)
+    if ok and normalized is not None:
+        return normalized
+    for attempt in (1, 2):
+        repair_prompt = build_repair_prompt(errs, attempt, max_attempts=2)
+        sid = meta.get("session_id")
+        bseq = int(meta.get("seq") or 0)
+        raw, _ = _collect_chat_with_reasoning(
+            cookies, repair_prompt, expires, timeout, acc_id,
+            reference_images=None, cached_session_id=sid,
+            baseline_seq=bseq, turn_meta=meta,
+        )
+        ok, normalized, errs = extract_and_validate_json(raw, spec)
+        if ok and normalized is not None:
+            return normalized
+    raise MuseGenerationError("Structured output validation failed: " + "; ".join(errs[:3]))
+
+
+def _run_upgraded_tool_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                            timeout: int, acc_id: str, tools: list | None,
+                            tool_choice: Any = None,
+                            parallel_tool_calls: bool | None = True,
+                            reference_images: list[str] | None = None,
+                            attachments: list[dict] | None = None,
+                            full_prompt: str | None = None,
+                            cached_session_id: str | None = None,
+                            baseline_seq: int = 0,
+                            turn_meta: dict | None = None,
+                            has_ref_arg: bool = True) -> tuple[list[dict] | None, str]:
+    allowed = tool_names_from_tools(tools)
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta, has_ref_arg=has_ref_arg,
+    )
+    calls, text, malformed = parse_upgraded_tool_response(
+        raw, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+    )
+    if not malformed:
+        return calls, text
+    repair_prompt = build_repair_prompt(
+        ["Output must match the requested tool JSON envelope or valid tool choice"], 1, max_attempts=1
+    )
+    sid = meta.get("session_id")
+    bseq = int(meta.get("seq") or 0)
+    raw2, _ = _collect_chat_with_reasoning(
+        cookies, repair_prompt, expires, timeout, acc_id,
+        reference_images=None, cached_session_id=sid,
+        baseline_seq=bseq, turn_meta=meta, has_ref_arg=has_ref_arg,
+    )
+    calls2, text2, malformed2 = parse_upgraded_tool_response(
+        raw2, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+    )
+    if not malformed2:
+        return calls2, text2
+    # Never leak raw malformed JSON envelope to the client.
+    return None, ""
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, response: Response = None,
                            request: Request = None, _=Depends(auth)):
@@ -3351,13 +3440,17 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     if not prompt:
         raise HTTPException(400, "messages is empty")
 
-    # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
-    # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
-    tool_note = build_tools_prompt(req.tools) if CFG.tool_protocol else ""
-    if tool_note:
-        # 放在末尾：开头是 agent 自己的 system 提示，夹在中间容易被忽略；
-        # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
-        prompt = prompt + "\n\n" + tool_note
+    struct_spec = normalize_response_format(req.response_format)
+    use_upgraded_tools = bool(CFG.tool_protocol and req.tools and not struct_spec
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    tool_note = ""
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+    elif use_upgraded_tools:
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice, req.parallel_tool_calls)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
 
     # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
     refs = chat_images(req.messages)
@@ -3368,7 +3461,7 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
     session_key = _extract_session_key(request, req)
-    header_key = f"chat:{model}:tp={int(bool(tool_note))}"
+    header_key = f"chat:{model}:tp={int(bool(tool_note))}:st={int(bool(struct_note))}"
     hit, is_resync, turn_meta = _prepare_thread_context(req.messages, header_key, session_key)
     if turn_meta is None and not CFG.thread_cache_enabled:
         turn_meta = {"session_id": None, "seq": 0}
@@ -3394,7 +3487,8 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         if delta_prompt:
             cached_sid = hit.session_id
             cached_seq = hit.baseline_seq
-            send_prompt = delta_prompt + ("\n\n" + tool_note if tool_note else "")
+            suffix = struct_note or tool_note
+            send_prompt = delta_prompt + ("\n\n" + suffix if suffix else "")
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -3430,7 +3524,40 @@ async def chat_completions(req: ChatRequest, response: Response = None,
                             continue
                         raw_out.append(piece)
                         yield ("text", piece)
-                if not tool_note:
+                if struct_spec:
+                    validated = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    raw_out.append(validated)
+                    for piece in _pace_text(validated):
+                        yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                    yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, req.parallel_tool_calls,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    if calls:
+                        raw_out.append(json.dumps(calls, ensure_ascii=False))
+                        if rest:
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        for piece in tool_call_deltas(calls):
+                            yield _sse(_chat_chunk(cid, created, model, {"tool_calls": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="tool_calls"))
+                    else:
+                        if rest:
+                            raw_out.append(rest)
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif not tool_note:
                     for kind, chunk in _text_only_tee():
                         if kind == "reasoning":
                             for piece in _pace_text(chunk):
@@ -3497,7 +3624,22 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
-    def run() -> tuple[str, str]:
+    def run():
+        if struct_spec:
+            return _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            ), ""
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, req.parallel_tool_calls,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            ), ""
         return _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id, images,
             attachments=attachments,
@@ -3506,16 +3648,31 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         )
 
     try:
-        text, reasoning_text = await asyncio.to_thread(run)
+        result, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
     _finalize_thread_session(acc_id, turn_meta, req.messages, header_key, session_key)
-    usage = _chat_usage(prompt, text)
     if response is not None:
         response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        usage = _chat_usage(prompt, rest or json.dumps(calls or [], ensure_ascii=False))
+        if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            return {"id": cid, "object": "chat.completion", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
+                    "usage": usage}
+        return {"id": cid, "object": "chat.completion", "created": created,
+                "model": model,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": rest}}],
+                "usage": usage}
+    text = result
+    usage = _chat_usage(prompt, text)
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
@@ -3585,6 +3742,11 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     if not prompt:
         raise HTTPException(400, "input is empty")
 
+    struct_spec = normalize_response_format(text_config=req.text)
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+
     # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
     refs = chat_images(messages)
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
@@ -3594,7 +3756,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
     session_key = _extract_session_key(request, req)
-    header_key = f"responses:{model}"
+    header_key = f"responses:{model}:st={int(bool(struct_note))}"
     hit, is_resync, turn_meta = _prepare_thread_context(messages, header_key, session_key)
     if turn_meta is None and not CFG.thread_cache_enabled:
         turn_meta = {"session_id": None, "seq": 0}
@@ -3619,7 +3781,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
         if delta_prompt:
             cached_sid = hit.session_id
             cached_seq = hit.baseline_seq
-            send_prompt = delta_prompt
+            send_prompt = delta_prompt + ("\n\n" + struct_note if struct_note else "")
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
@@ -3650,24 +3812,35 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                want_reasoning = _reasoning_enabled(req)
-                for kind, chunk in _stream_events_with_session_retry(
-                        cookies, send_prompt, prompt, expires, timeout, acc_id,
-                        reference_images=images,
-                        attachments=attachments,
-                        cached_session_id=cached_sid,
-                        baseline_seq=cached_seq,
-                        turn_meta=turn_meta):
-                    if kind == "reasoning":
-                        if want_reasoning and chunk:
-                            yield _sse_event("response.reasoning_summary_text.delta", {
-                                "type": "response.reasoning_summary_text.delta", "item_id": mid,
-                                "output_index": 0, "summary_index": 0, "delta": chunk})
-                        continue
-                    full += chunk
+                if struct_spec:
+                    full = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
-                        "output_index": 0, "content_index": 0, "delta": chunk})
+                        "output_index": 0, "content_index": 0, "delta": full})
+                else:
+                    want_reasoning = _reasoning_enabled(req)
+                    for kind, chunk in _stream_events_with_session_retry(
+                            cookies, send_prompt, prompt, expires, timeout, acc_id,
+                            reference_images=images,
+                            attachments=attachments,
+                            cached_session_id=cached_sid,
+                            baseline_seq=cached_seq,
+                            turn_meta=turn_meta):
+                        if kind == "reasoning":
+                            if want_reasoning and chunk:
+                                yield _sse_event("response.reasoning_summary_text.delta", {
+                                    "type": "response.reasoning_summary_text.delta", "item_id": mid,
+                                    "output_index": 0, "summary_index": 0, "delta": chunk})
+                            continue
+                        full += chunk
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": chunk})
                 yield _sse_event("response.output_text.done", {
                     "type": "response.output_text.done", "item_id": mid,
                     "output_index": 0, "content_index": 0, "text": full})
@@ -3690,6 +3863,13 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
+        if struct_spec:
+            return _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            )
         text, _ = _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id, images,
             attachments=attachments,
@@ -3719,6 +3899,7 @@ class AnthropicMessagesRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     tools: list[dict] | None = None
+    tool_choice: Any = None
 
 
 @app.post("/v1/messages")
@@ -3788,13 +3969,20 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     raw_atts = _anthropic_chat_attachments(req.messages)
     attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    use_upgraded_tools = bool(CFG.tool_protocol and req.tools
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+    tool_note = ""
+    if use_upgraded_tools:
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
 
     model = resolve_model(req.model, default="muse-spark")
     cache_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
         {"role": r, "content": t} for r, t in turns
     ]
     session_key = _extract_session_key(request, req)
-    header_key = f"anthropic:{model}"
+    header_key = f"anthropic:{model}:tp={int(bool(tool_note))}"
     hit, is_resync, turn_meta = _prepare_thread_context(cache_messages, header_key, session_key)
     if turn_meta is None and not CFG.thread_cache_enabled:
         turn_meta = {"session_id": None, "seq": 0}
@@ -3822,7 +4010,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 for m in delta_turns if m.get("role") in ("user", "assistant")
             ]
             if delta_lines:
-                send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines)
+                send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines) + ("\n\n" + tool_note if tool_note else "")
                 cached_sid = hit.session_id
                 cached_seq = hit.baseline_seq
 
@@ -3846,6 +4034,71 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                         },
                     },
                 })
+                if use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, True,
+                        attachments=attachments, full_prompt=prompt,
+                        cached_session_id=cached_sid, baseline_seq=cached_seq,
+                        turn_meta=turn_meta, has_ref_arg=False,
+                    )
+                    if calls:
+                        blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+                        block_idx = 0
+                        for blk in blocks:
+                            if blk["type"] == "text":
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "text", "text": ""},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "text_delta", "text": blk["text"]},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            else:
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": {}},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(blk["input"], ensure_ascii=False)},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            block_idx += 1
+                        _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+                        final_usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+                        yield _sse_event("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "usage": {"output_tokens": final_usage["completion_tokens"]},
+                        })
+                        yield _sse_event("message_stop", {"type": "message_stop"})
+                        return
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                    if rest:
+                        for piece in _pace_text(rest):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": piece},
+                            })
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
+                    final_usage = _chat_usage(prompt, rest)
+                    yield _sse_event("message_delta", {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": final_usage["completion_tokens"]},
+                    })
+                    yield _sse_event("message_stop", {"type": "message_stop"})
+                    return
+
                 block_idx = 0
                 thinking_open = False
                 text_open = False
@@ -3927,7 +4180,15 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             headers=_usage_headers(_SSE_HEADERS),
         )
 
-    def run() -> tuple[str, str]:
+    def run():
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, True,
+                attachments=attachments, full_prompt=prompt,
+                cached_session_id=cached_sid, baseline_seq=cached_seq,
+                turn_meta=turn_meta, has_ref_arg=False,
+            ), ""
         return _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id,
             attachments=attachments,
@@ -3937,16 +4198,37 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         )
 
     try:
-        text, reasoning_text = await asyncio.to_thread(run)
+        result, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
     _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
-    usage = _chat_usage(prompt, text)
     if response is not None:
         response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        if calls:
+            blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+            usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+            return {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": usage["prompt_tokens"],
+                    "output_tokens": usage["completion_tokens"],
+                },
+            }
+        text = rest
+    else:
+        text = result
+    usage = _chat_usage(prompt, text)
     blocks = []
     if want_reasoning and reasoning_text:
         blocks.append({"type": "thinking", "thinking": reasoning_text})

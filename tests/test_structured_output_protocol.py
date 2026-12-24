@@ -1,0 +1,237 @@
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ["MUSE2API_DATA_DIR"] = tempfile.mkdtemp(prefix="muse2api_so_")
+os.environ["MUSE2API_KEY"] = "so-test-key"
+
+import app
+from schema_validator import validate_json_schema
+
+
+async def _asgi_post(path: str, payload: dict):
+    raw_headers = [(b"content-type", b"application/json"), (b"x-api-key", b"so-test-key")]
+    body = json.dumps(payload).encode("utf-8")
+    sent = False
+    status = 500
+    out_chunks: list[bytes] = []
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        nonlocal status
+        if msg["type"] == "http.response.start":
+            status = msg["status"]
+        elif msg["type"] == "http.response.body":
+            out_chunks.append(msg.get("body", b""))
+
+    await app.app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": raw_headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        },
+        receive,
+        send,
+    )
+    return status, b"".join(out_chunks).decode("utf-8", "replace")
+
+
+class SchemaValidatorTests(unittest.TestCase):
+    def test_bool_distinguished_from_int_and_nested_validation(self):
+        schema = {
+            "type": "object",
+            "required": ["count", "tags", "status"],
+            "additionalProperties": False,
+            "properties": {
+                "count": {"type": "integer", "minimum": 1},
+                "score": {"type": "number"},
+                "status": {"type": "string", "enum": ["ok", "fail"]},
+                "tags": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "meta": {"anyOf": [{"type": "null"}, {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}]},
+            },
+        }
+        ok, errs = validate_json_schema({"count": True, "tags": ["a"], "status": "ok"}, schema)
+        self.assertFalse(ok)
+        self.assertTrue(any("integer" in e for e in errs))
+
+        ok2, errs2 = validate_json_schema({"count": 2, "score": False, "tags": ["a"], "status": "ok"}, schema)
+        self.assertFalse(ok2)
+        self.assertTrue(any("number" in e for e in errs2))
+
+        ok3, errs3 = validate_json_schema({"count": 2, "tags": ["a"], "status": "ok", "extra": 1}, schema)
+        self.assertFalse(ok3)
+        self.assertTrue(any("additional" in e for e in errs3))
+
+        ok4, errs4 = validate_json_schema({"count": 2, "score": 1.5, "tags": ["a"], "status": "ok", "meta": {"id": "x"}}, schema)
+        self.assertTrue(ok4, errs4)
+
+
+class StructuredOutputAndToolProtocolTests(unittest.TestCase):
+    def setUp(self):
+        app.store.accounts = []
+        app.store.tasks = {}
+        app.store.add_account({"hatch_sess": "s1"}, "acct-1")
+
+    def test_structured_output_repair_loop_on_same_session(self):
+        calls: list[dict] = []
+
+        def fake_stream(cookies, prompt, expires, timeout, account_id=None,
+                        reference_images=None, session_id=None, turn_meta=None):
+            calls.append({"prompt": prompt, "session_id": session_id})
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id or "sess-struct-1"
+            if len(calls) == 1:
+                yield '{"name": "Alice", "age": "not-an-int"}'
+            else:
+                yield '{"name": "Alice", "age": 30}'
+
+        payload = {
+            "model": "muse-spark",
+            "messages": [{"role": "user", "content": "Extract user"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "person",
+                    "schema": {
+                        "type": "object",
+                        "required": ["name", "age"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "age": {"type": "integer"},
+                        },
+                    },
+                },
+            },
+        }
+        with patch.object(app, "safe_chat_stream", side_effect=fake_stream):
+            st, body = asyncio.run(_asgi_post("/v1/chat/completions", payload))
+        self.assertEqual(st, 200, body)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["session_id"], "sess-struct-1")
+        self.assertIn("[REPAIR 1/2]", calls[1]["prompt"])
+        data = json.loads(body)
+        self.assertEqual(json.loads(data["choices"][0]["message"]["content"]), {"name": "Alice", "age": 30})
+
+    def test_responses_text_format_json_object(self):
+        def fake_stream(cookies, prompt, expires, timeout, account_id=None,
+                        reference_images=None, session_id=None, turn_meta=None):
+            yield '```json\n{"ok": true}\n```'
+
+        with patch.object(app, "safe_chat_stream", side_effect=fake_stream):
+            st, body = asyncio.run(_asgi_post("/v1/responses", {
+                "model": "muse-spark",
+                "input": "Return ok",
+                "text": {"format": {"type": "json_object"}},
+            }))
+        self.assertEqual(st, 200, body)
+        resp = json.loads(body)
+        self.assertEqual(json.loads(resp["output"][0]["content"][0]["text"]), {"ok": True})
+
+    def test_upgraded_tool_protocol_opt_in_and_default_off(self):
+        tools = [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}}},
+        ]
+
+        # Default tool_protocol=0 leaves normal chat untouched
+        prompts_off: list[str] = []
+
+        def fake_off(cookies, prompt, expires, timeout, account_id=None,
+                     reference_images=None, session_id=None, turn_meta=None):
+            prompts_off.append(prompt)
+            yield "plain answer"
+
+        with patch.object(app.CFG, "tool_protocol", False), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_off):
+            st0, b0 = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+            }))
+        self.assertEqual(st0, 200, b0)
+        self.assertNotIn("UPGRADED TOOL PROTOCOL", prompts_off[0])
+        self.assertEqual(json.loads(b0)["choices"][0]["finish_reason"], "stop")
+
+        # Opt-in tool_protocol=1 with parallel_tool_calls=False
+        def fake_parallel(cookies, prompt, expires, timeout, account_id=None,
+                          reference_images=None, session_id=None, turn_meta=None):
+            yield json.dumps({
+                "type": "tool_calls",
+                "calls": [
+                    {"name": "get_weather", "arguments": {"city": "Tokyo"}},
+                    {"name": "get_time", "arguments": {"tz": "Asia/Tokyo"}},
+                ],
+            })
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_parallel):
+            st1, b1 = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Weather & time"}],
+                "tools": tools,
+                "parallel_tool_calls": False,
+            }))
+        self.assertEqual(st1, 200, b1)
+        d1 = json.loads(b1)
+        self.assertEqual(d1["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(d1["choices"][0]["message"]["tool_calls"]), 1)
+        self.assertEqual(d1["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather")
+
+        # Malformed envelope never leaks raw broken JSON
+        def fake_malformed(cookies, prompt, expires, timeout, account_id=None,
+                           reference_images=None, session_id=None, turn_meta=None):
+            yield '{"type": "tool_call", "name": "broken'
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_malformed):
+            st_m, b_m = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": tools,
+            }))
+        self.assertEqual(st_m, 200, b_m)
+        dm = json.loads(b_m)
+        self.assertEqual(dm["choices"][0]["message"]["content"], "")
+
+        # Anthropic /v1/messages returns tool_use + stop_reason: "tool_use"
+        def fake_anth(cookies, prompt, expires, timeout, account_id=None,
+                      session_id=None, turn_meta=None):
+            yield json.dumps({"type": "tool_call", "name": "get_weather", "arguments": {"city": "Paris"}})
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_anth):
+            st_a, b_a = asyncio.run(_asgi_post("/v1/messages", {
+                "model": "claude-3-5-sonnet",
+                "messages": [{"role": "user", "content": "Weather in Paris"}],
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+            }))
+        self.assertEqual(st_a, 200, b_a)
+        da = json.loads(b_a)
+        self.assertEqual(da["stop_reason"], "tool_use")
+        self.assertEqual(da["content"][0]["type"], "tool_use")
+        self.assertEqual(da["content"][0]["name"], "get_weather")
+        self.assertEqual(da["content"][0]["input"], {"city": "Paris"})
+
+
+if __name__ == "__main__":
+    unittest.main()
