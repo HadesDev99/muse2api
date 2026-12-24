@@ -3094,6 +3094,16 @@ def _reasoning_enabled(req) -> bool:
     return True
 
 
+def _tool_protocol_enabled(request: Request | None) -> bool:
+    if request is not None:
+        raw = (request.headers.get("x-muse2api-tool-protocol") or "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+    return bool(CFG.tool_protocol)
+
+
 def _extract_session_key(request: Request | None, req: Any = None) -> str | None:
     if request is not None:
         for hdr in ("x-session-id", "x-conversation-id", "x-thread-id"):
@@ -3454,7 +3464,7 @@ async def chat_completions(req: ChatRequest, response: Response = None,
         raise HTTPException(400, "messages is empty")
 
     struct_spec = normalize_response_format(req.response_format)
-    use_upgraded_tools = bool(CFG.tool_protocol and req.tools and not struct_spec
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools and not struct_spec
                               and normalize_tool_choice(req.tool_choice)[0] != "none")
     struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
     tool_note = ""
@@ -3982,7 +3992,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     raw_atts = _anthropic_chat_attachments(req.messages)
     attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
-    use_upgraded_tools = bool(CFG.tool_protocol and req.tools
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools
                               and normalize_tool_choice(req.tool_choice)[0] != "none")
     tool_note = ""
     if use_upgraded_tools:

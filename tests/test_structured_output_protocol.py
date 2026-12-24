@@ -246,6 +246,56 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertTrue(any("not" in e for e in errs2))
 
+    def test_tool_protocol_header_override(self):
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+
+        def fake_stream(cookies, prompt, expires, timeout, account_id=None,
+                        reference_images=None, session_id=None, turn_meta=None):
+            if "tool_call" in prompt:
+                yield json.dumps({"type": "tool_call", "name": "get_weather", "arguments": {"city": "Tokyo"}})
+            else:
+                yield "plain text"
+
+        async def _post_with_hdr(path, payload, hdr_val):
+            import httpx
+            transport = httpx.ASGITransport(app=app.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+                r = await c.post(
+                    path,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {app.CFG.api_key}", "X-Muse2api-Tool-Protocol": hdr_val},
+                )
+            return r.status_code, r.json()
+
+        with patch.object(app.CFG, "tool_protocol", False), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_stream):
+            st1, d1 = asyncio.run(_post_with_hdr("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Weather"}],
+                "tools": tools,
+            }, "1"))
+            self.assertEqual(st1, 200)
+            self.assertEqual(d1["choices"][0]["finish_reason"], "tool_calls")
+
+            st2, d2 = asyncio.run(_post_with_hdr("/v1/messages", {
+                "model": "claude-3-5-sonnet",
+                "messages": [{"role": "user", "content": "Weather"}],
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+            }, "1"))
+            self.assertEqual(st2, 200)
+            self.assertEqual(d2["stop_reason"], "tool_use")
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_stream):
+            st3, d3 = asyncio.run(_post_with_hdr("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Weather"}],
+                "tools": tools,
+            }, "0"))
+            self.assertEqual(st3, 200)
+            self.assertEqual(d3["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(d3["choices"][0]["message"]["content"], "plain text")
+
 
 if __name__ == "__main__":
     unittest.main()
