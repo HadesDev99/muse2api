@@ -55,6 +55,9 @@ RELEASE_PYTHON_TESTS = (
     "test_reset_vm.py",
     "test_admin_password_auth.py",
     "test_auto_import.py",
+    "test_thread_cache.py",
+    "test_multimodal_chat_files.py",
+    "test_mcp_server.py",
     "test_release_tooling.py",
 )
 
