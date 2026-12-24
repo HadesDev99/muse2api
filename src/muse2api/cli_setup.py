@@ -16,6 +16,7 @@ from typing import Any
 _JSONC_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_BASE_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(?:/[A-Za-z0-9._~\-/]*)?$")
+_SUPPORTED_TOOL_IDS = frozenset({"claude", "codex", "deepseek_harness", "hermes", "gemini", "opencode"})
 
 
 def is_local_cli_setup_supported() -> bool:
@@ -529,4 +530,6 @@ def apply_cli_tool(
 def restore_cli_tool(tool_id: str, data_dir: str) -> dict[str, Any]:
     if not is_local_cli_setup_supported():
         raise PermissionError("Local CLI file configuration is disabled inside Docker or managed deployments")
+    if tool_id not in _SUPPORTED_TOOL_IDS:
+        raise ValueError(f"Unsupported CLI tool: {tool_id}")
     return _restore_from_backup(data_dir, tool_id)

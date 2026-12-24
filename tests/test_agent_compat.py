@@ -297,6 +297,8 @@ class AgentCompatTests(unittest.TestCase):
                 self.assertIn("api_key: ${OPENAI_API_KEY}", hermes_yaml)
                 with self.assertRaises(ValueError):
                     cli_setup.apply_cli_tool("gemini", fake_data, "http://127.0.0.1:18610\nEVIL=1", "m2a_test")
+                with self.assertRaises(ValueError):
+                    cli_setup.restore_cli_tool("..\\evil", fake_data)
 
                 # Restore all and confirm original file restored & new files cleaned up
                 for tid in ("claude", "codex", "deepseek_harness", "hermes", "gemini", "opencode"):

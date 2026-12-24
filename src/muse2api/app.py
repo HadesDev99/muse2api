@@ -5434,18 +5434,32 @@ def _resolve_cli_base_url(request: Request, override: str | None = None) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _is_loopback_cli_request(request: Request) -> bool:
+    """Restrict host-filesystem CLI config writes strictly to loopback with no proxy headers."""
+    if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
+        return False
+    host = _admin_client_ip(request)
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 @app.get("/admin/cli-tools")
 def admin_list_cli_tools(request: Request, model: str = "muse-spark", _=Depends(auth)):
     base = _resolve_cli_base_url(request)
     res = list_cli_tools(CFG.data_dir, base, CFG.api_key or "", model=model)
-    if not _is_local_setup_allowed(request):
+    if not _is_loopback_cli_request(request):
         res["local_supported"] = False
     return res
 
 
 @app.post("/admin/cli-tools/{tool_id}/apply")
 def admin_apply_cli_tool(tool_id: str, req: CliToolApplyRequest, request: Request, _=Depends(auth)):
-    if not _is_local_setup_allowed(request) or not is_local_cli_setup_supported():
+    if not _is_loopback_cli_request(request) or not is_local_cli_setup_supported():
         raise HTTPException(403, "One-click CLI setup is only available on local desktop installations")
     base = _resolve_cli_base_url(request, req.base_url)
     try:
@@ -5461,7 +5475,7 @@ def admin_apply_cli_tool(tool_id: str, req: CliToolApplyRequest, request: Reques
 
 @app.post("/admin/cli-tools/{tool_id}/restore")
 def admin_restore_cli_tool(tool_id: str, request: Request, _=Depends(auth)):
-    if not _is_local_setup_allowed(request) or not is_local_cli_setup_supported():
+    if not _is_loopback_cli_request(request) or not is_local_cli_setup_supported():
         raise HTTPException(403, "One-click CLI setup is only available on local desktop installations")
     try:
         return restore_cli_tool(tool_id, CFG.data_dir)
