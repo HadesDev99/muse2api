@@ -108,7 +108,7 @@ fn pending_pos_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)|(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b|(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi|(?:đã\s*gửi\s*tạo|khi\s*có\s*file\s*(?:mình|tôi)?\s*sẽ\s*gửi|xong\s*(?:mình|tôi)?\s*(?:sẽ\s*)?gửi)"
+            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)|(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b|(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi|(?:đã\s*gửi\s*tạo|khi\s*có\s*file\s*(?:mình|tôi)?\s*sẽ\s*gửi|xong\s*(?:mình|tôi)?\s*(?:sẽ\s*)?gửi)|(?:動画|ビデオ|画像)[^。\n]{0,20}(?:生成|作成|レンダリング)(?:して|中|開始|完了)|(?:영상|비디오|이미지)[^.\n]{0,20}(?:생성|제작|렌더링)\s*(?:중|시작|완료)|(?:estoy\s*)?(?:generando|creando|renderizando)\s*(?:el\s*|tu\s*|un\s*)?(?:video|vídeo|clip|imagen)|(?:gerando|criando|renderizando)\s*(?:o\s*|seu\s*|um\s*)?(?:vídeo|video|imagem)|(?:en\s*train\s*de\s*)?(?:générer|créer)\s*(?:la\s*|une\s*|votre\s*)?(?:vidéo|image)|(?:erstelle|generiere)\s*(?:das\s*|ein\s*|dein\s*)?(?:video|bild)|(?:создаю|генерирую|рендерю)\s*(?:видео|ролик|изображение)|กำลัง(?:สร้าง|เรนเดอร์|ทำ)(?:วิดีโอ|คลิป|ภาพ|รูป)|(?:sedang\s*)?(?:membuat|menghasilkan|merender)\s*(?:video|klip|gambar)"
         ).unwrap()
     })
 }
@@ -813,6 +813,16 @@ mod tests {
             "Cette région n'est pas prise en charge.",
         ] {
             assert!(is_region_blocked(txt), "missed region: {txt}");
+        }
+
+        for txt in [
+            "5秒の動画を生成しています。完了したらすぐ送ります。",
+            "5초 영상을 생성 중입니다. 잠시만 기다려 주세요.",
+            "Estoy generando el video de 5 segundos ahora mismo.",
+            "กำลังสร้างวิดีโอ 5 วินาทีให้คุณอยู่ครับ",
+            "Sedang membuat video 5 detik untuk Anda.",
+        ] {
+            assert!(is_media_status_pending(txt), "missed pending: {txt}");
         }
 
         // Non-false-positive guards

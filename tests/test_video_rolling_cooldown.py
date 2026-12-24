@@ -463,4 +463,23 @@ with tempfile.TemporaryDirectory() as home:
     assert picked_vid and picked_vid["id"] == a2["id"]
     print("PASS: per-account video_enabled=False isolates Video without blocking Image/Chat")
 
+    # 14. Multilingual pending-media detection + fail-safe language-agnostic daemon active probe.
+    for ptxt in (
+        "5秒の動画を生成しています。",
+        "5초 영상을 생성 중입니다.",
+        "Estoy generando el video de 5 segundos.",
+        "กำลังสร้างวิดีโอ 5 วินาทีอยู่ครับ",
+        "Sedang membuat video 5 detik.",
+    ):
+        assert app.engine._media_status_pending(ptxt), f"missed pending: {ptxt}"
+    from muse2api.noise_client import NoiseClient
+    ns = NoiseClient.__new__(NoiseClient)
+    ns.request = lambda *_a, **_kw: (200, {}, b'{"active_turn_count":0,"runtime_work":{"active_count":1}}')
+    assert ns._is_daemon_actively_working() is True
+    ns.request = lambda *_a, **_kw: (200, {}, b'{"active_turn_count":0,"runtime_work":{"active_count":0}}')
+    assert ns._is_daemon_actively_working() is False
+    ns.request = lambda *_a, **_kw: (502, {}, b"bad gateway")
+    assert ns._is_daemon_actively_working() is False
+    print("PASS: multilingual pending-media and fail-safe daemon active probe")
+
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

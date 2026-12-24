@@ -304,6 +304,17 @@ async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
     is_health_payload_idle(&v)
 }
 
+/// Fail-safe inverse of `is_daemon_idle`: true only on HTTP 200 JSON with active background work.
+async fn is_daemon_actively_working(conn: &mut NoiseConn) -> bool {
+    let Ok((200, _, body)) = conn.request("GET", "/health", &[], Duration::from_secs(5)).await else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    !is_health_payload_idle(&v)
+}
+
 async fn download_candidate(
     state: &AppState,
     conn: &mut NoiseConn,
@@ -1421,7 +1432,13 @@ async fn run_chat_stream(
             conn.send_reset(s).await;
             can_reuse = false;
         }
-        if pending_media.is_empty() && is_media_status_pending(&sent) && !tx.is_closed() {
+        let is_err_reply =
+            is_quota_exhausted(&sent) || is_region_blocked(&sent) || is_service_busy(&sent);
+        if pending_media.is_empty()
+            && !tx.is_closed()
+            && !is_err_reply
+            && (is_media_status_pending(&sent) || is_daemon_actively_working(&mut conn).await)
+        {
             let hist_path = format!(
                 "/chat/history?limit=25&session_id={}",
                 utf8_percent_encode(&session_id, PATH_ENCODE_SET)

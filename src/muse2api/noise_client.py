@@ -1394,6 +1394,17 @@ class NoiseClient:
         except Exception:
             return False
 
+    def _is_daemon_actively_working(self) -> bool:
+        """Fail-safe inverse: True only on HTTP 200 JSON with active background work."""
+        try:
+            c, _, b = self.request("GET", "/health", timeout=5.0)
+            if c != 200:
+                return False
+            h = json.loads(b.decode("utf-8", "replace"))
+            return not self._is_health_payload_idle(h)
+        except Exception:
+            return False
+
     @staticmethod
     def _is_health_payload_idle(h: dict) -> bool:
         """True only when Muse /health shows zero active turns, subagents, or tool calls."""
@@ -2042,7 +2053,14 @@ class NoiseClient:
                     self._send_reset(sub_sid)
                     sub_sid = None
                     can_reuse = False
-                if not pending_media and self.engine._media_status_pending(sent):
+                is_err_reply = (
+                    self.engine._media_quota_exhausted(sent)
+                    or self.engine._media_region_blocked(sent)
+                    or self.engine._media_service_busy(sent)
+                )
+                if not pending_media and not is_err_reply and (
+                    self.engine._media_status_pending(sent) or self._is_daemon_actively_working()
+                ):
                     idle_polls = 0
                     hist_fail = 0
                     while time.monotonic() < deadline:
