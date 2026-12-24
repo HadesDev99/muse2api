@@ -691,14 +691,25 @@ class ProxyPoolManager:
             with request_proxy_context(proxy_cfg) as po, requests.Session() as sess:
                 sess.trust_env = False
                 hdrs = {"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"}
-                resp = sess.get("https://ipinfo.io/json", headers=hdrs, timeout=10, **po)
+                try:
+                    resp = sess.get("https://ipinfo.io/json", headers=hdrs, timeout=10, **po)
+                except requests.exceptions.Timeout:
+                    raise
+                except requests.RequestException as exc:
+                    if "407" in str(exc):
+                        raise
+                    resp = sess.get("https://v6.ipinfo.io/json", headers=hdrs, timeout=10, **po)
                 if resp.status_code != 200:
-                    resp = sess.get("https://api.ipify.org?format=json", headers=hdrs, timeout=10, **po)
+                    resp = sess.get("https://api64.ipify.org?format=json", headers=hdrs, timeout=10, **po)
                 resp.raise_for_status()
                 info = resp.json() if resp.content else {}
                 latency_ms = int(round((time.monotonic() - t0) * 1000))
 
-                exit_ip = str(info.get("ip") or "").strip()
+                raw_exit_ip = str(info.get("ip") or "").strip()
+                try:
+                    exit_ip = str(ipaddress.ip_address(raw_exit_ip)) if raw_exit_ip else ""
+                except ValueError:
+                    exit_ip = raw_exit_ip
                 country = str(info.get("country") or "").strip().upper()
                 city = str(info.get("city") or "").strip()
                 region = str(info.get("region") or "").strip()
@@ -708,6 +719,7 @@ class ProxyPoolManager:
                 quality_code = "ok"
                 error = ""
                 cf_country = ""
+                cf_ip = ""
                 muse_reachable: bool | None = None
                 muse_geo_ok: bool | None = None
 
@@ -727,13 +739,20 @@ class ProxyPoolManager:
                         )
                         if cf_resp.status_code == 200 and isinstance(getattr(cf_resp, "text", None), str):
                             for line in cf_resp.text.splitlines():
-                                if line.startswith("loc="):
+                                if line.startswith("ip="):
+                                    cand_ip = line.split("=", 1)[1].strip()
+                                    try:
+                                        cf_ip = str(ipaddress.ip_address(cand_ip))
+                                    except ValueError:
+                                        pass
+                                elif line.startswith("loc="):
                                     cand = line.split("=", 1)[1].strip().upper()
                                     if len(cand) == 2 and cand.isalpha():
                                         cf_country = cand
-                                    break
                     except Exception:  # noqa: BLE001
                         cf_country = ""
+                    if cf_ip and (not exit_ip or (":" in cf_ip and ":" not in exit_ip)):
+                        exit_ip = cf_ip
                     if cf_country and not country:
                         country = cf_country
                     if cf_country and cf_country not in MUSE_SUPPORTED_COUNTRIES:

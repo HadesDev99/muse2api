@@ -44,6 +44,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, PoolStats } from "@/lib/types"
 import { fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
 
@@ -92,10 +93,23 @@ export function PoolTab({
   onConfirm,
   onPrompt,
 }: PoolTabProps) {
-  const [search, setSearch] = useState("")
-  const [statusFilter, setStatusFilter] = useState("all")
+  const [search, setSearch] = usePersistedState<string>(
+    "muse2api_pool_search",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [statusFilter, setStatusFilter] = usePersistedState<string>(
+    "muse2api_pool_status",
+    "all",
+    (v): v is string =>
+      typeof v === "string" && ["all", "ok", "bad", "cooldown", "disabled", "untested"].includes(v)
+  )
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
+  const [pageSize, setPageSize] = usePersistedState<number>(
+    "muse2api_pool_page_size",
+    50,
+    (v): v is number => typeof v === "number" && [20, 50, 100].includes(v)
+  )
   const [keepaliveBusy, setKeepaliveBusy] = useState(false)
   const [quotaBusyId, setQuotaBusyId] = useState<string | null>(null)
   const [openBrowserBusyId, setOpenBrowserBusyId] = useState<string | null>(null)

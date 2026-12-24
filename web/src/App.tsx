@@ -51,6 +51,7 @@ import {
   type DesktopUpdateProgress,
 } from "@/lib/desktop"
 import { loadInitialLang, persistLang, translate, translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type {
   Account,
   AccountsResponse,
@@ -63,6 +64,7 @@ import type {
   ProxyPoolEntry,
   ProxyPoolResponse,
   RepoStatus,
+  RuntimeSettings,
   StatusConfig,
   TaskItem,
   TunnelStatus,
@@ -71,6 +73,19 @@ import type {
 const KEY_STORE = "muse2api_key"
 const THEME_STORE = "muse2api_theme"
 const DISMISSED_SHA_STORE = "muse2api_dismissed_sha"
+const ALL_ADMIN_TABS: readonly AdminTab[] = [
+  "pool",
+  "proxies",
+  "tasks",
+  "media",
+  "play",
+  "docs",
+  "settings",
+]
+
+function isAdminTab(v: unknown): v is AdminTab {
+  return typeof v === "string" && (ALL_ADMIN_TABS as readonly string[]).includes(v)
+}
 
 function safeReadStorage(key: string): string {
   try {
@@ -90,7 +105,14 @@ export function App() {
   const [bootError, setBootError] = useState(false)
   const [passwordConfigured, setPasswordConfigured] = useState(true)
   const [setupNeedsKey, setSetupNeedsKey] = useState(false)
-  const [activeTab, setActiveTab] = useState<AdminTab>("pool")
+  const [activeTab, setActiveTab] = usePersistedState<AdminTab>(
+    "muse2api_active_tab",
+    "pool",
+    isAdminTab
+  )
+  const [visitedTabs, setVisitedTabs] = useState<Set<AdminTab>>(
+    () => new Set<AdminTab>(["pool", activeTab])
+  )
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [pageHidden, setPageHidden] = useState(() => document.hidden)
 
@@ -104,6 +126,7 @@ export function App() {
   const [baseUrl, setBaseUrl] = useState("")
   const [realApiKey, setRealApiKey] = useState("")
   const [queueSettings, setQueueSettings] = useState<GenerationQueueSettings | null>(null)
+  const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [statusConfig, setStatusConfig] = useState<StatusConfig | null>(null)
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null)
 
@@ -266,6 +289,7 @@ export function App() {
       const d = await api<AdminStatusResponse>("/admin/status")
       setServiceOk(true)
       if (d.generation_queue) setQueueSettings(d.generation_queue)
+      if (d.runtime_settings) setRuntimeSettings(d.runtime_settings)
       if (d.config) setStatusConfig(d.config)
       setMediaCount(d.media_count ?? 0)
       if (typeof d.base_url === "string") setBaseUrl(d.base_url)
@@ -340,8 +364,13 @@ export function App() {
   const refreshAll = useCallback(async () => {
     const merged = await loadStatus()
     if (!merged) await loadPool()
-    await Promise.all([loadProxies(), loadApikey(), loadRepoStatus(false)])
-  }, [loadStatus, loadPool, loadProxies, loadApikey, loadRepoStatus])
+    const jobs: Array<Promise<unknown>> = [loadProxies(), loadApikey(), loadRepoStatus(false)]
+    const cur = activeTabRef.current
+    if (cur === "tasks") jobs.push(loadTasks())
+    if (cur === "media" || cur === "play") jobs.push(loadMedia())
+    if (cur === "settings") jobs.push(loadTunnel())
+    await Promise.all(jobs)
+  }, [loadStatus, loadPool, loadProxies, loadApikey, loadRepoStatus, loadTasks, loadMedia, loadTunnel])
 
   const checkAuthStatus = useCallback(async () => {
     setBootError(false)
@@ -552,6 +581,12 @@ export function App() {
 
   const switchTab = (tab: AdminTab) => {
     setPreviewItem(null)
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev
+      const next = new Set(prev)
+      next.add(tab)
+      return next
+    })
     setActiveTab(tab)
     setMobileNavOpen(false)
     if (tab === "proxies") void loadProxies()
@@ -865,71 +900,80 @@ export function App() {
               </div>
             )}
 
-            {activeTab === "pool" && (
-              <PoolTab
-                accounts={accounts}
-                stats={poolStats}
-                mediaCount={mediaCount}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onRefresh={loadPool}
-                onOpenImportCookie={() => setImportCookieOpen(true)}
-                onOpenGuidedLogin={(aid) => {
-                  setGuidedAccountId(aid || "")
-                  setGuidedOpen(true)
-                }}
-                onOpenAutoImport={() => setAutoImportOpen(true)}
-                onOpenInvites={() => setInvitesOpen(true)}
-                onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
-                onConfirm={setConfirmState}
-                onPrompt={setPromptState}
-              />
+            {visitedTabs.has("pool") && (
+              <div className={activeTab === "pool" ? "" : "hidden"} data-tab-panel="pool">
+                <PoolTab
+                  accounts={accounts}
+                  stats={poolStats}
+                  mediaCount={mediaCount}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadPool}
+                  onOpenImportCookie={() => setImportCookieOpen(true)}
+                  onOpenGuidedLogin={(aid) => {
+                    setGuidedAccountId(aid || "")
+                    setGuidedOpen(true)
+                  }}
+                  onOpenAutoImport={() => setAutoImportOpen(true)}
+                  onOpenInvites={() => setInvitesOpen(true)}
+                  onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
+                  onConfirm={setConfirmState}
+                  onPrompt={setPromptState}
+                />
+              </div>
             )}
 
-            {activeTab === "proxies" && (
-              <ProxiesTab
-                proxies={proxies}
-                stats={proxyStats}
-                wireproxyAvailable={wireproxyAvailable}
-                portRange={portRange}
-                maxAccountsPerProxy={maxAccountsPerProxy}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onOpenAddProxy={() => setAddProxyOpen(true)}
-                onApplied={applyProxyPayload}
-                onRefresh={loadProxies}
-                onRefreshPool={loadPool}
-                onConfirm={setConfirmState}
-                onPrompt={setPromptState}
-              />
+            {visitedTabs.has("proxies") && (
+              <div className={activeTab === "proxies" ? "" : "hidden"} data-tab-panel="proxies">
+                <ProxiesTab
+                  proxies={proxies}
+                  stats={proxyStats}
+                  wireproxyAvailable={wireproxyAvailable}
+                  portRange={portRange}
+                  maxAccountsPerProxy={maxAccountsPerProxy}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onOpenAddProxy={() => setAddProxyOpen(true)}
+                  onApplied={applyProxyPayload}
+                  onRefresh={loadProxies}
+                  onRefreshPool={loadPool}
+                  onConfirm={setConfirmState}
+                  onPrompt={setPromptState}
+                />
+              </div>
             )}
 
-            {activeTab === "tasks" && (
-              <TasksTab
-                tasks={tasks}
-                accounts={accounts}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onRefresh={loadTasks}
-                onConfirm={setConfirmState}
-              />
+            {visitedTabs.has("tasks") && (
+              <div className={activeTab === "tasks" ? "" : "hidden"} data-tab-panel="tasks">
+                <TasksTab
+                  tasks={tasks}
+                  accounts={accounts}
+                  isActive={activeTab === "tasks"}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadTasks}
+                  onConfirm={setConfirmState}
+                />
+              </div>
             )}
 
-            {activeTab === "media" && (
-              <MediaTab
-                media={media}
-                api={api}
-                tr={tr}
-                onRefresh={loadMedia}
-                onPreview={setPreviewItem}
-                onConfirm={setConfirmState}
-              />
+            {visitedTabs.has("media") && (
+              <div className={activeTab === "media" ? "" : "hidden"} data-tab-panel="media">
+                <MediaTab
+                  media={media}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadMedia}
+                  onPreview={setPreviewItem}
+                  onConfirm={setConfirmState}
+                />
+              </div>
             )}
 
-            <div className={activeTab === "play" ? "" : "hidden"}>
+            <div className={activeTab === "play" ? "" : "hidden"} data-tab-panel="play">
               <PlaygroundTab
                 api={api}
                 lang={lang}
@@ -942,38 +986,54 @@ export function App() {
               />
             </div>
 
-            {activeTab === "docs" && <DocsTab baseUrl={baseUrl} tr={tr} />}
+            {visitedTabs.has("docs") && (
+              <div className={activeTab === "docs" ? "" : "hidden"} data-tab-panel="docs">
+                <DocsTab
+                  baseUrl={baseUrl}
+                  toolProtocolEnabled={Boolean(runtimeSettings?.tool_protocol)}
+                  tr={tr}
+                />
+              </div>
+            )}
 
-            {activeTab === "settings" && (
-              <SettingsTab
-                baseUrl={baseUrl}
-                realApiKey={realApiKey}
-                passwordConfigured={passwordConfigured}
-                queueSettings={queueSettings}
-                statusConfig={statusConfig}
-                tunnel={tunnelStatus}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onKeyRotated={(newKey) => {
-                  setRealApiKey(newKey)
-                  if (keyRef.current) {
-                    keyRef.current = newKey
-                    setApiKeyState(newKey)
-                    try {
-                      localStorage.setItem(KEY_STORE, newKey)
-                    } catch {
-                      // Ignore
+            {visitedTabs.has("settings") && (
+              <div className={activeTab === "settings" ? "" : "hidden"} data-tab-panel="settings">
+                <SettingsTab
+                  baseUrl={baseUrl}
+                  realApiKey={realApiKey}
+                  passwordConfigured={passwordConfigured}
+                  queueSettings={queueSettings}
+                  runtimeSettings={runtimeSettings}
+                  statusConfig={statusConfig}
+                  tunnel={tunnelStatus}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onKeyRotated={(newKey) => {
+                    setRealApiKey(newKey)
+                    if (keyRef.current) {
+                      keyRef.current = newKey
+                      setApiKeyState(newKey)
+                      try {
+                        localStorage.setItem(KEY_STORE, newKey)
+                      } catch {
+                        // Ignore
+                      }
                     }
-                  }
-                }}
-                onPasswordChanged={() => setPasswordConfigured(true)}
-                onQueueSaved={async () => {
-                  await loadStatus()
-                }}
-                onTunnelChange={handleTunnelChange}
-                onConfirm={setConfirmState}
-              />
+                  }}
+                  onPasswordChanged={() => setPasswordConfigured(true)}
+                  onRuntimeSaved={(next, nextBaseUrl) => {
+                    setRuntimeSettings(next)
+                    setQueueSettings({ queue_timeout: next.queue_timeout })
+                    if (typeof nextBaseUrl === "string") setBaseUrl(nextBaseUrl)
+                  }}
+                  onQueueSaved={async () => {
+                    await loadStatus()
+                  }}
+                  onTunnelChange={handleTunnelChange}
+                  onConfirm={setConfirmState}
+                />
+              </div>
             )}
           </main>
         </div>

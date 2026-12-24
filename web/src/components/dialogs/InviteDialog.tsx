@@ -15,6 +15,7 @@ import {
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { Account, InviteRow, Lang } from "@/lib/types"
 import { copyToClipboard } from "@/lib/utils"
 
@@ -49,7 +50,11 @@ export function InviteDialog({
   onConfirm,
 }: InviteDialogProps) {
   const [rows, setRows] = useState<InviteRow[]>([])
-  const [onlyAvail, setOnlyAvail] = useState(false)
+  const [onlyAvail, setOnlyAvail] = usePersistedState<boolean>(
+    "muse2api_invites_only_avail",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
   const [busyBatch, setBusyBatch] = useState(false)
   const [busyRowId, setBusyRowId] = useState<string | null>(null)
 
@@ -58,24 +63,26 @@ export function InviteDialog({
 
   useEffect(() => {
     if (!open) return
-    setRows(
-      accountsRef.current.map((a) => {
+    setRows((prev) => {
+      const prevMap = new Map(prev.map((r) => [r.id, r]))
+      return accountsRef.current.map((a) => {
         const inv = a.invite || {}
+        const old = prevMap.get(a.id)
         return {
           id: a.id,
           label: a.label || a.id,
           enabled: a.enabled !== false,
-          invite_state: inv.invite_state || null,
-          code: inv.code || null,
-          uses_remaining: inv.uses_remaining ?? null,
-          max_uses: inv.max_uses ?? null,
-          has_redeemed_invite_code: inv.has_redeemed_invite_code ?? null,
-          invite_link: inv.invite_link || "https://muse.ai/join",
-          checked_at: inv.checked_at || null,
-          error: null,
+          invite_state: inv.invite_state ?? old?.invite_state ?? null,
+          code: inv.code ?? old?.code ?? null,
+          uses_remaining: inv.uses_remaining ?? old?.uses_remaining ?? null,
+          max_uses: inv.max_uses ?? old?.max_uses ?? null,
+          has_redeemed_invite_code: inv.has_redeemed_invite_code ?? old?.has_redeemed_invite_code ?? null,
+          invite_link: inv.invite_link || old?.invite_link || "https://muse.ai/join",
+          checked_at: inv.checked_at ?? old?.checked_at ?? null,
+          error: old?.error ?? null,
         }
       })
-    )
+    })
   }, [open])
 
   const availRows = rows.filter(isRowAvailable)

@@ -53,7 +53,7 @@ protected = {k: copy.deepcopy(acc.get(k)) for k in
 seen = []
 def exit_request(session, url, **kwargs):
     assert session.trust_env is False
-    assert url == "https://api.ipify.org?format=json"
+    assert url == "https://api64.ipify.org?format=json"
     assert kwargs["allow_redirects"] is False
     assert "headers" not in kwargs and "cookies" not in kwargs
     assert kwargs["proxies"]["https"].startswith("http://fixture:")

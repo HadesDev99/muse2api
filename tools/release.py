@@ -58,6 +58,7 @@ RELEASE_PYTHON_TESTS = (
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
+    "test_runtime_settings.py",
     "test_release_tooling.py",
 )
 
@@ -230,7 +231,7 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
     bad = [
         p for p in tracked
         if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
-        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
         or p.startswith(("data/tunnel-cf/", "data/bin/"))
     ]
     if bad:

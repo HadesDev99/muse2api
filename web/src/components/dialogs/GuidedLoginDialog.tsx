@@ -69,29 +69,32 @@ export function GuidedLoginDialog({
 
   const accountsRef = useRef(accounts)
   const openRef = useRef(open)
+  const sessionIdRef = useRef(sessionId)
+  const lastPreselectRef = useRef<string | undefined>(undefined)
   accountsRef.current = accounts
   openRef.current = open
+  sessionIdRef.current = sessionId
 
   useEffect(() => {
     if (!open) {
       stopPoll()
-      setSessionId(null)
-      setLoginUrl("")
-      setStatusLine("")
-      setStarting(false)
       return
     }
+    const activeSid = sessionIdRef.current
+    if (activeSid) {
+      void pollStatus(activeSid)
+      stopPoll()
+      pollRef.current = window.setInterval(() => void pollStatus(activeSid), 2000)
+      return () => stopPoll()
+    }
     const target = preselectAccountId || "__new__"
-    setAccountId(target)
-    setLabel("")
-    setPoolId("__manual__")
-    setProxyServer("")
-    setProxyUser("")
-    setProxyPass("")
-    setShowAuth(false)
-    setSaveProxy(true)
-    const acc = accountsRef.current.find((a) => a.id === target)
-    setProxyMode(acc?.proxy?.server ? "account" : "default")
+    if (lastPreselectRef.current !== preselectAccountId) {
+      lastPreselectRef.current = preselectAccountId
+      setAccountId(target)
+      const acc = accountsRef.current.find((a) => a.id === target)
+      setProxyMode(acc?.proxy?.server ? "account" : "default")
+    }
+    return undefined
   }, [open, preselectAccountId])
 
   useEffect(() => () => stopPoll(), [])
@@ -125,6 +128,9 @@ export function GuidedLoginDialog({
       if (s.status === "succeeded") {
         stopPoll()
         setSessionId(null)
+        setLoginUrl("")
+        setStatusLine("")
+        setLabel("")
         toast.success(tr("toast_guided_ok"))
         await onCompleted()
       } else if (s.status === "failed" || s.status === "cancelled") {
@@ -200,6 +206,7 @@ export function GuidedLoginDialog({
     }
     stopPoll()
     setSessionId(null)
+    setLoginUrl("")
     setStatusLine(tr("toast_guided_cancelled"))
   }
 

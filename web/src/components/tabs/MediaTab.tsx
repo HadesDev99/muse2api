@@ -10,6 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { ApiFn } from "@/lib/api"
 import type { TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { MediaItem } from "@/lib/types"
 import { fmtBytes, fmtTime } from "@/lib/utils"
 
@@ -23,10 +24,18 @@ interface MediaTabProps {
 }
 
 export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: MediaTabProps) {
-  const [kind, setKind] = useState<"all" | "video" | "image">("all")
+  const [kind, setKind] = usePersistedState<"all" | "video" | "image">(
+    "muse2api_media_kind",
+    "all",
+    (v): v is "all" | "video" | "image" => v === "all" || v === "video" || v === "image"
+  )
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(24)
+  const [pageSize, setPageSize] = usePersistedState<number>(
+    "muse2api_media_page_size",
+    24,
+    (v): v is number => typeof v === "number" && [12, 24, 48].includes(v)
+  )
 
   const filtered = useMemo(
     () => (kind === "all" ? media : media.filter((m) => m.kind === kind)),
