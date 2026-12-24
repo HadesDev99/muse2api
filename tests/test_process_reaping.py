@@ -10,10 +10,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from config import Config  # noqa: E402
-from engine import MuseEngine, MuseGenerationError  # noqa: E402
+from muse2api.config import Config  # noqa: E402
+from muse2api.engine import MuseEngine, MuseGenerationError  # noqa: E402
 
 
 class FakeProc:
@@ -92,9 +93,9 @@ class ProcessReapingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="muse-reap-") as tmpdir:
             eng = self._make_engine(tmpdir)
             proc = FakeProc(alive=True, timeout_on_first_wait=True)
-            with patch("engine.http_json", side_effect=OSError("no cdp")), \
-                    patch("engine.subprocess.Popen", return_value=proc), \
-                    patch("engine.time.sleep", return_value=None):
+            with patch("muse2api.engine.http_json", side_effect=OSError("no cdp")), \
+                    patch("muse2api.engine.subprocess.Popen", return_value=proc), \
+                    patch("muse2api.engine.time.sleep", return_value=None):
                 with self.assertRaises(MuseGenerationError):
                     eng.start()
 

@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parent.parent / "app.py"
+SOURCE = Path(__file__).resolve().parent.parent / "src" / "muse2api" / "app.py"
 
 
 async def asgi_call(app, method, path, headers=None, body=b"", client_host="127.0.0.1"):
@@ -64,8 +64,10 @@ async def run_tests():
             MUSE2API_KEY="m2a_test_secret_key",
             MUSE2API_ADMIN_PASSWORD="",
         )
-        sys.path.insert(0, str(SOURCE.parent))
-        for name in ("config", "store", "engine", "cdp"):
+        src_dir = SOURCE.parents[1]
+        if str(src_dir) not in sys.path:
+            sys.path.insert(0, str(src_dir))
+        for name in ("muse2api.config", "muse2api.store", "muse2api.engine", "muse2api.cdp"):
             sys.modules.pop(name, None)
         spec = importlib.util.spec_from_file_location("admin_auth_target", SOURCE)
         mod = importlib.util.module_from_spec(spec)

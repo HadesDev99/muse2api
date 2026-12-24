@@ -15,11 +15,13 @@ import sys
 import time
 from types import SimpleNamespace
 
-HERE = __file__.rsplit("/", 2)[0]
-sys.path.insert(0, HERE)
+from pathlib import Path
 
-from cdp import CDP, http_json  # noqa: E402
-import engine as E  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from muse2api.cdp import CDP, http_json  # noqa: E402
+from muse2api import engine as E  # noqa: E402
 
 CDP_PORT = 19210
 PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM"

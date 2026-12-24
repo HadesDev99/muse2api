@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-audit-test-")
 os.environ.update(
@@ -20,9 +21,9 @@ os.environ.update(
     MUSE2API_AUTO_UPDATE="0",
 )
 
-import app  # noqa: E402
-from config import Config  # noqa: E402
-from store import Store  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api.config import Config  # noqa: E402
+from muse2api.store import Store  # noqa: E402
 
 
 def _asgi_call(method: str, path: str, headers: dict | None = None, body: bytes = b"") -> tuple[int, bytes]:
@@ -182,7 +183,7 @@ class BackendAuditFixTests(unittest.TestCase):
             app.store._rebuild_account_index()
 
     def test_rust_bridge_is_running_recovers_after_failed_restart(self):
-        import rust_bridge
+        from muse2api import rust_bridge
 
         orig_proc = rust_bridge._PROC
         orig_ever = rust_bridge._EVER_SPAWNED
@@ -222,6 +223,19 @@ class BackendAuditFixTests(unittest.TestCase):
             rust_bridge._PROC = orig_proc
             rust_bridge._EVER_SPAWNED = orig_ever
             rust_bridge._LAST_RESTART_AT = orig_last
+
+    def test_browser_fallback_telemetry_and_root_app_shim(self):
+        before = app.engine.browser_fallback_stats()["total"]
+        app.engine._record_browser_fallback("video", "ws timeout", account_id="acc_demo")
+        after = app.engine.browser_fallback_stats()
+        self.assertEqual(after["total"], before + 1)
+        self.assertGreaterEqual(after["counts"]["video"], 1)
+        self.assertEqual(after["last"]["kind"], "video")
+        ready = app.readyz()
+        self.assertEqual(ready["browser_fallback_count"], after["total"])
+        self.assertIn("browser_fallbacks", ready)
+        shim = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn("from muse2api.app import app", shim)
 
 
 if __name__ == "__main__":

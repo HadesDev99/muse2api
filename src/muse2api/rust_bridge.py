@@ -60,10 +60,13 @@ def _find_binary(cfg=None) -> str:
     cand = (getattr(cfg, "rust_worker_bin", "") or os.environ.get("MUSE2API_RUST_WORKER_BIN") or "").strip()
     if _is_runnable(cand):
         return cand
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    base_dir = (getattr(cfg, "base_dir", "") or "").strip()
     search_paths = [
         "/usr/local/bin/muse-noise-worker",
         os.path.join(os.path.dirname(os.path.abspath(sys.executable)), exe_name),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "rust-worker", "target", "release", exe_name),
+        os.path.join(base_dir, "rust-worker", "target", "release", exe_name) if base_dir else "",
+        os.path.join(repo_root, "rust-worker", "target", "release", exe_name),
         shutil.which(exe_name) or "",
     ]
     for path in search_paths:
@@ -196,7 +199,7 @@ def evict_account(account_id: str | None):
 
 
 def _prepare_refs_payload(engine, refs: list[str]) -> list[dict]:
-    from engine import (
+    from muse2api.engine import (
         MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, REFERENCE_MIME_EXT,
         MuseGenerationError, _MIB,
     )
@@ -226,11 +229,11 @@ def _prepare_refs_payload(engine, refs: list[str]) -> list[dict]:
 
 
 def _raise_worker_error(kind: str, message: str):
-    from engine import (
+    from muse2api.engine import (
         MuseAuthError, MuseGenerationError, MuseModelRefusalError,
         MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
     )
-    from noise_client import NoiseFallbackError
+    from muse2api.noise_client import NoiseFallbackError
     if kind == "auth":
         raise MuseAuthError(message)
     if kind == "proxy":
@@ -289,7 +292,7 @@ def generate_via_rust(
 
 
 def _prepare_attachments_payload(engine, attachments: list[dict]) -> list[dict]:
-    from engine import (
+    from muse2api.engine import (
         CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
         MuseGenerationError, _MIB,
     )
@@ -334,7 +337,7 @@ def chat_stream_via_rust(
     attachments: list[dict] | None = None,
 ):
     """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text or (kind, text)."""
-    from engine import MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MuseGenerationError, _MIB
+    from muse2api.engine import MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MuseGenerationError, _MIB
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
     if attachments:
         refs_payload.extend(_prepare_attachments_payload(client.engine, attachments))
@@ -359,6 +362,7 @@ def chat_stream_via_rust(
         "prompt": prompt,
         "timeout": max(5.0, float(timeout)),
         "refs": refs_payload,
+        "media_dir": str(getattr(client.engine.cfg, "media_dir", "") or ""),
     }
     if emit_events:
         payload["emit_events"] = True
@@ -391,6 +395,14 @@ def chat_stream_via_rust(
                 txt = ev.get("text")
                 if txt and emit_events:
                     yield ("reasoning", txt)
+            elif etype == "media":
+                if emit_events and ev.get("filename"):
+                    yield ("media", {
+                        "filename": str(ev["filename"]),
+                        "kind": str(ev.get("kind") or "image"),
+                        "mime": str(ev.get("mime") or ""),
+                        "size": int(ev.get("size") or 0),
+                    })
             elif etype == "done":
                 if turn_meta is not None:
                     if ev.get("session_id"):

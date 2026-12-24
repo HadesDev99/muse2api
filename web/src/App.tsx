@@ -42,6 +42,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { createApiClient } from "@/lib/api"
+import { buildDiagnosticReport } from "@/lib/diagnostics"
 import {
   checkDesktopUpdate,
   installDesktopUpdate,
@@ -69,6 +70,7 @@ import type {
   TaskItem,
   TunnelStatus,
 } from "@/lib/types"
+import { copyToClipboard } from "@/lib/utils"
 
 const KEY_STORE = "muse2api_key"
 const THEME_STORE = "muse2api_theme"
@@ -129,6 +131,13 @@ export function App() {
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [statusConfig, setStatusConfig] = useState<StatusConfig | null>(null)
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null)
+  const [statusMeta, setStatusMeta] = useState<{
+    transport?: string
+    rustWorker?: boolean
+    noiseAvailable?: boolean
+    browserRunning?: boolean
+    browserFallbackCount?: number
+  }>({})
 
   const [proxies, setProxies] = useState<ProxyPoolEntry[]>([])
   const [proxyStats, setProxyStats] = useState<NonNullable<ProxyPoolResponse["stats"]>>({})
@@ -291,6 +300,13 @@ export function App() {
       if (d.generation_queue) setQueueSettings(d.generation_queue)
       if (d.runtime_settings) setRuntimeSettings(d.runtime_settings)
       if (d.config) setStatusConfig(d.config)
+      setStatusMeta({
+        transport: d.transport,
+        rustWorker: Boolean(d.rust_worker),
+        noiseAvailable: Boolean(d.noise_available),
+        browserRunning: Boolean(d.browser_running),
+        browserFallbackCount: Number(d.browser_fallback_count || 0),
+      })
       setMediaCount(d.media_count ?? 0)
       if (typeof d.base_url === "string") setBaseUrl(d.base_url)
       if (d.tunnel && typeof d.tunnel.mode === "string") setTunnelStatus(d.tunnel)
@@ -991,6 +1007,9 @@ export function App() {
                 <DocsTab
                   baseUrl={baseUrl}
                   toolProtocolEnabled={Boolean(runtimeSettings?.tool_protocol)}
+                  repoUrl={repoStatus?.repo_url}
+                  repoRef={repoStatus?.repo_ref}
+                  api={api}
                   tr={tr}
                 />
               </div>
@@ -1032,6 +1051,29 @@ export function App() {
                   }}
                   onTunnelChange={handleTunnelChange}
                   onConfirm={setConfirmState}
+                  onCopyDiagnostics={async () => {
+                    try {
+                      const report = buildDiagnosticReport({
+                        version: repoStatus?.local_version,
+                        lang,
+                        transport: statusMeta.transport,
+                        rustWorker: statusMeta.rustWorker,
+                        noiseAvailable: statusMeta.noiseAvailable,
+                        browserRunning: statusMeta.browserRunning,
+                        browserFallbackCount: statusMeta.browserFallbackCount,
+                        poolStats,
+                        proxyStats,
+                        runtimeSettings,
+                        accounts,
+                        proxies,
+                        tasks,
+                      })
+                      await copyToClipboard(report)
+                      toast.success(tr("toast_diagnostics_copied"))
+                    } catch {
+                      toast.error(tr("toast_copy_fail"))
+                    }
+                  }}
                 />
               </div>
             )}

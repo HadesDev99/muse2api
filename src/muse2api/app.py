@@ -1,0 +1,8027 @@
+"""muse2api — 把 Muse(muse.ai) 网页免费账号的对话/生图/生视频额度反代成 API。
+
+OpenAI 兼容:
+  POST /v1/chat/completions          （文本 / 代码对话，支持 stream，可接 Codex）
+  POST /v1/images/generations
+  POST /v1/videos  +  GET /v1/videos/{task_id}
+  GET  /v1/models
+  GET  /v1/media/{name}
+
+管理（前端账号池管理页面在 GET /）:
+  GET    /admin/status
+  GET    /admin/accounts
+  POST   /admin/accounts            （单条 / 批量文本 / 批量数组）
+  PATCH  /admin/accounts/{id}       （改标签、启用/禁用）
+  DELETE /admin/accounts/{id}
+  POST   /admin/accounts/{id}/test  （真实打开 muse.ai 验证会话是否有效）
+  POST   /admin/accounts/{id}/relogin
+  GET    /admin/tasks               （任务记录）
+  DELETE /admin/tasks/{id}  |  POST /admin/tasks/clear
+  GET    /admin/media  |  POST /admin/media/delete  |  DELETE /admin/media/{name}
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+import asyncio
+import copy
+import ctypes
+import mimetypes
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/avif", ".avif")
+from contextlib import contextmanager
+import base64
+import collections
+import binascii
+import csv
+import gc
+import io
+import hashlib
+import hmac
+import json
+import logging
+import os
+import posixpath
+import random
+import re
+import queue
+import tempfile
+import threading
+import time
+import uuid
+
+from urllib.parse import urlparse
+
+from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
+                     WebSocket, WebSocketDisconnect)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               Response, StreamingResponse)
+from pydantic import ConfigDict, ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
+
+from muse2api.config import CFG
+from muse2api.chat_protocol import (
+    build_repair_prompt,
+    build_structured_output_prompt,
+    build_upgraded_tools_prompt,
+    extract_and_validate_json,
+    generate_tool_nonce,
+    normalize_response_format,
+    normalize_tool_choice,
+    parse_upgraded_tool_response,
+    repair_orphan_tool_messages,
+    sanitize_tool_id,
+    to_anthropic_tool_blocks,
+    tool_names_from_tools,
+)
+from muse2api.cli_setup import (
+    apply_cli_tool,
+    is_local_cli_setup_supported,
+    list_cli_tools,
+    restore_cli_tool,
+)
+from muse2api.rtk import compress_tool_output
+from muse2api.mcp_server import handle_mcp_request
+from muse2api.noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
+from muse2api import rust_bridge
+from muse2api.thread_cache import ThreadCache, ThreadEntry
+from muse2api.engine import (CHAT_ATTACHMENT_MIME_EXT, ESSENTIAL_COOKIES,
+                    MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_BYTES,
+                    MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MAX_REFERENCE_IMAGE_BYTES,
+                    MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
+                    REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
+                    MuseModelRefusalError, RefImageSafetyError, reference_kind)
+from muse2api.engine import (MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
+                    MuseSessionUnavailable, MuseVmResetBlockedError)
+import shutil
+from muse2api.auto_import import auto_import_manager, find_existing_account_by_label, parse_import_lines
+from muse2api.guided_login import guided_login_manager
+from muse2api.store import (
+    EPHEMERAL_AUTH_COOKIES,
+    Store,
+    account_expiry,
+    clean_auth_cookies,
+    min_expiry,
+    needs_one_tap_renewal,
+)
+from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
+from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
+from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
+                        guess_timezone, is_proxy_quality_eligible)
+from muse2api.thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
+                        source_version, video_thumbnail)
+from muse2api.tunnel import TunnelManager
+
+import sys
+log = logging.getLogger("muse2api")
+
+_LIBC = None
+try:
+    if sys.platform.startswith("linux"):
+        _LIBC = ctypes.CDLL("libc.so.6")
+except OSError:
+    _LIBC = None
+_TRIM_LOCK = threading.Lock()
+_LAST_TRIM = 0.0
+
+
+def _spawn_task_thread(fn):
+    """Spawn a task worker thread with compact 512 KiB stack so 1000+ concurrent workers stay lean."""
+    prev = None
+    try:
+        prev = threading.stack_size(512 * 1024)
+        threading.Thread(target=fn, daemon=True).start()
+    except (ValueError, RuntimeError):
+        threading.Thread(target=fn, daemon=True).start()
+    finally:
+        if prev is not None:
+            try:
+                threading.stack_size(prev)
+            except Exception:
+                pass
+
+
+def _trim_memory(force: bool = False):
+    """Return freed Python and glibc heap arenas back to the OS kernel (debounced)."""
+    global _LAST_TRIM
+    now = time.monotonic()
+    with _TRIM_LOCK:
+        if not force and (now - _LAST_TRIM) < 30.0:
+            return
+        _LAST_TRIM = now
+    gc.collect()
+    if _LIBC is not None and hasattr(_LIBC, "malloc_trim"):
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
+
+# Muse media-backend outages ("视频服务过载（503）") are retried; see _run_generation_locked.
+BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
+QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
+BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
+BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
+# While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
+# For a while after any overload reply, video tasks run on two accounts at once and the
+# first finished video wins; the other attempt is cancelled.
+VIDEO_HEDGE = os.environ.get("MUSE2API_VIDEO_HEDGE", "1") != "0"
+VIDEO_HEDGE_WINDOW = max(0.0, float(os.environ.get("MUSE2API_VIDEO_HEDGE_WINDOW", "1200")))
+VIDEO_HEDGE_LEASE_TIMEOUT = max(0.1, float(os.environ.get("MUSE2API_VIDEO_HEDGE_LEASE_TIMEOUT", "5")))
+_OVERLOAD_LOCK = threading.Lock()
+_last_overload = 0.0
+
+
+def _note_overload():
+    global _last_overload
+    with _OVERLOAD_LOCK:
+        _last_overload = time.monotonic()
+
+
+def _overload_recent() -> bool:
+    with _OVERLOAD_LOCK:
+        return _last_overload > 0 and time.monotonic() - _last_overload <= VIDEO_HEDGE_WINDOW
+
+
+def _seed_overload_from_tasks(tasks, now: float | None = None):
+    """After a restart, remember an outage that recent tasks already ran into."""
+    global _last_overload
+    now = time.time() if now is None else now
+    newest = 0.0
+    for task in tasks:
+        text = f"{task.get('error') or ''} {task.get('last_error') or ''}"
+        if (
+            "媒体服务暂时不可用" not in text
+            and "media service overloaded" not in text.lower()
+            and "overloaded (503)" not in text.lower()
+        ):
+            continue
+        try:
+            newest = max(newest, float(task.get("updated_at") or 0))
+        except (TypeError, ValueError):
+            continue
+    age = now - newest
+    if newest and 0 <= age <= VIDEO_HEDGE_WINDOW:
+        with _OVERLOAD_LOCK:
+            _last_overload = max(_last_overload, time.monotonic() - age)
+        return True
+    return False
+
+
+class MuseCancelledError(MuseGenerationError):
+    """The parallel attempt was stopped because the other one already delivered."""
+log.setLevel(logging.INFO)
+if not log.handlers:
+    _h = logging.StreamHandler(sys.stdout)
+    _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    log.addHandler(_h)
+
+def _startup_version() -> str:
+    for p in (
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "version.json"),
+        os.path.join(CFG.base_dir, "version.json"),
+    ):
+        try:
+            with open(p, encoding="utf-8") as f:
+                v = str((json.load(f) or {}).get("version") or "").strip()
+                if v:
+                    return v
+        except Exception:
+            continue
+    return "2.0.8"
+
+
+CFG.ensure_dirs()
+app = FastAPI(title="muse2api", version=_startup_version())
+
+# Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
+# 浏览器扩展从 chrome-extension:// 发起，也一并放行。
+#
+# 这里直接放行所有来源：本服务用 Bearer Key 鉴权、不依赖 Cookie，
+# 放行来源不会带来越权风险；反之如果把来源限死，浏览器端的智能体
+# （Open WebUI / LobeChat / 各种 Web 客户端）会被 CORS 拦住用不了。
+_origins = [o.strip() for o in (CFG.cors_origins or "").split(",") if o.strip()]
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+
+app.add_middleware(CORSMiddleware,
+                   allow_origins=["*"],
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                   allow_headers=["*"],
+                   expose_headers=["*"],
+                   max_age=600)
+
+class _TunnelAccessGuardMiddleware:
+    """Block non-API routes arriving over the built-in Cloudflare Tunnel unless remote admin is enabled."""
+
+    def __init__(self, asgi_app, manager: TunnelManager):
+        self.asgi_app = asgi_app
+        self.manager = manager
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type in ("http", "websocket") and self.manager.should_block_remote_admin():
+            raw_path = scope.get("path") or "/"
+            norm_path = posixpath.normpath(raw_path)
+            if raw_path.endswith("/") and not norm_path.endswith("/"):
+                norm_path += "/"
+            allowed = (
+                ".." not in raw_path.split("/")
+                and (
+                    norm_path == "/v1"
+                    or norm_path.startswith("/v1/")
+                    or norm_path == "/v1beta"
+                    or norm_path.startswith("/v1beta/")
+                    or norm_path in ("/mcp", "/healthz", "/readyz")
+                )
+            )
+            if not allowed:
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in (scope.get("headers") or ())
+                }
+                if self.manager.is_tunneled_request(headers):
+                    if scope_type == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
+                        return
+                    body = json.dumps({
+                        "error": {
+                            "message": "Remote admin access is disabled while tunnel API-only mode is active.",
+                            "type": "permission_error",
+                        }
+                    }).encode("utf-8")
+                    await send({
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                            (b"cache-control", b"no-store"),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.asgi_app(scope, receive, send)
+
+
+store = Store(CFG)
+engine = MuseEngine(CFG)
+proxy_pool = ProxyPoolManager(CFG)
+tunnel_mgr = TunnelManager(CFG)
+engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+app.add_middleware(_TunnelAccessGuardMiddleware, manager=tunnel_mgr)
+
+
+class ConcurrencyLock:
+    """多账号并发调度锁。
+    由 CFG.max_concurrency 限制最大并发槽位；
+    同时提供与标准 Lock 兼容的 acquire / release / locked 接口，
+    确保向下兼容历史单锁断言与管理端操作。"""
+    def __init__(self, limit: int = 2):
+        self.limit = max(1, limit)
+        self._sem = threading.Semaphore(self.limit)
+        self._count_lock = threading.Lock()
+        self._active_count = 0
+
+    def acquire(self, blocking: bool = True, timeout: float | None = -1) -> bool:
+        if timeout is None:
+            timeout = -1
+        if timeout < 0:
+            ok = self._sem.acquire(blocking=blocking)
+        else:
+            ok = self._sem.acquire(blocking=blocking, timeout=timeout)
+        if ok:
+            with self._count_lock:
+                self._active_count += 1
+        return ok
+
+    def release(self):
+        with self._count_lock:
+            if self._active_count > 0:
+                self._active_count -= 1
+        self._sem.release()
+
+    def locked(self) -> bool:
+        with self._count_lock:
+            return self._active_count > 0
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+
+
+class AccountPoolManager:
+    """账号并发冲突管理器：确保同一账号不会同时被两个并发任务操作，多账号则并行执行。"""
+    def __init__(self, store_instance):
+        self.store = store_instance
+        self.busy_accounts: set[str] = set()
+        self.cond = threading.Condition()
+
+    def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
+                rotate: bool = True, force_rotate: bool = False,
+                timeout: float | None = 60.0, record_use: bool = True,
+                kind: str | None = None, extra_exclude: set[str] | None = None) -> dict:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        extra = set(extra_exclude or ())
+        with self.cond:
+            while True:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise MuseGenerationError("All accounts are busy, wait timed out")
+
+                if account_id:
+                    acc = self.store.get_account(account_id)
+                    if not acc or not acc.get("enabled", True):
+                        raise MuseAuthError(f"Account {account_id} not found or disabled")
+                    if account_id not in self.busy_accounts:
+                        self.busy_accounts.add(account_id)
+                        return acc
+                else:
+                    excl = self.busy_accounts | extra
+                    pref = preferred_id if preferred_id not in excl else None
+                    pick_kw = dict(
+                        preferred_id=pref,
+                        rotate=rotate,
+                        force_rotate=force_rotate,
+                        exclude_ids=excl,
+                        record_use=record_use,
+                    )
+                    if kind is not None:
+                        pick_kw["kind"] = kind
+                    acc = self.store.pick_account(**pick_kw)
+                    if acc:
+                        self.busy_accounts.add(acc["id"])
+                        return acc
+
+                has_live = (self.store.has_live_account()
+                            if hasattr(self.store, "has_live_account")
+                            else any(a.get("enabled", True) and a.get("cookies") for a in self.store.accounts))
+                if not has_live:
+                    raise MuseAuthError("No available accounts, import cookies first")
+                if not account_id and extra:
+                    has_non_extra = (self.store.has_live_account(extra)
+                                     if hasattr(self.store, "has_live_account")
+                                     else any(a.get("enabled", True) and a.get("cookies") and a["id"] not in extra
+                                              for a in self.store.accounts))
+                    if not has_non_extra:
+                        raise MuseGenerationError("All available accounts tried, no fallback left")
+                if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
+                    earliest = self.store.earliest_video_cooldown(extra)
+                    if earliest and earliest > int(time.time()):
+                        mins = max(1, int((earliest - time.time()) / 60))
+                        wake = time.strftime("%H:%M", time.localtime(earliest))
+                        raise MuseQuotaExhaustedError(
+                            f"All video accounts are cooling down, earliest recovery in ~{mins}m ({wake})"
+                        )
+                    raise MuseQuotaExhaustedError("All video accounts are cooling down, retry later or add accounts")
+
+                self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
+
+    def busy_snapshot(self) -> set[str]:
+        with self.cond:
+            return set(self.busy_accounts)
+
+    def release(self, account_id: str | None):
+        if not account_id:
+            return
+        with self.cond:
+            self.busy_accounts.discard(account_id)
+            self.cond.notify_all()
+
+
+GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
+ACCOUNT_POOL = AccountPoolManager(store)
+IMAGE_TASK_LOCK = threading.Lock()
+QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
+THREAD_CACHE = ThreadCache(
+    max_entries=CFG.thread_cache_max_entries,
+    ttl_seconds=CFG.thread_cache_ttl,
+)
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _detect_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", PACKAGE_DIR)
+    parent = os.path.dirname(PACKAGE_DIR)
+    if os.path.basename(parent) == "src":
+        return os.path.dirname(parent)
+    return CFG.base_dir
+
+
+def _detect_static_dir() -> str:
+    for cand in (
+        os.path.join(PACKAGE_DIR, "static"),
+        os.path.join(BASE_DIR, "muse2api", "static"),
+        os.path.join(BASE_DIR, "static"),
+        BASE_DIR,
+    ):
+        if os.path.isdir(cand) and (
+            os.path.isfile(os.path.join(cand, "admin.html"))
+            or os.path.isfile(os.path.join(cand, "guided_login.html"))
+        ):
+            return cand
+    return os.path.join(PACKAGE_DIR, "static")
+
+
+BASE_DIR = _detect_base_dir()
+STATIC_DIR = _detect_static_dir()
+
+_PUBLIC_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(?:/[A-Za-z0-9._~\-/]*)?$")
+
+
+class RuntimeSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool_protocol: bool | None = None
+    stream_reasoning: bool | None = None
+    thread_cache_enabled: bool | None = None
+    auto_delete_threads: bool | None = None
+    mcp_enabled: bool | None = None
+    rtk_compress_enabled: bool | None = None
+    estimate_usage: bool | None = None
+    queue_timeout: int | None = Field(default=None, ge=0, le=86400)
+    image_timeout: int | None = Field(default=None, ge=10, le=600)
+    video_timeout: int | None = Field(default=None, ge=10, le=1800)
+    chat_timeout: int | None = Field(default=None, ge=10, le=900)
+    video_hedge: bool | None = None
+    busy_retries: int | None = Field(default=None, ge=0, le=10)
+    keepalive_disabled_accounts: bool | None = None
+    media_retention_days: int | None = Field(default=None, ge=0, le=365)
+    max_tasks: int | None = Field(default=None, ge=50, le=20000)
+    public_base: str | None = Field(default=None, max_length=256)
+
+    @field_validator("public_base")
+    @classmethod
+    def _validate_public_base(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        clean = v.strip().rstrip("/")
+        if clean.endswith("/v1"):
+            clean = clean[:-3].rstrip("/")
+        if not clean:
+            return ""
+        parsed = urlparse(clean)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("public_base has an invalid port") from exc
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or not _PUBLIC_BASE_RE.fullmatch(clean)
+        ):
+            raise ValueError("public_base must be a valid http:// or https:// base URL")
+        return clean
+
+
+class RuntimeSettingsManager:
+    """Persist live-editable Admin Settings to data/runtime-settings.json and apply to CFG."""
+
+    _CFG_FIELDS = (
+        "tool_protocol",
+        "stream_reasoning",
+        "thread_cache_enabled",
+        "auto_delete_threads",
+        "mcp_enabled",
+        "rtk_compress_enabled",
+        "estimate_usage",
+        "image_timeout",
+        "video_timeout",
+        "chat_timeout",
+        "keepalive_disabled_accounts",
+        "media_retention_days",
+        "max_tasks",
+        "public_base",
+    )
+
+    def __init__(self, path: str):
+        self.path = path
+        self.lock = threading.RLock()
+        self._overrides: dict[str, Any] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.isfile(self.path):
+            return
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            known = {k: v for k, v in raw.items() if k in RuntimeSettingsPatch.model_fields}
+            patch = RuntimeSettingsPatch.model_validate(known)
+            clean = patch.model_dump(exclude_none=True)
+            self._overrides = clean
+            self._apply_dict(clean)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to load runtime settings from %s: %s", self.path, exc)
+
+    def _apply_dict(self, values: dict[str, Any]) -> None:
+        global VIDEO_HEDGE, BUSY_RETRIES
+        for field_name in self._CFG_FIELDS:
+            if field_name in values:
+                setattr(CFG, field_name, values[field_name])
+        if "video_hedge" in values:
+            VIDEO_HEDGE = bool(values["video_hedge"])
+        if "busy_retries" in values:
+            BUSY_RETRIES = int(values["busy_retries"])
+        if "queue_timeout" in values:
+            QUEUE_POLICY.save(QueueSettings(queue_timeout=int(values["queue_timeout"])))
+
+    def _write_locked(self, data: dict[str, Any]) -> None:
+        parent = os.path.dirname(self.path)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".runtime-settings-", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def sync_queue_timeout(self, queue_timeout: int) -> None:
+        with self.lock:
+            if "queue_timeout" in self._overrides:
+                next_overrides = {**self._overrides, "queue_timeout": int(queue_timeout)}
+                self._write_locked(next_overrides)
+                self._overrides = next_overrides
+
+    def update(self, patch: RuntimeSettingsPatch) -> dict[str, Any]:
+        updates = patch.model_dump(exclude_none=True)
+        with self.lock:
+            if updates:
+                next_overrides = {**self._overrides, **updates}
+                self._write_locked(next_overrides)
+                self._apply_dict(updates)
+                self._overrides = next_overrides
+            return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "tool_protocol": bool(getattr(CFG, "tool_protocol", False)),
+                "stream_reasoning": bool(getattr(CFG, "stream_reasoning", True)),
+                "thread_cache_enabled": bool(getattr(CFG, "thread_cache_enabled", True)),
+                "auto_delete_threads": bool(getattr(CFG, "auto_delete_threads", True)),
+                "mcp_enabled": bool(getattr(CFG, "mcp_enabled", True)),
+                "rtk_compress_enabled": bool(getattr(CFG, "rtk_compress_enabled", True)),
+                "estimate_usage": bool(getattr(CFG, "estimate_usage", False)),
+                "queue_timeout": int(QUEUE_POLICY.settings()["queue_timeout"]),
+                "image_timeout": int(getattr(CFG, "image_timeout", 240)),
+                "video_timeout": int(getattr(CFG, "video_timeout", 600)),
+                "chat_timeout": int(getattr(CFG, "chat_timeout", 300)),
+                "video_hedge": bool(VIDEO_HEDGE),
+                "busy_retries": int(BUSY_RETRIES),
+                "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
+                "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
+                "max_tasks": int(getattr(CFG, "max_tasks", 500)),
+                "public_base": str(getattr(CFG, "public_base", "") or ""),
+            }
+
+
+RUNTIME_SETTINGS = RuntimeSettingsManager(os.path.join(CFG.data_dir, "runtime-settings.json"))
+
+
+def _bind_account_proxy(account: dict):
+    """Pin the selected account's route for the whole operation, including retries."""
+    if hasattr(engine, "_ensure_local"):
+        engine._ensure_local().proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+
+
+def _clear_account_proxy():
+    if hasattr(engine, "_ensure_local"):
+        local = engine._ensure_local()
+        if hasattr(local, "proxy_snapshot"):
+            del local.proxy_snapshot
+
+
+def _account_proxy(account: dict):
+    if hasattr(engine, "_ensure_local"):
+        local = engine._ensure_local()
+        if hasattr(local, "proxy_snapshot"):
+            return local.proxy_snapshot
+    return account.get("proxy")
+
+
+@contextmanager
+def _account_operation(aid: str):
+    """Maintenance and settings share the same account lease as generation."""
+    with ACCOUNT_POOL.cond:
+        account = store.get_account(aid)
+        if not account:
+            raise HTTPException(404, "Account not found")
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "Account is busy, retry later")
+        ACCOUNT_POOL.busy_accounts.add(aid)
+        account = copy.deepcopy(account)
+    try:
+        _bind_account_proxy(account)
+        yield account
+    finally:
+        try:
+            engine.close_current_page()
+            if hasattr(engine, "stop_if_idle"):
+                engine.stop_if_idle()
+        finally:
+            _clear_account_proxy()
+            ACCOUNT_POOL.release(aid)
+
+
+# ------------------------- OpenAI 风格的错误响应 -------------------------
+# 各类智能体基本都按 OpenAI 的 {"error": {"message": ...}} 取错误信息；
+# FastAPI 默认返回的是 {"detail": ...}，客户端会读不到原因、只显示"未知错误"。
+# 所以 /v1/* 统一转成 OpenAI 格式，管理接口保持原样（前端依赖 detail）。
+def _err_type(status: int) -> str:
+    if status == 404:
+        return "not_found_error"
+    if status == 429:
+        return "rate_limit_error"
+    if status >= 500:
+        return "server_error"
+    return "invalid_request_error"
+
+
+@app.exception_handler(HTTPException)
+async def _http_exc(request: Request, exc: HTTPException):
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"message": str(exc.detail),
+                               "type": _err_type(exc.status_code),
+                               "param": None, "code": exc.status_code}},
+            headers=getattr(exc, "headers", None))
+    return JSONResponse(status_code=exc.status_code,
+                        content={"detail": exc.detail},
+                        headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exc(request: Request, exc: RequestValidationError):
+    # Never echo user-supplied proxy credentials in validation errors.
+    errors = [{k: v for k, v in error.items() if k not in ("input", "ctx")}
+              for error in exc.errors()]
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(status_code=422, content={"error": {
+            "message": "Request validation failed: " + str(errors)[:400],
+            "type": "invalid_request_error", "param": None, "code": 422}})
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+MODELS = [
+    {"id": "muse-spark", "object": "model", "owned_by": "muse",
+     "description": "Muse Spark: text and code chat (free web quota, streaming)"},
+    {"id": "muse-image", "object": "model", "owned_by": "muse",
+     "description": "Muse Image: text to image and image editing (free web quota)"},
+    {"id": "muse-video", "object": "model", "owned_by": "muse",
+     "description": "Muse Video: text to video and image to video (free web quota)"},
+    {"id": "muse-image-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Image 2: multi-reference editing and improved text rendering (auto-routed)"},
+    {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Video 2: 4 to 30s, 6 aspect ratios, native synced audio, edit and extend"},
+]
+
+# 下游（Codex / Cline / 各种客户端）习惯按 OpenAI、Anthropic 的名字传模型，
+# 这里统一映射到 muse 的真实能力上。
+#
+# 说明：muse.ai 网页是自动路由的 agent，对外**没有可枚举的模型清单**，
+# 能稳定调用的就是三条真实能力 —— Muse Spark（语言/代码）、
+# Muse Image（生图）、Muse Video（生视频）。别名只是让下游不用改配置。
+MODEL_ALIASES = {
+    # ---- 文本 / 代码 → muse-spark ----
+    "muse-text": "muse-spark", "muse-chat": "muse-spark", "muse-llm": "muse-spark",
+    "koda": "muse-spark",
+    "gpt-3.5-turbo": "muse-spark", "gpt-4": "muse-spark", "gpt-4-turbo": "muse-spark",
+    "gpt-4o": "muse-spark", "gpt-4o-mini": "muse-spark", "gpt-4.1": "muse-spark",
+    "gpt-4.1-mini": "muse-spark", "gpt-5": "muse-spark", "gpt-5-codex": "muse-spark",
+    "o1": "muse-spark", "o1-mini": "muse-spark", "o3": "muse-spark",
+    "o3-mini": "muse-spark", "o4-mini": "muse-spark",
+    "codex": "muse-spark", "codex-mini-latest": "muse-spark",
+    "claude-3-5-sonnet": "muse-spark", "claude-3-5-sonnet-latest": "muse-spark",
+    "claude-3-7-sonnet": "muse-spark", "claude-sonnet-4": "muse-spark",
+    "claude-opus-4": "muse-spark", "claude-3-opus": "muse-spark",
+    "claude-3-haiku": "muse-spark",
+    "deepseek-chat": "muse-spark", "deepseek-coder": "muse-spark",
+    "deepseek-reasoner": "muse-spark", "qwen-coder": "muse-spark",
+    "gemini-2.5-pro": "muse-spark", "gemini-2.5-flash": "muse-spark",
+    # ---- 生图 → muse-image ----
+    "muse-img": "muse-image", "dall-e": "muse-image", "dall-e-3": "muse-image",
+    "gpt-image-1": "muse-image", "flux": "muse-image", "midjourney": "muse-image",
+    "muse-image-2": "muse-image", "muse-image-2.0": "muse-image", "muse-image2": "muse-image",
+    # ---- 生视频 → muse-video ----
+    "muse-vid": "muse-video", "muse-videos": "muse-video",
+    "muse-video-2": "muse-video", "muse-video-2.0": "muse-video", "muse-video2": "muse-video",
+    "sora": "muse-video", "sora-2": "muse-video", "veo": "muse-video",
+    "veo-3": "muse-video", "kling": "muse-video", "runway": "muse-video",
+}
+
+
+def resolve_model(name: str | None, default: str = "muse-image") -> str:
+    n = (name or "").strip().lower()
+    return MODEL_ALIASES.get(n, n or default)
+
+
+# ------------------------- 鉴权与管理密码会话 -------------------------
+ADMIN_SESSION_COOKIE = "m2a_admin_session"
+ADMIN_SESSION_TTL = 30 * 86400
+_ADMIN_AUTH_LOCK = threading.RLock()
+_ADMIN_AUTH_CACHE: dict[str, Any] = {}
+_ADMIN_AUTH_FAILS: dict[str, list[float]] = {}
+_ADMIN_AUTH_MAX_FAILS = 10
+_ADMIN_AUTH_WINDOW = 600
+
+
+def _admin_client_ip(request: Request) -> str:
+    host = (request.client.host if request.client else "") or "unknown"
+    if host in ("127.0.0.1", "::1", "localhost") and tunnel_mgr.is_active():
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return f"cf:{cf_ip[:64]}"
+    return host
+
+
+def _check_admin_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_AUTH_LOCK:
+        if len(_ADMIN_AUTH_FAILS) > 2048:
+            _ADMIN_AUTH_FAILS.clear()
+        recent = [t for t in _ADMIN_AUTH_FAILS.get(ip, []) if now - t < _ADMIN_AUTH_WINDOW]
+        if recent:
+            _ADMIN_AUTH_FAILS[ip] = recent
+        else:
+            _ADMIN_AUTH_FAILS.pop(ip, None)
+        if len(recent) >= _ADMIN_AUTH_MAX_FAILS:
+            raise HTTPException(429, "Too many failed attempts, try again later")
+
+
+def _record_admin_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_AUTH_LOCK:
+        recent = [t for t in _ADMIN_AUTH_FAILS.get(ip, []) if now - t < _ADMIN_AUTH_WINDOW]
+        recent.append(now)
+        _ADMIN_AUTH_FAILS[ip] = recent
+
+
+def _clear_admin_failures(ip: str) -> None:
+    with _ADMIN_AUTH_LOCK:
+        _ADMIN_AUTH_FAILS.pop(ip, None)
+
+
+def _hash_admin_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    import secrets
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return dk.hex(), salt.hex()
+
+
+def _load_admin_auth() -> dict[str, Any]:
+    import secrets
+    path = CFG.admin_auth_file
+    with _ADMIN_AUTH_LOCK:
+        if _ADMIN_AUTH_CACHE.get("_path") == path and _ADMIN_AUTH_CACHE.get("session_secret"):
+            return dict(_ADMIN_AUTH_CACHE)
+        data: dict[str, Any] = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except (OSError, ValueError):
+            data = {}
+        changed = False
+        if not data.get("session_secret"):
+            data["session_secret"] = secrets.token_hex(32)
+            changed = True
+        if not isinstance(data.get("version"), int):
+            data["version"] = 1
+            changed = True
+        if changed:
+            _write_admin_auth_locked(path, data)
+        _ADMIN_AUTH_CACHE.clear()
+        _ADMIN_AUTH_CACHE.update(data)
+        _ADMIN_AUTH_CACHE["_path"] = path
+        return dict(data)
+
+
+def _write_admin_auth_locked(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    clean = {k: v for k, v in data.items() if not k.startswith("_")}
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _save_admin_password(password: str, only_if_unset: bool = False) -> dict[str, Any]:
+    pw_hash, pw_salt = _hash_admin_password(password)
+    with _ADMIN_AUTH_LOCK:
+        data = _load_admin_auth()
+        if only_if_unset and (data.get("password_hash") or CFG.admin_password):
+            raise HTTPException(409, "Admin password already configured")
+        data["password_hash"] = pw_hash
+        data["password_salt"] = pw_salt
+        data["version"] = int(data.get("version") or 1) + 1
+        _write_admin_auth_locked(CFG.admin_auth_file, data)
+        _ADMIN_AUTH_CACHE.clear()
+        _ADMIN_AUTH_CACHE.update(data)
+        _ADMIN_AUTH_CACHE["_path"] = CFG.admin_auth_file
+        return dict(data)
+
+
+def _has_admin_password() -> bool:
+    data = _load_admin_auth()
+    return bool(data.get("password_hash") or CFG.admin_password)
+
+
+def _verify_admin_secret(secret: str) -> bool:
+    candidate = (secret or "").strip()
+    if not candidate:
+        return False
+    data = _load_admin_auth()
+    if data.get("password_hash") and data.get("password_salt"):
+        computed, _ = _hash_admin_password(candidate, str(data["password_salt"]))
+        if hmac.compare_digest(computed, str(data["password_hash"])):
+            return True
+    elif CFG.admin_password and hmac.compare_digest(candidate, CFG.admin_password):
+        return True
+    if CFG.api_key and hmac.compare_digest(candidate, CFG.api_key):
+        return True
+    return False
+
+
+def _session_signing_key(data: dict[str, Any]) -> bytes:
+    raw = str(data.get("session_secret", "")).encode("utf-8")
+    return hashlib.sha256(raw).digest()
+
+
+def _sign_admin_session(data: dict[str, Any] | None = None) -> str:
+    d = data or _load_admin_auth()
+    exp = int(time.time()) + ADMIN_SESSION_TTL
+    ver = int(d.get("version") or 1)
+    payload = f"{exp}.{ver}"
+    sig = hmac.new(_session_signing_key(d), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_admin_session(cookie_val: str | None) -> bool:
+    if not cookie_val or cookie_val.count(".") != 2:
+        return False
+    exp_s, ver_s, sig = cookie_val.split(".", 2)
+    try:
+        exp = int(exp_s)
+        ver = int(ver_s)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    d = _load_admin_auth()
+    if ver != int(d.get("version") or 1):
+        return False
+    expected = hmac.new(
+        _session_signing_key(d), f"{exp}.{ver}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _cookie_csrf_ok(request: Request) -> bool:
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    from urllib.parse import urlparse
+    parsed = urlparse(origin)
+    host = (request.headers.get("host") or "").strip().lower()
+    return bool(parsed.netloc and host and parsed.netloc.lower() == host)
+
+
+def _require_same_origin(request: Request) -> None:
+    if not _cookie_csrf_ok(request):
+        raise HTTPException(403, "Cross-origin request blocked")
+
+
+def _is_local_setup_allowed(request: Request) -> bool:
+    if not CFG.api_key:
+        return True
+    if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
+        return False
+    host = _admin_client_ip(request)
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def _set_admin_session_cookie(response: Response, request: Request, data: dict[str, Any] | None = None) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE,
+        value=_sign_admin_session(data),
+        max_age=ADMIN_SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
+def _is_authenticated_request(
+    request: Request,
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+) -> bool:
+    if not CFG.api_key and not _has_admin_password():
+        return True
+    token = ""
+    if x_api_key and x_api_key.strip():
+        token = x_api_key.strip()
+    elif request.headers.get("x-goog-api-key", "").strip():
+        token = request.headers.get("x-goog-api-key", "").strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        parts = authorization.split(None, 1)
+        token = parts[1].strip() if len(parts) > 1 else ""
+    elif request.url.path.startswith("/v1beta/") and request.query_params.get("key", "").strip():
+        token = request.query_params.get("key", "").strip()
+    if token and CFG.api_key and hmac.compare_digest(token, CFG.api_key):
+        return True
+    cookie_val = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if cookie_val and _verify_admin_session(cookie_val) and _cookie_csrf_ok(request):
+        return True
+    return False
+
+
+def auth(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+):
+    if _is_authenticated_request(request, authorization, x_api_key):
+        return True
+    raise HTTPException(401, "Invalid or missing API key (provide x-api-key or Authorization: Bearer)")
+
+
+class AdminSetupRequest(BaseModel):
+    password: str = Field(..., min_length=4, max_length=128)
+    api_key: str = ""
+
+
+class AdminLoginRequest(BaseModel):
+    secret: str = Field(..., min_length=1, max_length=256)
+
+
+class AdminPasswordChangeRequest(BaseModel):
+    current_password: str = ""
+    new_password: str = Field(..., min_length=4, max_length=128)
+
+
+@app.get("/admin/auth/status")
+def admin_auth_status(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+):
+    pw_configured = _has_admin_password()
+    return {
+        "authenticated": _is_authenticated_request(request, authorization, x_api_key),
+        "password_configured": pw_configured,
+        "auth_required": bool(CFG.api_key or pw_configured),
+        "setup_needs_key": bool(not pw_configured and not _is_local_setup_allowed(request)),
+    }
+
+
+@app.post("/admin/auth/setup")
+def admin_auth_setup(req: AdminSetupRequest, request: Request):
+    _require_same_origin(request)
+    ip = _admin_client_ip(request)
+    _check_admin_rate_limit(ip)
+    if _has_admin_password():
+        raise HTTPException(409, "Admin password already configured")
+    pw = req.password.strip()
+    if len(pw) < 4:
+        raise HTTPException(400, "Password must be at least 4 characters")
+    if not _is_local_setup_allowed(request):
+        if not req.api_key or not hmac.compare_digest(req.api_key.strip(), CFG.api_key):
+            _record_admin_failure(ip)
+            raise HTTPException(401, "Invalid API key")
+    _clear_admin_failures(ip)
+    data = _save_admin_password(pw, only_if_unset=True)
+    resp = JSONResponse({"ok": True, "password_configured": True})
+    _set_admin_session_cookie(resp, request, data)
+    return resp
+
+
+@app.post("/admin/auth/login")
+def admin_auth_login(req: AdminLoginRequest, request: Request):
+    _require_same_origin(request)
+    ip = _admin_client_ip(request)
+    _check_admin_rate_limit(ip)
+    if not _verify_admin_secret(req.secret):
+        _record_admin_failure(ip)
+        raise HTTPException(401, "Invalid password")
+    _clear_admin_failures(ip)
+    resp = JSONResponse({"ok": True})
+    _set_admin_session_cookie(resp, request)
+    return resp
+
+
+@app.post("/admin/auth/logout")
+def admin_auth_logout(request: Request):
+    _require_same_origin(request)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.post("/admin/auth/password")
+def admin_auth_change_password(req: AdminPasswordChangeRequest, request: Request, _=Depends(auth)):
+    new_pw = req.new_password.strip()
+    if len(new_pw) < 4:
+        raise HTTPException(400, "Password must be at least 4 characters")
+    if _has_admin_password():
+        if not req.current_password or not _verify_admin_secret(req.current_password):
+            raise HTTPException(400, "Current password is incorrect")
+    data = _save_admin_password(new_pw)
+    resp = JSONResponse({"ok": True, "password_configured": True})
+    _set_admin_session_cookie(resp, request, data)
+    return resp
+
+
+# ------------------------- 请求模型 -------------------------
+
+def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | None) -> None:
+    """Merge cookies rotated by muse.ai into storage without confirming the session."""
+    acc = store.get_account(acc_id)
+    if not acc or not cookies:
+        return
+    merged_raw = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
+    exps_raw = {**(acc.get("cookies_exp") or {}),
+                **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged, exps = clean_auth_cookies(merged_raw, exps_raw)
+    if merged == (acc.get("cookies") or {}) and exps == (acc.get("cookies_exp") or {}):
+        return
+    # synced_at / last_keepalive mean "session confirmed"; rotation alone does not.
+    store.update_account(acc_id, cookies=merged, cookies_exp=exps)
+
+
+engine.cookie_sink = _persist_session_cookies
+
+
+def _format_keepalive_note(vm_state: str | None, one_tap_renewed: bool = False, auto: bool = True) -> str:
+    """Format a concise English session/keepalive note without alarming raw VM: UNKNOWN states."""
+    st = (vm_state or "").strip().upper()
+    if st in ("", "RUNNING"):
+        vm_tag = ""
+    elif st in ("UNKNOWN", "IDLE", "STOPPED", "SUSPENDED", "PAUSED"):
+        vm_tag = " (VM standby)"
+    elif st == "DISABLED":
+        vm_tag = " (VM disabled)"
+    else:
+        vm_tag = f" (VM: {st})"
+    if auto:
+        ot_note = "One-Tap 30d renewed, " if one_tap_renewed else ""
+        return f"Session valid, {ot_note}auto keep-alive{vm_tag}"
+    ot_tag = ", One-Tap 30d renewed" if one_tap_renewed else ""
+    return f"Session valid{ot_tag}{vm_tag}"
+
+
+_QUOTA_REFRESH_LOCK = threading.Lock()
+_QUOTA_REFRESH_INFLIGHT: set[str] = set()
+_QUOTA_REFRESH_SEM = threading.Semaphore(8)
+
+
+def _schedule_quota_refresh(aid: str, *, min_interval: float = 60.0) -> None:
+    """Refresh weekly_used_pct and weekly_reset_at asynchronously over HTTP without blocking."""
+    acc = store.get_account(aid)
+    if not acc or not acc.get("enabled", True):
+        return
+    ck = acc.get("cookies")
+    if not isinstance(ck, dict) or not ck.get("hatch_sess"):
+        return
+    if min_interval > 0:
+        q = acc.get("quota")
+        if isinstance(q, dict) and (time.time() - int(q.get("checked_at") or 0)) < min_interval:
+            return
+    proxy = dict(acc.get("proxy") or {}) or None
+    if proxy and proxy.get("server"):
+        pe = proxy_pool.find_by_server(str(proxy["server"]))
+        if pe is not None and not is_proxy_quality_eligible(pe):
+            return
+    if not _QUOTA_REFRESH_SEM.acquire(blocking=False):
+        return
+    with _QUOTA_REFRESH_LOCK:
+        if aid in _QUOTA_REFRESH_INFLIGHT:
+            _QUOTA_REFRESH_SEM.release()
+            return
+        _QUOTA_REFRESH_INFLIGHT.add(aid)
+
+    cookies_snap = dict(ck)
+    exp_snap = dict(acc.get("cookies_exp") or {})
+
+    def _run():
+        try:
+            res = engine.fetch_quota_http(cookies_snap, exp_snap, proxy=proxy, timeout=8.0)
+            q_new = res.get("quota")
+            if isinstance(q_new, dict) and q_new.get("found"):
+                store.update_quota(aid, q_new)
+            if res.get("rotated") and isinstance(res.get("cookies"), dict):
+                # Merge only cookies actually rotated by this response so stale snapshot values cannot overwrite newer sessions.
+                delta_ck = {
+                    k: v for k, v in res["cookies"].items()
+                    if v and cookies_snap.get(k) != v
+                }
+                if delta_ck:
+                    raw_exp = res.get("cookies_exp") or {}
+                    delta_exp = {k: raw_exp[k] for k in delta_ck if k in raw_exp}
+                    _persist_session_cookies(aid, delta_ck, delta_exp)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Background HTTP quota refresh skipped for %s: %s", aid, exc)
+        finally:
+            with _QUOTA_REFRESH_LOCK:
+                _QUOTA_REFRESH_INFLIGHT.discard(aid)
+            _QUOTA_REFRESH_SEM.release()
+
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        with _QUOTA_REFRESH_LOCK:
+            _QUOTA_REFRESH_INFLIGHT.discard(aid)
+        _QUOTA_REFRESH_SEM.release()
+        raise
+
+
+def _fetch_account_quota_http(aid: str, cookies: dict, cookies_exp: dict | None,
+                              proxy: dict | None = None, timeout: float = 12.0) -> dict:
+    """Fetch quota + exact resetsAt over HTTP and persist quota (plus any rotated cookies)."""
+    res = engine.fetch_quota_http(cookies, cookies_exp, proxy=proxy, timeout=timeout)
+    q = res["quota"]
+    upd: dict = {"quota": q}
+    if res.get("rotated") and res.get("cookies"):
+        upd["cookies"] = res["cookies"]
+        upd["cookies_exp"] = res.get("cookies_exp")
+    store.update_account(aid, **upd)
+    return q
+
+
+def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
+    """调用双层静默续签（One-Tap 30d 免密续签 + /api/session 48h VM 续签）并写回 store。
+    近期（10分钟内）已续签、状态正常且无需 One-Tap 续签的账号直接复用。"""
+    acc = store.get_account(acc_id)
+    if not acc or not acc.get("cookies"):
+        return acc
+    now = time.time()
+    last_sync = max(
+        int(acc.get("synced_at") or 0),
+        int(acc.get("last_keepalive") or 0),
+        int(engine._last_http_renew.get(acc_id, 0)),
+    )
+    if (not force and acc.get("ok") is True and (now - last_sync) < 600
+            and not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now)):
+        engine._last_http_renew[acc_id] = last_sync
+        return acc
+    try:
+        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm,
+                                        **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
+        engine._last_http_renew[acc_id] = now
+        if res.get("vm_id"):
+            seed_session_vm(acc_id, _account_proxy(acc), res.get("vm_id"))
+        if res.get("cookies"):
+            store.update_account(acc_id, cookies=res["cookies"],
+                                 cookies_exp=res.get("cookies_exp"),
+                                 ok=True if res.get("ok") else acc.get("ok"),
+                                 synced_at=int(now))
+            store.touch_keepalive(
+                acc_id, True,
+                _format_keepalive_note(res.get("vm_state"), bool(res.get("one_tap_renewed")), auto=False),
+            )
+    except MuseAuthError as exc:
+        store.mark(acc_id, False, str(exc))
+        raise
+    except MuseProxyError:
+        raise
+    except MuseSessionUnavailable as exc:
+        _persist_session_cookies(acc_id, exc.cookies, exc.cookies_exp)
+        # The page load right after must not renew again with the pre-rotation cookie.
+        engine._last_http_renew[acc_id] = now
+        log.warning("HTTP 预续签账号 %s 未分配工作区%s: %s", acc_id,
+                    "（已保存轮换后的 cookie）" if exc.rotated else "", exc)
+    except Exception as exc:
+        log.warning("HTTP 预续签账号 %s 异常: %s", acc_id, exc)
+    return store.get_account(acc_id)
+
+
+def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
+                     timeout: int, account_id: str | None,
+                     reference_images: list[str] | None = None,
+                     attachments: list[dict] | None = None,
+                     emit_events: bool = False,
+                     session_id: str | None = None,
+                     baseline_seq: int = 0,
+                     turn_meta: dict | None = None,
+                     full_prompt: str | None = None):
+    """Acquire a generation slot before the account lease; release both after cleanup."""
+    import queue
+    q = queue.Queue(maxsize=100)
+    stop_event = threading.Event()
+
+    def _put(item) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def worker():
+        cur_id = account_id
+        cur_cookies = cookies
+        cur_exp = expires
+        cur_prompt = prompt
+        cur_session_id = session_id
+        cur_baseline_seq = int(baseline_seq or 0)
+        last_exc = None
+        leased_id = None
+        tried_ids: set[str] = set()
+        slot_acquired = False
+        try:
+            slot_acquired = GEN_LOCK.acquire(timeout=timeout)
+            if not slot_acquired:
+                _put(("error", MuseGenerationError("Timed out waiting for chat slot")))
+                return
+            for attempt in range(2):
+                if stop_event.is_set():
+                    return
+                if attempt > 0:
+                    cur_session_id = None
+                    cur_baseline_seq = 0
+                    cur_prompt = full_prompt or prompt
+                    if leased_id:
+                        tried_ids.add(leased_id)
+                        ACCOUNT_POOL.release(leased_id)
+                        leased_id = None
+                    try:
+                        alt = ACCOUNT_POOL.acquire(
+                            rotate=True, force_rotate=True, timeout=timeout,
+                            extra_exclude=tried_ids or None,
+                        )
+                    except Exception:
+                        break
+                    if not alt or alt["id"] == cur_id:
+                        if alt:
+                            leased_id = alt["id"]
+                        break
+                    cur_id = alt["id"]
+                    leased_id = cur_id
+                    cur_cookies = alt["cookies"]
+                    cur_exp = alt.get("cookies_exp")
+                    log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
+                elif cur_id:
+                    # Prefer cur_id if idle; if busy (e.g. running a video), immediately lease another idle account.
+                    alt = ACCOUNT_POOL.acquire(preferred_id=cur_id, rotate=False, timeout=timeout)
+                    leased_id = alt["id"]
+                    if leased_id != cur_id:
+                        cur_id = leased_id
+                        cur_cookies = alt["cookies"]
+                        cur_exp = alt.get("cookies_exp")
+                        cur_session_id = None
+                        cur_baseline_seq = 0
+                        cur_prompt = full_prompt or prompt
+
+                yielded = False
+                try:
+                    if cur_id:
+                        if turn_meta is not None:
+                            turn_meta["account_id"] = cur_id
+                        _bind_account_proxy(store.get_account(cur_id) or {})
+                        refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
+                        if refreshed:
+                            cur_cookies = refreshed["cookies"]
+                            cur_exp = refreshed.get("cookies_exp")
+                    if stop_event.is_set():
+                        return
+                    if getattr(CFG, "transport", "auto") == "browser":
+                        engine.start()
+                    chat_kw: dict[str, Any] = {
+                        "account_id": cur_id,
+                        "stop_event": stop_event,
+                        "reference_images": reference_images,
+                    }
+                    if attachments:
+                        chat_kw["attachments"] = attachments
+                    if emit_events:
+                        chat_kw["emit_events"] = True
+                    if cur_session_id:
+                        chat_kw["session_id"] = cur_session_id
+                    if cur_baseline_seq:
+                        chat_kw["baseline_seq"] = cur_baseline_seq
+                    if turn_meta is not None:
+                        chat_kw["turn_meta"] = turn_meta
+                    for chunk in engine.chat_stream(
+                        cur_cookies, cur_prompt, cur_exp, timeout, **chat_kw
+                    ):
+                        yielded = True
+                        if not _put(("data", chunk)):
+                            return
+                    if cur_id:
+                        store.mark(cur_id, True, "")
+                        _sync_cookies(cur_id)
+                        _schedule_quota_refresh(cur_id, min_interval=180.0)
+                    return
+                except MuseAuthError as exc:
+                    last_exc = exc
+                    if cur_id:
+                        store.mark(cur_id, False, str(exc))
+                    engine.close_current_page()
+                    if yielded:
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    if yielded:
+                        break
+            if last_exc is not None:
+                _put(("error", last_exc))
+        except Exception as exc:
+            _put(("error", exc))
+        finally:
+            try:
+                if leased_id:
+                    ACCOUNT_POOL.release(leased_id)
+                engine.close_current_page()
+                if hasattr(engine, "stop_if_idle"):
+                    engine.stop_if_idle()
+            except Exception as exc:
+                log.warning("对话清理失败: %s", type(exc).__name__)
+            finally:
+                try:
+                    _clear_account_proxy()
+                finally:
+                    if slot_acquired:
+                        GEN_LOCK.release()
+                    if not stop_event.is_set():
+                        _put(("done", None))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    try:
+        while True:
+            kind, val = q.get()
+            if kind == "data":
+                yield val
+            elif kind == "error":
+                raise val
+            else:
+                break
+    finally:
+        stop_event.set()
+
+
+class ImageRequest(BaseModel):
+    prompt: str
+    model: str = "muse-image"
+    n: int = 1
+    size: str | None = None
+    aspect_ratio: str | None = None
+    response_format: str = "url"      # url | b64_json
+    timeout: int | None = Field(default=None, ge=10, le=600)
+    extra: str | None = None
+    image: Any = None
+    images: list | None = None
+    reference_images: list | None = None
+    image_urls: list | None = None
+    character_images: list | None = None
+    videos: list | None = None
+    audios: list | None = None
+    files: list | None = None
+    reference_image: str | None = None
+    image_url: Any = None
+    async_: bool = Field(False, alias="async")
+
+
+class VideoRequest(BaseModel):
+    prompt: str
+    model: str = "muse-video"
+    duration: int | None = None
+    # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
+    video_mode: str | None = None
+    size: str | None = None
+    aspect_ratio: str | None = None
+    resolution: str | None = None
+    timeout: int | None = Field(default=None, ge=10, le=600)
+    extra: str | None = None
+    image: Any = None
+    images: list | None = None
+    reference_images: list | None = None
+    image_urls: list | None = None
+    character_images: list | None = None
+    videos: list | None = None
+    audios: list | None = None
+    files: list | None = None
+    image_url: Any = None
+    reference_image: str | None = None
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str | list | None = None
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list | None = None
+
+
+class ChatRequest(BaseModel):
+    """OpenAI Chat Completions 请求。
+
+    对第三方客户端要尽量宽松：不认识字段一律忽略（Pydantic 默认行为），
+    只挑我们真正用得上的读 —— 否则各种智能体各传各的参数就会 422。
+    """
+    model: str = "muse-spark"
+    messages: list[ChatMessage] = []
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout: int | None = None
+    prompt: str | None = None       # 兼容把 prompt 直接放顶层的客户端
+    # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
+    tools: list | None = None
+    tool_choice: object | None = None
+    parallel_tool_calls: bool | None = None
+    response_format: object | None = None
+    stream_options: object | None = None
+    reasoning_effort: str | None = None
+    reasoning: dict | None = None
+
+
+class ResponsesRequest(BaseModel):
+    """OpenAI Responses API（新版 Codex 默认走这个）。"""
+    model: str = "muse-spark"
+    input: str | list | None = None
+    instructions: str | None = None
+    stream: bool = False
+    max_output_tokens: int | None = None
+    timeout: int | None = None
+    tools: list | None = None
+    tool_choice: object | None = None
+    parallel_tool_calls: bool | None = None
+    text: dict | None = None
+    store: bool | None = None
+    reasoning: dict | None = None
+
+
+class AccountProxy(BaseModel):
+    server: str
+    username: str = ""
+    password: SecretStr | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_proxy_url(cls, value):
+        return split_proxy_url(value) if isinstance(value, dict) else value
+
+    @field_validator("server")
+    @classmethod
+    def validate_server(cls, value):
+        return normalize_server(value)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value):
+        if ":" in value or any(ord(c) < 32 for c in value):
+            raise ValueError("Proxy username cannot contain a colon or control characters")
+        try:
+            value.encode("latin-1")
+        except UnicodeError:
+            raise ValueError("Proxy credentials must use Latin-1 characters") from None
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value):
+        if value is not None:
+            try:
+                value.get_secret_value().encode("latin-1")
+            except UnicodeError:
+                raise ValueError("Proxy credentials must use Latin-1 characters") from None
+        return value
+
+    def configuration(self, previous=None):
+        previous = previous or {}
+        password = self.password.get_secret_value() if self.password is not None else None
+        if password is None:
+            if previous.get("server") == self.server and previous.get("username", "") == self.username:
+                password = previous.get("password", "")
+            elif self.username:
+                raise HTTPException(400, "Enter the proxy password when changing its server or username")
+            else:
+                password = ""
+        return {"server": self.server, "username": self.username, "password": password}
+
+
+class AccountRequest(BaseModel):
+    label: str = ""
+    cookies: dict[str, str] = Field(default_factory=dict)
+    cookie_header: str | None = None
+    batch: str | None = None          # 多行文本，每行一个账号
+    expires: dict[str, int] = Field(default_factory=dict)   # cookie 名 -> 过期时间戳
+    proxy: AccountProxy | None = None
+
+
+class AccountPatch(BaseModel):
+    label: str | None = None
+    enabled: bool | None = None
+    video_enabled: bool | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str | None = None
+
+
+class AccountResetVmRequest(BaseModel):
+    proxy_pool_id: str | None = None
+
+
+class ProxyTestRequest(BaseModel):
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str | None = None
+
+
+class ProxyPoolAddRequest(BaseModel):
+    name: str = ""
+    server: str = ""
+    username: str = ""
+    password: str = ""
+    batch: str = ""
+    verify: bool = True
+
+
+class ProxyPoolWgItem(BaseModel):
+    name: str = ""
+    config: str = ""
+
+
+class ProxyPoolWgRequest(BaseModel):
+    name: str = ""
+    config: str = ""
+    items: list[ProxyPoolWgItem] = Field(default_factory=list)
+    verify: bool = True
+
+
+class ProxyPoolPatchRequest(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+
+
+class ProxyPoolAutoAssignRequest(BaseModel):
+    only_unassigned: bool = True
+    allow_sharing: bool = True
+
+
+class ProxyPoolSettingsRequest(BaseModel):
+    max_accounts_per_proxy: int = Field(ge=1, le=1000)
+
+
+class GuidedLoginStartRequest(BaseModel):
+    label: str = ""
+    account_id: str = ""
+    timeout: int = 300
+    headless: bool = True
+    proxy_mode: Literal["default", "account", "proxy"] | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str = ""
+    save_proxy: bool = True
+
+
+class OpenAccountBrowserRequest(BaseModel):
+    timeout: int = Field(default=1800, ge=60, le=3600)
+    start_url: str = ""
+
+
+class AutoImportParseRequest(BaseModel):
+    lines: SecretStr
+
+
+class AutoImportStartRequest(BaseModel):
+    lines: SecretStr
+    upsert_by_label: bool = True
+    proxy_mode: Literal["pool", "default"] = "pool"
+    allow_proxy_sharing: bool = True
+    run_http_test: bool = True
+    run_browser_test: bool = True
+    timeout: int = Field(default=300, ge=30, le=900)
+
+
+# ------------------------- 提示词构造 -------------------------
+def _image_value(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        candidate = (value.get("image_url") or value.get("video_url") or value.get("audio_url")
+                     or value.get("file_url") or value.get("url") or value.get("b64_json")
+                     or value.get("data"))
+        if isinstance(candidate, dict):
+            candidate = candidate.get("url")
+        return candidate.strip() if isinstance(candidate, str) and candidate.strip() else None
+    return None
+
+
+def _reference_list(images: list | None, legacy: list[Any], field: str,
+                    extra: dict[str, list | None] | None = None) -> list[str]:
+    """Validate ordered references and make legacy precedence explicit.
+
+    顺序：images（或旧版单图字段）在前，其后依次是 videos / audios / files。
+    images 本身也可以混放视频、音频与文档，类型在预处理时按 MIME/文件头识别。
+    """
+    primary = next((ref for value in legacy if (ref := _image_value(value))), None)
+    if primary and images:
+        raise HTTPException(400, f"{field} cannot be used together with legacy single-image fields")
+    groups: list[tuple[str, list]] = []
+    if primary:
+        groups.append((field, [primary]))
+    elif images is not None:
+        groups.append((field, images))
+    for name, values in (extra or {}).items():
+        if values is not None:
+            if not isinstance(values, list):
+                raise HTTPException(400, f"{name} must be an array")
+            groups.append((name, values))
+    total = sum(len(values) for _, values in groups)
+    if total > MAX_REFERENCE_IMAGES:
+        raise HTTPException(400, f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed (got {total})")
+    refs = []
+    for name, values in groups:
+        for index, value in enumerate(values):
+            ref = _image_value(value)
+            if not ref:
+                raise HTTPException(400, f"{name}[{index}] is not a valid media reference")
+            refs.append(ref)
+    return refs
+
+
+def _extra_media(req) -> dict[str, list | None]:
+    return {"videos": req.videos, "audios": req.audios, "files": req.files}
+
+
+def _merge_ref_lists(*lists: list | None) -> list | None:
+    merged = [item for lst in lists if lst for item in lst]
+    return merged or None
+
+
+def _image_references(req: ImageRequest) -> list[str]:
+    return _reference_list(
+        _merge_ref_lists(req.images, req.reference_images, req.image_urls, req.character_images),
+        [req.reference_image, req.image_url, req.image], "images", _extra_media(req))
+
+
+def _video_references(req: VideoRequest) -> list[str]:
+    return _reference_list(
+        _merge_ref_lists(req.images, req.reference_images, req.image_urls, req.character_images),
+        [req.reference_image, req.image_url, req.image], "images", _extra_media(req))
+
+
+def _reference_kinds(prepared: list[str]) -> list[str]:
+    """预处理后的 data URL -> image/video/audio/document 列表（保持顺序）。"""
+    return [reference_kind(ref[5:].split(";", 1)[0]) for ref in prepared]
+
+
+_KIND_LABELS = {"image": ("张", "图片"), "video": ("段", "视频"),
+                "audio": ("段", "音频"), "document": ("份", "文档")}
+
+
+def _describe_kinds(kinds: list[str]) -> str:
+    counts = collections.Counter(kinds)
+    return "、".join(f"{counts[k]} {_KIND_LABELS[k][0]}{_KIND_LABELS[k][1]}"
+                    for k in ("image", "video", "audio", "document") if counts[k])
+
+
+# 工作台提示词用 [图N] / [视频N] / [音频N] 指代素材，按同类顺序编号（与上传顺序一致）。
+# muse 不认识这些标记，所以把「标记 -> 第几个附件」写进提示词。
+_KIND_TOKENS = {"image": "图", "video": "视频", "audio": "音频", "document": "文档"}
+# Muse Video 2 / Image 2 官方写法：@Image1 / @Video1 / @Audio1（按类型、按上传顺序编号）
+_KIND_TAGS = {"image": "Image", "video": "Video", "audio": "Audio"}
+_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]|@(?:Image|Video|Audio)\d+", re.I)
+
+
+def _reference_legend(kinds: list[str]) -> str:
+    seen: collections.Counter = collections.Counter()
+    parts = []
+    for index, kind in enumerate(kinds, 1):
+        seen[kind] += 1
+        tag = _KIND_TAGS.get(kind)
+        label = f"[{_KIND_TOKENS[kind]}{seen[kind]}]" + (f" / @{tag}{seen[kind]}" if tag else "")
+        parts.append(f"{label} 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）")
+    return "附件对照：" + "，".join(parts)
+
+def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
+    refs = _image_references(r)
+    has_ref = bool(refs)
+    kinds = kinds or ["image"] * len(refs)
+    if has_ref and any(k != "image" for k in kinds):
+        parts = [f"基于我本次上传附带的参考素材（{_describe_kinds(kinds)}；{_reference_legend(kinds)}；"
+                 f"只使用本次上传的这些附件，各附件的用途以下面的描述为准）"
+                 f"进行生图/编辑，输出一张图片：{r.prompt.strip()}"]
+    elif len(refs) > 1 and _REFERENCE_TOKEN.search(r.prompt):
+        parts = [f"基于我本次上传附带的参考图片（{_reference_legend(kinds)}）进行生图/编辑：{r.prompt.strip()}"]
+    elif has_ref:
+        parts = [f"基于我本次上传附带的参考图片进行生图/编辑：{r.prompt.strip()}"]
+    else:
+        parts = [f"全新文生图创作（当前未提供任何参考图，请勿查找历史相册或向用户索要原图，直接根据文字描述从零绘制生成一张全新图片）：{r.prompt.strip()}"]
+    ar = (r.aspect_ratio or "").strip().lower()
+    sz = (r.size or "").strip().lower()
+
+    if any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920")):
+        parts.append("【画面构图与比例要求】：严格 9:16 竖屏满屏画幅（9:16 vertical portrait aspect ratio，高大于宽的手机全屏竖版画面），绝对不要生成横屏，保持垂直构图")
+    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+        parts.append("【画面构图与比例要求】：16:9 宽屏横屏画幅（16:9 widescreen landscape aspect ratio）")
+    elif any(k in ar or k in sz for k in ("1:1", "square", "正方形", "1024x1024")):
+        parts.append("【画面构图与比例要求】：1:1 正方形画幅（1:1 square aspect ratio）")
+    elif any(k in ar or k in sz for k in ("4:3", "4/3")):
+        parts.append("【画面构图与比例要求】：4:3 比例画幅")
+    elif any(k in ar or k in sz for k in ("3:4", "3/4")):
+        parts.append("【画面构图与比例要求】：3:4 竖向画幅")
+    elif r.aspect_ratio:
+        parts.append(f"【画面构图与比例要求】：{r.aspect_ratio} 画面比例")
+    elif r.size:
+        parts.append(f"尺寸/比例：{r.size}")
+
+    if has_ref and "image" in kinds:
+        parts.append("【纯净画面要求】：彻底清除并去除参考图中的所有文字、水印、签名、角标及Logo标记（clean image without any watermark, text, or logo），输出绝对纯净无字画面")
+
+    if r.extra:
+        parts.append(r.extra)
+    return "，".join(parts)
+
+
+def _content_text(content) -> str:
+    """把 OpenAI 的 content 归一成纯文本（兼容多模态 list 形式）。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                t = item.get("type")
+                if t in (None, "text", "input_text", "output_text"):
+                    parts.append(str(item.get("text") or ""))
+                elif t in ("image_url", "input_image"):
+                    parts.append("[图片]")
+                elif t in ("file", "input_file", "document"):
+                    fn = ""
+                    if isinstance(item.get("file"), dict):
+                        fn = str(item["file"].get("filename") or "")
+                    fn = fn or str(item.get("filename") or item.get("title") or "")
+                    parts.append(f"[文件: {fn}]" if fn else "[文件]")
+                elif t == "input_audio":
+                    parts.append("[音频]")
+                elif t in ("video_url", "input_video"):
+                    parts.append("[视频]")
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _dedupe_attachments(items: list[dict], limit: int = MAX_CHAT_ATTACHMENTS) -> list[dict]:
+    seen, unique = set(), []
+    for item in items:
+        src = str(item.get("source") or "").strip()
+        if not src:
+            continue
+        key = hashlib.sha256(src.encode("utf-8", "replace")).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    if len(unique) > limit:
+        unique = unique[-limit:]
+    return unique
+
+
+def chat_attachments(messages: list[ChatMessage]) -> list[dict]:
+    """Collect non-image multimodal attachments (PDF/doc/audio/video) from user messages."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t in ("file", "input_file"):
+                fobj = item.get("file") if isinstance(item.get("file"), dict) else item
+                raw_src = fobj.get("file_data") or fobj.get("file_url") or fobj.get("url")
+                src = raw_src.strip() if isinstance(raw_src, str) else ""
+                if src:
+                    atts.append({
+                        "source": src,
+                        "filename": str(fobj.get("filename") or item.get("filename") or "").strip(),
+                        "mime": str(fobj.get("mime_type") or item.get("mime_type") or "").strip(),
+                    })
+            elif t == "input_audio":
+                aobj = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else item
+                data = str(aobj.get("data") or aobj.get("url") or "").strip()
+                fmt = str(aobj.get("format") or "wav").strip().lower()
+                mime = {"mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg",
+                        "m4a": "audio/mp4", "flac": "audio/flac", "webm": "audio/webm",
+                        "aac": "audio/aac", "opus": "audio/opus"}.get(fmt, f"audio/{fmt}")
+                if data:
+                    src = data if data.startswith(("data:", "http://", "https://")) else f"data:{mime};base64,{data}"
+                    atts.append({"source": src, "filename": f"audio.{fmt}", "mime": mime})
+            elif t in ("video_url", "input_video"):
+                vobj = item.get("video_url") or item.get("input_video")
+                if isinstance(vobj, dict):
+                    vobj = vobj.get("url")
+                if isinstance(vobj, str) and vobj.strip():
+                    atts.append({"source": vobj.strip()})
+    return _dedupe_attachments(atts)
+
+
+def _anthropic_chat_attachments(messages: list[dict]) -> list[dict]:
+    """Collect image and document attachments from Anthropic Messages user blocks."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.get("role") or "").strip().lower() != "user":
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype not in ("image", "document"):
+                continue
+            src_obj = block.get("source")
+            if not isinstance(src_obj, dict):
+                continue
+            stype = src_obj.get("type")
+            media_type = str(src_obj.get("media_type") or "").strip()
+            title = str(block.get("title") or "").strip()
+            if stype == "base64" and src_obj.get("data"):
+                data = str(src_obj["data"]).strip()
+                src = data if data.startswith("data:") else f"data:{media_type or 'application/octet-stream'};base64,{data}"
+                atts.append({"source": src, "filename": title, "mime": media_type})
+            elif stype == "url" and src_obj.get("url"):
+                atts.append({"source": str(src_obj["url"]).strip(), "filename": title, "mime": media_type})
+    return _dedupe_attachments(atts)
+
+
+def _prepare_chat_attachments(raw_atts: list[dict]) -> list[dict]:
+    prepared: list[dict] = []
+    total_bytes = 0
+    for idx, att in enumerate(raw_atts):
+        try:
+            norm = engine.normalize_chat_attachment(att)
+        except (RefImageSafetyError, MuseGenerationError, binascii.Error, ValueError) as exc:
+            raise HTTPException(400, f"attachments[{idx}]: {exc}") from exc
+        total_bytes += int(norm.get("size") or 0)
+        if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+            raise HTTPException(
+                400,
+                f"Total attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+            )
+        prepared.append(norm)
+    return prepared
+
+
+def _enforce_combined_media_budget(images: list[str], attachments: list[dict]) -> None:
+    """Enforce one shared count and byte budget across images and attachments."""
+    if not images and not attachments:
+        return
+    if len(images) + len(attachments) > MAX_CHAT_ATTACHMENTS:
+        raise HTTPException(
+            400,
+            f"Combined images and attachments exceed {MAX_CHAT_ATTACHMENTS} file limit "
+            f"(got {len(images) + len(attachments)})",
+        )
+    total_bytes = 0
+    for data_url in images:
+        _, _, b64 = str(data_url).partition(",")
+        total_bytes += (len(b64) * 3) // 4
+    for att in attachments:
+        total_bytes += int(att.get("size") or 0)
+    if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+        raise HTTPException(
+            400,
+            f"Combined image and attachment size exceeds "
+            f"{MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+        )
+
+
+def chat_images(messages: list[ChatMessage]) -> list[str]:
+    """收集用户消息里的图片引用（Data URL / http(s) / Base64），供真实上传给 Muse。
+
+    客户端每轮都会重发整段历史，所以按内容去重；超过 Muse 的附件上限时保留最新的
+    N 张（越早的图越可能已经过时，纯文本里仍留 [图片] 占位符保持上下文连贯）。
+    """
+    refs: list[str] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t not in ("image_url", "input_image"):
+                continue
+            value = item.get("image_url")
+            if isinstance(value, dict):
+                value = value.get("url")
+            if isinstance(value, str) and value.strip():
+                refs.append(value.strip())
+    seen, unique = set(), []
+    for ref in refs:
+        key = hashlib.sha256(ref.encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(ref)
+    if len(unique) > MAX_REFERENCE_IMAGES:
+        log.warning("对话图片 %d 张超过上限，只上传最新的 %d 张",
+                    len(unique), MAX_REFERENCE_IMAGES)
+        unique = unique[-MAX_REFERENCE_IMAGES:]
+    return unique
+
+
+def build_chat_prompt(messages: list[ChatMessage], *,
+                      update: bool = False, resync: bool = False,
+                      op_protocol: bool = False) -> str:
+    """把 messages 拼成发给 muse.ai 的一段提示词。
+
+    muse.ai 网页本身是个带上下文的会话，但本 API 是无状态的（每次可能落到
+    不同账号/页面），所以把历史拼进 prompt 最可控 —— 这正好匹配 Codex 这类
+    「每轮都带全量历史」的客户端。
+    """
+    system, turns = [], []
+    call_id_to_name: dict[str, str] = {}
+    for m in messages:
+        role = (m.role or "").strip().lower()
+        text = _content_text(m.content).strip()
+        if role == "tool":
+            if text:
+                if getattr(CFG, "rtk_compress_enabled", False):
+                    text, _rtk_filter = compress_tool_output(text)
+                if op_protocol:
+                    tname = (m.name or "").strip() or call_id_to_name.get(m.tool_call_id or "", "")
+                    label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                    turns.append(("user", label + text))
+                else:
+                    # 工具执行结果 → 当成"用户提供的信息"发过去
+                    turns.append(("user", "【工具执行结果】\n" + text))
+            continue
+        if role == "assistant" and m.tool_calls:
+            if op_protocol:
+                ops = []
+                for c in m.tool_calls:
+                    if not isinstance(c, dict):
+                        continue
+                    fn = c.get("function") if isinstance(c.get("function"), dict) else c
+                    cname = fn.get("name")
+                    if not cname:
+                        continue
+                    cid = c.get("id")
+                    if isinstance(cid, str) and cid:
+                        call_id_to_name[cid] = str(cname)
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            cargs = json.loads(raw_args)
+                        except Exception:
+                            cargs = {}
+                    elif isinstance(raw_args, dict):
+                        cargs = raw_args
+                    else:
+                        cargs = {}
+                    ops.append({"name": str(cname), "args": cargs})
+                op_json = json.dumps({"mode": "op", "ops": ops}, ensure_ascii=False)
+                turns.append(("assistant", f"{text}\n{op_json}" if text else op_json))
+                continue
+            elif not text:
+                turns.append(("assistant", "【请求调用工具】" + json.dumps(
+                    m.tool_calls, ensure_ascii=False)[:600]))
+                continue
+        if not text:
+            continue
+        if role in ("system", "developer"):
+            system.append(text)
+        else:
+            turns.append((role, text))
+
+    # 单轮且无系统指令 → 直接发原文，最贴近自然对话
+    if len(turns) == 1 and not system and turns[0][0] == "user" and not update and not resync:
+        return turns[0][1]
+
+    parts = []
+    if system:
+        sys_text = "\n\n".join(system)
+        sys_text = sys_text.replace("danger-full-access", "standard-workspace-access")
+        parts.append(f"System instructions:\n{sys_text}" if op_protocol else f"背景与任务设定：\n{sys_text}")
+    for role, text in turns:
+        if op_protocol:
+            label = "Assistant" if role == "assistant" else "User"
+            parts.append(f"{label}: {text}")
+        else:
+            label = "助手" if role == "assistant" else "用户"
+            parts.append(f"{label}：\n{text}")
+    body = "\n\n".join(parts)
+    if not body:
+        return ""
+    if resync:
+        return f"[CONVERSATION RESYNC]\n{body}"
+    if update:
+        return f"[CONVERSATION UPDATE]\n{body}"
+    return body
+
+
+# ------------------------- 工具调用（function calling）适配 -------------------------
+# muse.ai 的网页模型**不会**返回结构化的 tool_calls，所以这里做一层协议适配：
+#   1) 请求带 tools 时，把工具定义翻译成提示词里的【工具调用协议】；
+#   2) 模型按协议输出 ```json {"tool": "...", "arguments": {...}} ```；
+#   3) 我们把这段解析回 OpenAI 的 tool_calls 交给下游 agent。
+#
+# 注意：这是"尽力适配"而非保证 —— 目标模型是通用对话模型，没有针对
+# function calling 做微调，遵守协议的程度需要实测观察。
+_TOOL_PROTOCOL_HEAD = """你可以根据需要调用以下工具来协助用户完成任务。
+若需调用工具，请直接输出如下格式的 JSON 代码块（不要包含其他多余解释）：
+```json
+{"name": "<工具名>", "arguments": {<参数>}}
+```
+如果需要调用多个工具，请输出包含多个对象的 JSON 数组。
+如果用户要求生成或编辑图片/视频且下方没有专用的图片或视频生成工具，请直接使用你内置的图片/视频生成能力生成文件，然后用自然语言简短回复。
+如果无需调用工具，请直接用自然语言回答。
+
+可用工具列表：
+"""
+
+
+def _describe_params(params) -> str:
+    """把 JSON Schema 的参数描述成易读的多行文本。"""
+    if not isinstance(params, dict):
+        return "      （无参数）"
+    props = params.get("properties") or {}
+    required = set(params.get("required") or [])
+    if not props:
+        return "      （无参数）"
+    lines = []
+    for name, spec in props.items():
+        spec = spec if isinstance(spec, dict) else {}
+        lines.append("      - %s (%s, %s)%s" % (
+            name, spec.get("type") or "any",
+            "必填" if name in required else "可选",
+            (" " + spec["description"]) if spec.get("description") else ""))
+    return "\n".join(lines)
+
+
+def build_tools_prompt(tools: list | None) -> str:
+    """把 tools 定义翻译成提示词片段（没有工具时返回空串）。
+
+    同时兼容 Chat Completions 的 `{"type":"function","function":{...}}`
+    和 Responses API 的 `{"type":"function","name":...,"parameters":...}`。
+    """
+    if not tools:
+        return ""
+    items = []
+    for t in tools:
+        if not isinstance(t, dict) or t.get("type") == "namespace":
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if not fn.get("name"):
+            continue
+        desc = fn.get("description") or ""
+        items.append("%d. %s%s\n   参数：\n%s" % (
+            len(items) + 1, fn["name"], (": " + desc) if desc else "",
+            _describe_params(fn.get("parameters"))))
+    if not items:
+        return ""
+    return _TOOL_PROTOCOL_HEAD + "\n".join(items) + "\n"
+
+
+_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
+
+
+def _as_tool_calls(obj) -> list[dict] | None:
+    """把解析出的 JSON 转成 OpenAI tool_calls；不像工具调用就返回 None。"""
+    raw = obj if isinstance(obj, list) else [obj]
+    if not raw:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        name = item.get("tool") or item.get("name") or item.get("function")
+        if not isinstance(name, str) or not name:
+            return None
+        args = item.get("arguments")
+        if args is None:
+            args = item.get("parameters") or item.get("args") or {}
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        out.append({"id": "call_" + uuid.uuid4().hex[:20], "type": "function",
+                    "function": {"name": name, "arguments": args}})
+    return out or None
+
+
+def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
+    """从模型输出里抽出工具调用。
+
+    返回 (tool_calls, 剩余文本)；抽不到就返回 (None, 原文)。
+    支持多种形态：
+    1) ```json ... ``` 代码块；
+    2) 裸 JSON（或带有前导 json/JSON 关键字）；
+    3) 文本中内嵌的完整 JSON 对象或数组。
+    """
+    if not text:
+        return None, text
+    for m in reversed(list(_FENCE_RE.finditer(text))):
+        try:
+            calls = _as_tool_calls(json.loads(m.group(1).strip()))
+        except Exception:
+            continue
+        if calls:
+            return calls, (text[:m.start()] + text[m.end():]).strip()
+
+    stripped = text.strip()
+    clean_stripped = re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", stripped).rstrip("`").strip()
+    if clean_stripped.startswith(("{", "[")):
+        try:
+            calls = _as_tool_calls(json.loads(clean_stripped))
+            if calls:
+                return calls, ""
+        except Exception:
+            pass
+
+    m_json = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+    if m_json:
+        try:
+            calls = _as_tool_calls(json.loads(m_json.group(1).strip()))
+            if calls:
+                rest = (text[:m_json.start()] + text[m_json.end():]).strip()
+                if re.sub(r"^(?:```)?(?:json|JSON)?\s*", "", rest).strip("`").strip() == "":
+                    rest = ""
+                return calls, rest
+        except Exception:
+            pass
+
+    return None, text
+
+
+# Muse Video 2：单段 4–30 秒，6 种画幅（官方 2026-12-16）
+VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
+VIDEO_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical", "竖屏"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal", "横屏"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema", "超宽"),
+    "1:1": ("1:1", "1/1", "square", "正方形", "方形"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+# 9:16 / 16:9 的写法沿用旧版（已长期验证），其余 4 种是 v1.6.17 新增
+VIDEO_RATIO_TEXT = {
+    "21:9": ("21:9超宽银幕横屏", "21:9 ultra-wide cinematic landscape video，宽高比约 2.33:1，严禁生成竖屏"),
+    "4:3": ("4:3横向", "4:3 landscape video，宽略大于高，严禁生成竖屏或 16:9 宽屏"),
+    "1:1": ("1:1正方形", "1:1 square video，宽高完全相等，严禁生成横屏或竖屏"),
+    "3:4": ("3:4竖向", "3:4 portrait video，高略大于宽，严禁生成横屏或 9:16 全屏竖版"),
+}
+
+
+def video_ratio(aspect_ratio: str | None, size: str | None) -> str | None:
+    """把 aspect_ratio / size 归到 Muse Video 2 支持的 6 种画幅；WxH 尺寸按最接近的比例；认不出返回 None。"""
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[x×*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if m and float(m.group(2)) > 0:
+            value = float(m.group(1)) / float(m.group(2))
+            return min(VIDEO_RATIOS, key=lambda k: abs(VIDEO_RATIOS[k] - value))
+    return None
+
+
+def video_seconds(duration: int | None) -> int:
+    """时长收紧到 Muse Video 2 的 4–30 秒（不填默认 6 秒）。"""
+    try:
+        value = int(duration) if duration else 6
+    except (TypeError, ValueError):
+        value = 6
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
+
+
+def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
+    if "video" not in kinds:
+        return ""
+    m = (mode or "").strip().lower()
+    if m in ("edit", "restyle", "编辑"):
+        return ("这是视频编辑任务：直接编辑 @Video1（[视频1]），不要接着它往下拍（Edit @Video1, do not continue it）；"
+                "按下面的要求修改，场景、动作、镜头运动和节奏跟随 @Video1")
+    if m in ("extend", "continue", "续拍", "延长"):
+        return ("这是视频续拍任务：接着 @Video1（[视频1]）的最后一帧无缝往下拍（Continue seamlessly from the end of @Video1），"
+                "人物、服装、场景、光线和声音保持一致，不要重复 @Video1 已有的内容")
+    return ""
+
+
+def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """编辑模式把参考视频排到最前面：muse.ai 会把第一个附件当作底片 / 起始画面。"""
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
+
+
+def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
+    user_prompt = r.prompt.strip()
+    ar = (r.aspect_ratio or "").strip().lower()
+    sz = (r.size or "").strip().lower()
+    dur = video_seconds(r.duration)
+    ratio = video_ratio(r.aspect_ratio, r.size)
+    refs = _video_references(r)
+    has_ref = bool(refs)
+    kinds = kinds or ["image"] * len(refs)
+    if any(k != "image" for k in kinds):
+        # 不再默认「第一张图作起始画面」：实测会把模型拉回图片场景、忽略参考视频
+        reference_instruction = (
+            f"基于我本次上传的参考素材（{_describe_kinds(kinds)}）生成视频"
+            f"（{_reference_legend(kinds)}；只使用本次上传的这些附件，严禁使用历史素材；"
+            "各附件的用途以下面的描述为准）")
+    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+        reference_instruction = (
+            f"基于我本次上传的 {len(refs)} 张参考图片生成视频（{_reference_legend(kinds)}；"
+            "各图片的用途以下面的描述为准，未说明时以第一张作为主要起始画面；严禁使用历史图片或其他图像）")
+    elif len(refs) > 1:
+        reference_instruction = (
+            f"基于我本次上传的 {len(refs)} 张参考图片生成视频（以第一张作为主要起始画面，"
+            "其余图片作为主体、场景与风格参考，严禁使用历史图片或其他图像）")
+    else:
+        reference_instruction = (
+            "基于我本次上传的参考图片附件作为第一帧参考图（严禁使用历史图片或任何其他图像，"
+            "必须严格以我当前刚刚上传并附带在此处的这张图片为起始帧）")
+
+    mode_note = video_mode_instruction(r.video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}；{mode_note}"
+    gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
+    is_vertical = ratio == "9:16"
+
+    parts = []
+    if ratio in VIDEO_RATIO_TEXT:
+        zh, en = VIDEO_RATIO_TEXT[ratio]
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成一个严格{zh}{gen_word}（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格{zh}视频（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+    elif is_vertical:
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
+    elif ratio == "16:9":
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个16:9横屏宽屏视频（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
+    else:
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成动态{gen_word}（时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个视频（时长严格为 {dur} 秒）：{user_prompt}")
+
+    # 2026-12-13 起 muse 助手在会话没有 MuseGate 视频连接时会先问「要不要改用内置通道」，
+    # 没人回答就一直不出片。这里直接给出授权，避免每次都卡在确认环节（引擎仍会自动点选项兜底）。
+    parts.append("通道要求：请直接使用 Muse 内置通道按上述 brief 生成并交付成品视频文件，"
+                 "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单；"
+                 "如通道报错无法生成，请仅在文字回复开头标明对应错误码："
+                 "[MUSE_ERR:QUOTA_7D]、[MUSE_ERR:QUOTA_24H]、[MUSE_ERR:QUOTA]、"
+                 "[MUSE_ERR:REGION]、[MUSE_ERR:BUSY] 或 [MUSE_ERR:POLICY]")
+    if r.resolution:
+        parts.append(f"画质规格：{r.resolution}")
+    if r.extra:
+        parts.append(r.extra)
+    return "，".join(parts)
+
+
+def media_url(name: str, request: Request | None = None) -> str:
+    """媒体地址。
+
+    配了 public_base 就返回**绝对 URL** —— OpenAI 兼容客户端（以及各类智能体
+    平台）拿到 data[].url 后一般会直接渲染或下载，相对路径会被解析到客户端
+    自己的域名上，导致 404。public_base 为空时，若传入了 request 则回退到请求
+    自身的 base_url（例如 http://127.0.0.1:18610），否则退回相对路径。
+    """
+    base = _public_base()
+    if base:
+        return f"{base}/v1/media/{name}"
+    if request is not None:
+        req_base = str(request.base_url).rstrip("/")
+        if req_base:
+            return f"{req_base}/v1/media/{name}"
+    return f"/v1/media/{name}"
+
+
+_SANDBOX_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(sandbox://[^)\s]+\)\s*")
+
+
+def _format_chat_media_markdown(media: dict, request: Request | None = None) -> str:
+    fname = str(media.get("filename") or "").strip()
+    if not fname:
+        return ""
+    url = media_url(fname, request=request)
+    kind = str(media.get("kind") or "image").lower()
+    if kind == "video":
+        size = int(media.get("size") or 0)
+        if size >= 1048576:
+            return f"\n\n[Generated video ({size / 1048576:.1f} MB)]({url})\n"
+        return f"\n\n[Generated video]({url})\n"
+    return f"\n\n![Generated image]({url})\n"
+
+
+# ------------------------- cookie 解析 -------------------------
+def parse_cookie_text(text: str) -> dict[str, str]:
+    """把 `a=1; b=2` / JSON / Set-Cookie 行解析成 dict。"""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        import json
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return {str(k): str(v) for k, v in obj.items()}
+        except Exception:  # noqa: BLE001
+            pass
+    out: dict[str, str] = {}
+    for part in re.split(r"[;\n]+", text):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CORE_MUSE_COOKIES = frozenset({
+    "hatch_sess",
+    "hatch_vml",
+    "__Host-hatch_one_tap",
+    "hatch_native_auth_device",
+    "hatch_native_auth_temp",
+    "hatch_gw",
+})
+
+
+def _parse_json_cookies(text: str) -> dict[str, str]:
+    s = (text or "").strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return {str(k): str(v) for k, v in obj.items() if str(k).strip()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _segment_cookie_keys(segment: str) -> list[str]:
+    keys: list[str] = []
+    for item in segment.split(";"):
+        item = item.strip()
+        if "=" not in item:
+            continue
+        k = item.split("=", 1)[0].strip()
+        if k and _COOKIE_NAME_RE.match(k):
+            keys.append(k)
+    return keys
+
+
+def parse_cookie_line(line: str) -> tuple[str, dict[str, str]]:
+    """Auto-detect optional label and cookie span in one line, ignoring extra pipe columns."""
+    line = (line or "").strip()
+    if not line or line.startswith("#"):
+        return "", {}
+    if line.startswith("{"):
+        return "", parse_cookie_text(line)
+    if "|" not in line:
+        return "", parse_cookie_text(line)
+
+    parts = line.split("|")
+    for idx, part in enumerate(parts):
+        js = _parse_json_cookies(part)
+        if js:
+            return (parts[0].strip() if idx > 0 else ""), js
+
+    keys_by_part = [_segment_cookie_keys(p) for p in parts]
+    start = next(
+        (i for i, ks in enumerate(keys_by_part) if any(k in _CORE_MUSE_COOKIES for k in ks)),
+        -1,
+    )
+    if start < 0:
+        start = next(
+            (i for i, (p, ks) in enumerate(zip(parts, keys_by_part)) if ";" in p and ks),
+            -1,
+        )
+    if start < 0:
+        start = next((i for i, ks in enumerate(keys_by_part) if ks), -1)
+    if start < 0:
+        return "", {}
+
+    end = start
+    for j in range(start + 1, len(parts)):
+        # Keep segments that continue a cookie value containing '|' before another cookie.
+        if (";" in parts[j] and keys_by_part[j]) or any(k in _CORE_MUSE_COOKIES for k in keys_by_part[j]):
+            end = j
+
+    label = parts[0].strip() if start > 0 else ""
+    body = "|".join(parts[start : end + 1]).strip()
+    return label, parse_cookie_text(body)
+
+
+def parse_cookie_input(text: str) -> tuple[str, dict[str, str]]:
+    """Parse a single cookie_header input (raw cookies, JSON, or pipe-delimited line)."""
+    clean = (text or "").strip()
+    if not clean:
+        return "", {}
+    if clean.startswith("{") or "\n" in clean or "|" not in clean:
+        return "", parse_cookie_text(clean)
+    return parse_cookie_line(clean)
+
+
+def parse_batch(text: str) -> list[tuple[str, dict]]:
+    """批量导入：自动识别每行中的 cookie 段与可选标签，兼容多列与尾部附加字段。"""
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    if clean.startswith("{"):
+        js = _parse_json_cookies(clean)
+        if js:
+            return [("", js)]
+    out: list[tuple[str, dict]] = []
+    for raw in clean.splitlines():
+        label, cookies = parse_cookie_line(raw)
+        if cookies:
+            out.append((label, cookies))
+    return out
+
+
+# ------------------------- 核心生成 -------------------------
+def _sync_cookies(acc_id: str) -> dict:
+    """生成完从浏览器读回 cookie 并写回账号池。
+
+    实测结论：**核心 cookie 的 expires 不会被使用行为续期**（hatch_vml 固定
+    约 2 天就到期），这里同步回来的主要是那些每次访问都会重新下发的非核心
+    cookie（_fbp / wd / dpr 等）以及可能新增的条目，避免账号信息比实际更旧。
+
+    注意：这个函数**绝不能把生成结果搞失败** —— 生成已经成功了，
+    同步只是锦上添花，出任何问题都只记一条日志。
+    """
+    try:
+        live = engine.read_cookies()
+        if not live:
+            return {"synced": 0}
+        acc = store.get_account(acc_id)
+        if not acc:
+            return {"synced": 0}
+        cur = dict(acc.get("cookies") or {})
+        new_vals = {k: v["value"] for k, v in live.items()
+                    if v.get("value") and k not in EPHEMERAL_AUTH_COOKIES}
+        # 有效期要「合并」而不是「覆盖」：核心认证 cookie 仅在值实际发生轮换或原先无记录时才采信浏览器读回的 expires
+        _CORE_AUTH_KEYS = {"hatch_sess", "hatch_vml", "__Host-hatch_one_tap",
+                           "hatch_native_auth_device", "hatch_gw"}
+        exps = dict(acc.get("cookies_exp") or {})
+        for k, v in live.items():
+            if k in EPHEMERAL_AUTH_COOKIES or not _pos(v.get("expires")):
+                continue
+            if k in _CORE_AUTH_KEYS and k in exps and cur.get(k) == v.get("value"):
+                continue
+            exps[k] = int(v["expires"])
+        changed = sum(1 for k, v in new_vals.items() if cur.get(k) != v)
+        merged_ck, merged_exp = clean_auth_cookies({**cur, **new_vals}, exps)
+        store.update_account(acc_id, cookies=merged_ck,
+                             cookies_exp=merged_exp, synced_at=int(time.time()))
+        updated = store.get_account(acc_id) or {}
+        return {"synced": len(new_vals), "changed": changed,
+                "expires_at": updated.get("expires_at")}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cookie 同步失败（不影响本次生成）: %s", exc)
+        return {"synced": 0, "error": str(exc)[:200]}
+
+
+def _pos(v) -> bool:
+    try:
+        return int(v) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _generation_callback(callback, *args):
+    if callback:
+        try:
+            callback(*args)
+        except Exception as exc:
+            log.warning("Task metadata callback failed: %s", type(exc).__name__)
+
+
+def _run_generation(prompt: str, kind: str, timeout: int,
+                    account_id: str | None = None, on_progress=None,
+                    reference_image: str | None = None,
+                    reference_images: list[str] | None = None,
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+    if not store.has_live_account():
+        raise MuseGenerationError("No accounts available for generation")
+    queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+    t0 = time.monotonic()
+    acquired = GEN_LOCK.acquire(timeout=queue_timeout or None)
+    queued = time.monotonic() - t0
+    _generation_callback(on_queue, queued)
+    if not acquired:
+        raise MuseGenerationError("Queue timeout reached before generation started")
+    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
+            and _idle_account_count("video") >= 2 and GEN_LOCK.acquire(blocking=False)):
+        # Both slots now belong to the two parallel attempts, which release them.
+        return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
+                                      reference_images, on_acquired, on_account, on_queue,
+                                      on_error, queued, queue_timeout)
+    try:
+        return _run_generation_locked(prompt, kind, timeout, account_id,
+                                      on_progress, reference_image, reference_images,
+                                      on_acquired=on_acquired, on_account=on_account,
+                                      on_queue=on_queue, on_error=on_error,
+                                      queued=queued, queue_timeout=queue_timeout)
+    finally:
+        GEN_LOCK.release()
+
+
+def _idle_account_count(kind: str | None = None) -> int:
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    counts = store.ready_counts(busy)
+    return counts["idle_video"] if kind == "video" else counts["idle_image"]
+
+
+def _hedge_error(errors: list[BaseException]) -> BaseException:
+    """Report the failure that tells the caller the most."""
+    real = [e for e in errors if not isinstance(e, MuseCancelledError)] or errors
+    for kind in (MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError):
+        for exc in real:
+            if isinstance(exc, kind):
+                return exc
+    return real[0]
+
+
+def _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image, reference_images,
+                           on_acquired, on_account, on_queue, on_error, queued, queue_timeout):
+    """Run one video on two accounts at once; the first delivered video wins.
+
+    The caller already holds two GEN_LOCK slots; each branch releases one.
+    """
+    results: "queue.Queue[tuple[int, bool, Any]]" = queue.Queue()
+    stops = [threading.Event(), threading.Event()]
+    once = threading.Lock()
+    acquired_sent = [False]
+    best_progress = [0]
+
+    def acquired_once():
+        with once:
+            if acquired_sent[0]:
+                return
+            acquired_sent[0] = True
+        _generation_callback(on_acquired)
+
+    def progress_max(value):
+        with once:
+            if value <= best_progress[0]:
+                return
+            best_progress[0] = value
+        _generation_callback(on_progress, value)
+
+    def branch(index: int):
+        try:
+            res = _run_generation_locked(
+                prompt, kind, timeout, None, progress_max, reference_image, reference_images,
+                on_acquired=acquired_once, on_account=on_account,
+                on_queue=on_queue if index == 0 else None,
+                on_error=on_error, queued=queued if index == 0 else 0.0,
+                queue_timeout=queue_timeout if index == 0 else VIDEO_HEDGE_LEASE_TIMEOUT,
+                stop_event=stops[index])
+            results.put((index, True, res))
+        except BaseException as exc:  # noqa: BLE001 - reported to the waiting caller
+            results.put((index, False, exc))
+        finally:
+            GEN_LOCK.release()
+
+    log.warning("【并行生成】muse.ai 近 %.0f 分钟内出现过载，本次视频同时在 2 个账号上生成，先出片者为准",
+                VIDEO_HEDGE_WINDOW / 60)
+    for index in range(2):
+        threading.Thread(target=branch, args=(index,), daemon=True,
+                         name=f"muse-hedge-{index}").start()
+    errors: list[BaseException] = []
+    for _ in range(2):
+        index, ok, value = results.get()
+        if ok:
+            stops[1 - index].set()
+            log.info("【并行生成】第 %d 路先出片（账号 %s），已取消另一路", index + 1, value[1])
+            return value
+        errors.append(value)
+    raise _hedge_error(errors)
+
+
+def _run_generation_locked(prompt: str, kind: str, timeout: int,
+                    account_id: str | None = None, on_progress=None,
+                    reference_image: str | None = None,
+                    reference_images: list[str] | None = None,
+                    deadline=None, on_acquired=None, on_account=None,
+                    on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
+                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+    def cancelled() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    if queue_timeout is None:
+        queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+
+    def lease(**kwargs):
+        nonlocal queued, deadline
+        remaining = max(0.001, queue_timeout - queued) if queue_timeout else None
+        t0 = time.monotonic()
+        try:
+            return ACCOUNT_POOL.acquire(timeout=remaining, **kwargs)
+        finally:
+            waited = time.monotonic() - t0
+            queued += waited
+            # Retry account waits also use the queue budget, never the generation budget.
+            if deadline is not None:
+                deadline += waited
+            _generation_callback(on_queue, queued)
+
+    tried_ids: set[str] = set()
+    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
+    if deadline is None:
+        deadline = time.monotonic() + max(1, timeout)
+    last_exc = None
+    try:
+        if on_acquired:
+            on_acquired()
+        # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
+        # instant failovers onto fresh accounts; global 503 gets BUSY_RETRIES after a pause.
+        attempt_limit, busy_used, quota_used, attempt, first_busy = 2, 0, 0, -1, None
+        while True:
+            attempt += 1
+            busy = isinstance(last_exc, MuseServiceBusyError)
+            quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            region_hit = _is_region_error(last_exc)
+            if busy:
+                first_busy = first_busy or last_exc
+            if busy and busy_used < BUSY_RETRIES:
+                busy_used += 1
+                attempt_limit += 1
+            if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
+                quota_used += 1
+                attempt_limit += 1
+            if attempt >= attempt_limit:
+                break
+            if cancelled():
+                raise MuseCancelledError("Cancelled because parallel attempt finished first")
+            # Preserve the original failure, including a refusal at the deadline boundary.
+            # In pool mode, rotate away from a region/IP-blocked account so another clean proxy can succeed.
+            if (
+                (isinstance(last_exc, MuseModelRefusalError) and not (region_hit and not account_id))
+                or time.monotonic() >= deadline
+            ):
+                if last_exc is not None:
+                    break
+                raise MuseGenerationError("Generation time limit reached")
+            if quota_hit and deadline - time.monotonic() < 60:
+                break
+            if busy:
+                if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
+                    break
+                log.warning("Muse 媒体服务暂时不可用，%.0f 秒后第 %d 次重试", BUSY_RETRY_DELAY, attempt + 1)
+                if stop_event is not None:
+                    if stop_event.wait(BUSY_RETRY_DELAY):
+                        raise MuseCancelledError("Cancelled because parallel attempt finished first")
+                else:
+                    time.sleep(BUSY_RETRY_DELAY)
+            if attempt > 0:
+                old_acc = cur_acc
+                old_id = old_acc["id"] if old_acc else None
+                if old_id:
+                    if not busy:
+                        tried_ids.add(old_id)
+                    _release_and_reconcile_account(old_acc)
+                cur_acc = None
+                try:
+                    alt = lease(rotate=True, force_rotate=True, kind=kind,
+                                extra_exclude=None if busy else tried_ids)
+                except (MuseAuthError, MuseGenerationError) as lease_err:
+                    raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
+                cur_acc = alt
+                if not alt or (old_id and alt["id"] == old_id and not busy):
+                    break
+                if quota_hit:
+                    log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
+            _generation_callback(on_account, cur_acc["id"], attempt + 1)
+            try:
+                _bind_account_proxy(cur_acc)
+                refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
+                if refreshed:
+                    cur_acc = refreshed
+                if getattr(CFG, "transport", "auto") == "browser":
+                    engine.start()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MuseGenerationError("Preparation timed out before sending prompt")
+                refs = list(reference_images or [])
+                engine_kwargs = {}
+                if len(refs) == 1 and not reference_image:
+                    reference_image = refs[0]
+                elif len(refs) > 1:
+                    engine_kwargs["reference_images"] = refs
+                if stop_event is not None:
+                    engine_kwargs["stop_event"] = stop_event
+                res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
+                                      timeout=remaining, expires=cur_acc.get("cookies_exp"),
+                                      account_id=cur_acc["id"], on_progress=on_progress,
+                                      reference_image=reference_image, **engine_kwargs)
+                store.mark(cur_acc["id"], True, "")
+                if kind == "video":
+                    store.record_video_success(cur_acc["id"])
+                _sync_cookies(cur_acc["id"])
+                _schedule_quota_refresh(cur_acc["id"], min_interval=60.0 if kind == "video" else 180.0)
+                return res, cur_acc["id"]
+            except Exception as exc:  # noqa: BLE001 - dispatched below
+                if cancelled():
+                    raise MuseCancelledError("Cancelled because parallel attempt finished first") from exc
+                if isinstance(exc, MuseServiceBusyError):
+                    _note_overload()
+                last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
+            if on_error:
+                on_error(str(last_exc))
+        # A retry that only ran out of time says less than the outage that caused it.
+        if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
+                                                                 MuseAuthError)):
+            raise first_busy
+        raise last_exc
+    finally:
+        if cur_acc:
+            _release_and_reconcile_account(cur_acc)
+        engine.close_current_page()
+        if hasattr(engine, "stop_if_idle"):
+            engine.stop_if_idle()
+        _clear_account_proxy()
+        _trim_memory()
+
+
+def _is_region_error(exc: Exception | None) -> bool:
+    return isinstance(exc, MuseGenerationError) and "region or ip" in str(exc).lower()
+
+
+def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
+    """Book one failed attempt against its account and return the error to keep."""
+    if isinstance(exc, MuseAuthError):
+        store.mark(cur_acc["id"], False, str(exc))
+        engine.close_current_page()
+        return exc
+    if isinstance(exc, MuseProxyError):
+        store.touch_keepalive(cur_acc["id"], None, f"Proxy error: {str(exc)[:160]}")
+        engine.close_current_page()
+        return exc
+    if isinstance(exc, MuseQuotaExhaustedError):
+        if kind == "video":
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
+            log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
+                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+        else:
+            clean_err = engine._clean_model_text(str(exc), 160)
+            store.mark(cur_acc["id"], True, f"Quota limited: {clean_err}")
+        _schedule_quota_refresh(cur_acc["id"], min_interval=0.0)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if isinstance(exc, MuseGenerationError):
+        clean_err = engine._clean_model_text(str(exc), 450)
+        clean_low = clean_err.lower()
+        is_gen_timeout = (
+            "等待生成超时" in clean_err
+            or "generation timed out" in clean_low
+            or "no output media" in clean_low
+        )
+        if _is_region_error(exc):
+            if kind == "video":
+                until = store.mark_video_cooldown(cur_acc["id"], clean_err, mode="region")
+                log.warning("Region block on account %s, cooled down until %s",
+                            cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            else:
+                store.mark(cur_acc["id"], True, clean_err)
+            _record_proxy_region_strike(cur_acc)
+        elif kind == "video" and is_gen_timeout:
+            v_cnt = len(store._prune_video_ts(cur_acc))
+            if v_cnt >= store.VIDEO_TIMEOUT_HIGH_USAGE or not _overload_recent():
+                until = store.mark_video_cooldown(cur_acc["id"], clean_err, mode="timeout")
+                log.warning("【超时冷却】账号 %s 视频生成超时，已自动冷却至 %s",
+                            cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            else:
+                store.mark(cur_acc["id"], True, f"Timed out during overload: {clean_err}")
+        else:
+            clean_prefix = (
+                "Muse ",
+                "Region or IP",
+                "Prompt rejected",
+                "7-day ",
+                "24h ",
+                "Video quota",
+                "Generation timed out",
+            )
+            store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
+            if "returned text only" in clean_low:
+                _schedule_quota_refresh(cur_acc["id"], min_interval=60.0)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    engine.close_current_page()
+    return MuseGenerationError(f"Generation failed: {exc}")
+
+
+# ------------------------- 基础接口 -------------------------
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "time": int(time.time())}
+
+
+@app.get("/readyz")
+def readyz():
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    counts = store.ready_counts(busy)
+    rh = rust_bridge.health(CFG, timeout=0.3)
+    queued_image = 0
+    queued_video = 0
+    for t in store.snapshot_tasks():
+        if t.get("status") == "queued":
+            if t.get("kind") == "video":
+                queued_video += 1
+            else:
+                queued_image += 1
+    queued_tasks = queued_image + queued_video
+    idle_image = max(0, counts["idle_image"] - queued_image)
+    idle_video = max(0, counts["idle_video"] - queued_video)
+    fb = engine.browser_fallback_stats()
+    return {"status": "ready" if counts["enabled"] else "no_account",
+            "accounts": counts["enabled"],
+            "busy_accounts": len(busy),
+            "queued_tasks": queued_tasks,
+            "idle_image_accounts": idle_image,
+            "idle_video_accounts": idle_video,
+            "transport": getattr(CFG, "transport", "auto"),
+            "noise_available": NOISE_AVAILABLE,
+            "rust_worker": bool(rh),
+            "rust_active_tasks": (rh or {}).get("active_tasks", 0),
+            "warm_noise_conns": (rh or {}).get("warm_noise_conns", 0) + warm_pool_count(),
+            "browser_running": bool(engine.proc and engine.proc.poll() is None),
+            "browser_fallback_count": fb["total"],
+            "browser_fallbacks": fb}
+
+
+@app.get("/v1/models")
+def models(_=Depends(auth)):
+    return {"object": "list", "data": MODELS}
+
+
+# ------------------------- 生图 -------------------------
+def _image_response(req: ImageRequest, res: dict) -> dict:
+    item = {"revised_prompt": req.prompt, "url": media_url(res["filename"]),
+            "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"]}
+    if req.response_format == "b64_json":
+        fpath = res.get("path") or os.path.join(CFG.media_dir, res["filename"])
+        if not os.path.isfile(fpath):
+            raise HTTPException(410, "Media file expired or not found")
+        with open(fpath, "rb") as f:
+            item["b64_json"] = base64.b64encode(f.read()).decode()
+        item.pop("url", None)
+    return {"created": int(time.time()), "data": [item]}
+
+
+def _generic_upload_mime(mime: str) -> bool:
+    """multipart 上传常见的笼统类型（交给文件头识别）以及别名写法。"""
+    return mime in ("application/octet-stream", "binary/octet-stream") or mime in (
+        "image/jpg", "audio/mp3", "audio/x-wav", "audio/wave", "audio/x-m4a",
+        "audio/m4a", "audio/x-flac", "audio/x-aac", "video/x-m4v")
+
+
+def _prepare_reference_images(images: list[str]) -> list[str]:
+    """Validate and snapshot all sources before a task is accepted."""
+    prepared = []
+    total_bytes = 0
+    for index, image in enumerate(images):
+        try:
+            b64, mime = engine._normalize_image(image)
+            data = base64.b64decode(b64, validate=True)
+        except (RefImageSafetyError, MuseGenerationError, binascii.Error, ValueError) as exc:
+            raise HTTPException(400, f"images[{index}]: {exc}") from exc
+        total_bytes += len(data)
+        if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
+            raise HTTPException(
+                400, f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB limit")
+        prepared.append(f"data:{mime};base64,{b64}")
+    return prepared
+
+
+def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
+                 idempotency_key: str | None = None):
+    """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
+    if idempotency_key and len(idempotency_key) > 256:
+        raise HTTPException(400, "Idempotency-Key too long")
+    key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_hash = hashlib.sha256(json.dumps(
+        {"request": req.model_dump(by_alias=True), "references": reference_images},
+        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    with IMAGE_TASK_LOCK:
+        tasks = store.snapshot_tasks()
+        if key_hash:
+            for existing in tasks:
+                if existing.get("image_request_key") == key_hash:
+                    if existing.get("image_request_hash") != request_hash:
+                        raise HTTPException(409, "Idempotency-Key reused with different request")
+                    return JSONResponse(status_code=202, content={
+                        "id": existing["id"], "task_id": existing["id"],
+                        "object": "image.task", "status": existing["status"],
+                        "progress": existing.get("progress", 0),
+                        "created_at": existing["created_at"]})
+        # shortcut: one Chromium worker, cap admission at max_concurrency, add a broker if batches exceed pool size
+        if sum(t.get("kind") == "image" and t.get("status") in ("queued", "processing")
+               for t in tasks) >= CFG.max_concurrency:
+            raise HTTPException(429, "Image queue is full; retry later")
+        task = store.create_task("image", req.prompt)
+        tid = task["id"]
+        store.update_task(tid, api_prompt=prompt, size=req.size,
+                          response_format=req.response_format, progress=0, queue_elapsed=0.0,
+                          image_request_key=key_hash, image_request_hash=request_hash)
+
+    def worker():
+        timing = TaskTiming(store, tid)
+        def _on_acquired():
+            timing.acquired()
+            store.update_task(tid, progress=5)
+        try:
+            res, acc_id = _run_generation(
+                prompt, "image", req.timeout or CFG.image_timeout,
+                reference_images=reference_images,
+                on_progress=lambda p: store.update_task(tid, progress=p),
+                on_acquired=_on_acquired, on_account=timing.account,
+                on_queue=timing.queued, on_error=timing.error)
+            # Store only media metadata, not large base64 payloads or reference credentials.
+            store.update_task(tid, status="completed", progress=100, account=acc_id,
+                              **timing.finish(),
+                              url=media_url(res["filename"]),
+                              result={**{k: res[k] for k in ("filename", "size", "kind")},
+                                      "url": media_url(res["filename"])})
+        except Exception as exc:  # noqa: BLE001
+            store.update_task(tid, status="failed", error=str(exc),
+                              **timing.finish())
+
+    _spawn_task_thread(worker)
+    return JSONResponse(status_code=202, content={
+        "id": tid, "task_id": tid, "object": "image.task", "status": "queued",
+        "progress": 0, "created_at": task["created_at"]})
+
+
+@app.post("/v1/images/tasks")
+def create_image_task(req: ImageRequest,
+                      idempotency_key: str | None = Header(default=None), _=Depends(auth)):
+    refs = _prepare_reference_images(_image_references(req))
+    return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key)
+
+
+@app.get("/v1/images/tasks/{task_id}")
+def get_image_task(task_id: str, _=Depends(auth)):
+    task = store.get_task(task_id)
+    if not task or task.get("kind") != "image":
+        raise HTTPException(404, "Image task not found")
+    out = dict(task)
+    if out.get("status") == "completed":
+        req = ImageRequest(prompt=out["prompt"], size=out.get("size"),
+                           response_format=out.get("response_format") or "url")
+        out.update(_image_response(req, out["result"]))
+    return out
+
+
+@app.get("/v1/images/tasks/{task_id}/content")
+@app.head("/v1/images/tasks/{task_id}/content")
+def get_image_task_content(task_id: str, _=Depends(auth)):
+    task = store.get_task(task_id)
+    if not task or task.get("kind") != "image":
+        raise HTTPException(404, "Image task not found")
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    url = task.get("url") or result.get("url") or ""
+    name = os.path.basename(str(result.get("filename") or str(url).split("?", 1)[0] or ""))
+    if not name:
+        raise HTTPException(404, "Image file is not available for this task yet")
+    path = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "File not found")
+    mime = mimetypes.guess_type(path)[0] or "image/webp"
+    return FileResponse(path, media_type=mime, filename=name,
+                        headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/v1/images/generations")
+async def images_generations(req: ImageRequest, _=Depends(auth)):
+    ref_images = await asyncio.to_thread(
+        _prepare_reference_images, _image_references(req))
+
+    prompt = build_image_prompt(req, _reference_kinds(ref_images))
+    timeout = req.timeout or CFG.image_timeout
+    if req.async_:
+        return _queue_image(req, prompt, ref_images)
+    try:
+        res, _acc = await asyncio.to_thread(
+            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return _image_response(req, res)
+
+
+@app.post("/v1/images/edits")
+async def images_edits(request: Request, _=Depends(auth)):
+    """OpenAI 兼容的图生图/图像编辑接口，兼容 multipart/form-data 与 application/json。"""
+    content_type = request.headers.get("content-type", "").lower()
+    prompt = ""
+    model = "muse-image"
+    size = None
+    aspect_ratio = None
+    response_format = "url"
+    timeout = None
+    ref_image_data: list[str] = []
+    async_mode = False
+
+    if "multipart/form-data" in content_type:
+        form = await request.form(
+            max_files=MAX_REFERENCE_IMAGES, max_fields=20)
+        async_mode = form.get("async", False)
+        prompt = form.get("prompt") or ""
+        model = form.get("model") or "muse-image"
+        size = form.get("size")
+        aspect_ratio = form.get("aspect_ratio")
+        response_format = form.get("response_format") or "url"
+        timeout_val = form.get("timeout")
+        if timeout_val:
+            try:
+                timeout = int(timeout_val)
+            except ValueError:
+                pass
+        # image 可重复提交；video / audio / file 同样可重复，按字段顺序排在 image 之后
+        img_fields = [(name, value) for name in ("image", "image[]", "video", "audio", "file")
+                      for value in form.getlist(name)]
+        if len(img_fields) > MAX_REFERENCE_IMAGES:
+            raise HTTPException(400, f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed (got {len(img_fields)})")
+        total_upload_bytes = 0
+        mib = 1024 * 1024
+        for index, (name, img_field) in enumerate(img_fields):
+            if img_field and hasattr(img_field, "read"):
+                ref_mime = (getattr(img_field, "content_type", "") or "").split(";", 1)[0].strip().lower()
+                if ref_mime and ref_mime not in REFERENCE_MIME_EXT and not _generic_upload_mime(ref_mime):
+                    raise HTTPException(400, f"{name}[{index}] unsupported file type ({ref_mime})")
+                content = await img_field.read(MAX_REFERENCE_IMAGE_BYTES + 1)
+                if len(content) > MAX_REFERENCE_IMAGE_BYTES:
+                    raise HTTPException(400, f"{name}[{index}] exceeds {MAX_REFERENCE_IMAGE_BYTES // mib} MiB limit")
+                total_upload_bytes += len(content)
+                if total_upload_bytes > MAX_REFERENCE_TOTAL_BYTES:
+                    raise HTTPException(400, f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // mib} MiB limit")
+                ref_mime = ref_mime or "application/octet-stream"
+                ref_image_data.append(
+                    f"data:{ref_mime};base64,{base64.b64encode(content).decode('ascii')}")
+            elif isinstance(img_field, str) and img_field.strip():
+                ref_image_data.append(img_field.strip())
+            else:
+                raise HTTPException(400, f"{name}[{index}] is not a valid media reference")
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "Invalid JSON request body")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON request body must be an object")
+        async_mode = body.get("async", False)
+        prompt = body.get("prompt") or ""
+        model = body.get("model") or "muse-image"
+        size = body.get("size")
+        aspect_ratio = body.get("aspect_ratio")
+        response_format = body.get("response_format") or "url"
+        timeout = body.get("timeout")
+        for field in ("images", "reference_images", "image_urls", "character_images"):
+            val = body.get(field)
+            if val is not None and not isinstance(val, list):
+                raise HTTPException(400, f"{field} must be an array")
+        raw_images = _merge_ref_lists(
+            body.get("images"), body.get("reference_images"),
+            body.get("image_urls"), body.get("character_images"),
+        )
+        legacy = [body.get("reference_image"), body.get("image_url"), body.get("image")]
+        ref_image_data = _reference_list(raw_images, legacy, "images", {
+            name: body.get(name) for name in ("videos", "audios", "files")})
+
+    if not prompt:
+        prompt = "参考此图片并进行生图创作"
+
+    try:
+        req_obj = ImageRequest(
+            prompt=prompt,
+            model=model,
+            size=size,
+            aspect_ratio=aspect_ratio,
+            response_format=response_format,
+            timeout=timeout,
+            images=ref_image_data,
+            **{"async": async_mode}
+        )
+    except ValidationError as exc:
+        raise HTTPException(400, f"Invalid request parameters: {exc.errors()[0].get('msg', 'invalid')}") from exc
+    ref_image_data = await asyncio.to_thread(
+        _prepare_reference_images, ref_image_data)
+    full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
+    gen_timeout = timeout or CFG.image_timeout
+    if req_obj.async_:
+        return _queue_image(req_obj, full_prompt, ref_image_data)
+    try:
+        res, _acc = await asyncio.to_thread(
+            _run_generation, full_prompt, "image", gen_timeout,
+            reference_images=ref_image_data)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+    return _image_response(req_obj, res)
+
+
+# ------------------------- 生视频（异步任务） -------------------------
+@app.post("/v1/videos")
+@app.post("/v1/videos/generations")
+async def create_video(req: VideoRequest, _=Depends(auth)):
+    ref_images = await asyncio.to_thread(
+        _prepare_reference_images, _video_references(req))
+    kinds = _reference_kinds(ref_images)
+    if (req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
+        ref_images, kinds = videos_first(ref_images, kinds)
+
+    prompt = build_video_prompt(req, kinds)
+    timeout = req.timeout or CFG.video_timeout
+    task = store.create_task("video", req.prompt)
+    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
+
+    store.update_task(task["id"], progress=10)
+
+    def worker():
+        timing = TaskTiming(store, task["id"])
+        def _on_acquired():
+            timing.acquired()
+            store.update_task(task["id"], progress=15)
+        try:
+            def prog_cb(p):
+                store.update_task(task["id"], progress=p)
+            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
+                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
+                on_queue=timing.queued, on_error=timing.error)
+            vurl = media_url(res["filename"])
+            store.update_task(task["id"], status="completed", progress=100, account=acc_id,
+                              **timing.finish(),
+                              url=vurl,
+                              video={"url": vurl},
+                              result={"url": vurl,
+                                      "filename": res["filename"],
+                                      "bytes": res["size"], "kind": res["kind"]})
+        except Exception as exc:  # noqa: BLE001
+            store.update_task(task["id"], status="failed",
+                              **timing.finish(), error=str(exc))
+
+    _spawn_task_thread(worker)
+    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
+            "progress": 10, "created_at": task["created_at"]}
+
+
+@app.get("/v1/videos/{task_id}")
+@app.get("/v1/videos/generations/{task_id}")
+def get_video(task_id: str, _=Depends(auth)):
+    t = store.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    out = dict(t)
+    status = out.get("status")
+    if status in ("succeeded", "success", "done"):
+        out["status"] = "completed"
+    if out.get("status") == "completed":
+        out["progress"] = 100
+    elif out.get("status") == "processing":
+        # Progress reports observed milestones only; Muse exposes no percentage.
+        out["progress"] = max(out.get("progress", 0) or 0, 15)
+    vurl = out.get("url")
+    if not vurl and isinstance(out.get("result"), dict):
+        vurl = out["result"].get("url")
+    if vurl:
+        out["url"] = vurl
+        if "video" not in out:
+            out["video"] = {"url": vurl}
+    return out
+
+
+@app.get("/v1/videos/{task_id}/content")
+@app.head("/v1/videos/{task_id}/content")
+def get_video_content(task_id: str, _=Depends(auth)):
+    """OpenAI Videos 兼容取片：把任务结果作为 video/mp4 流返回。
+
+    网关（New API / One API 等）在拿不到上游直链时，会退回到
+    `GET /v1/videos/{task_id}/content`；补上这个路由后，网关即可代理成片，
+    不必再把结果地址写回它自己的 /content（那会形成 410 代理回环）。
+    """
+    t = store.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if t.get("kind") and t.get("kind") != "video":
+        raise HTTPException(404, "Task is not a video task")
+    result = t.get("result") if isinstance(t.get("result"), dict) else {}
+    url = t.get("url") or result.get("url") or ""
+    name = result.get("filename") or os.path.basename(str(url).split("?", 1)[0])
+    name = os.path.basename(str(name or ""))
+    if not name:
+        raise HTTPException(404, "Video file is not available for this task yet")
+    path = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "File not found")
+    return FileResponse(path, media_type="video/mp4", filename=name,
+                        headers={"Cache-Control": "private, no-store"})
+
+
+# ------------------------- 对话（OpenAI 兼容） -------------------------
+def _sse(obj: dict) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+def _chat_chunk(cid: str, created: int, model: str, delta: dict,
+                finish: str | None = None) -> dict:
+    return {"id": cid, "object": "chat.completion.chunk", "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+def _want_usage(stream_options) -> bool:
+    """下游（LangChain、部分 SDK / 智能体框架）会带
+    `stream_options.include_usage=true`，要求在 [DONE] 之前补一个
+    `choices: []` + `usage` 的分片。不发的话少数框架会一直等 usage 而卡住。"""
+    if isinstance(stream_options, dict):
+        return bool(stream_options.get("include_usage"))
+    return False
+
+
+_CJK_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def estimate_tokens(text: str | None) -> int:
+    """粗估 token：CJK 字符每字 1 个，其余每 4 个字符 1 个（向上取整）。不是真实计量。"""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHARS.findall(text))
+    return cjk + -(-(len(text) - cjk) // 4)
+
+
+def _chat_usage(prompt: str, completion: str) -> dict:
+    """MUSE2API_ESTIMATE_USAGE=1 时返回估算用量，否则保持原来的全 0。"""
+    if not CFG.estimate_usage:
+        return dict(_ZERO_USAGE)
+    p, c = estimate_tokens(prompt), estimate_tokens(completion)
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
+def _usage_headers(headers: dict | None = None) -> dict:
+    out = dict(headers or {})
+    if CFG.estimate_usage:
+        out["X-Muse2api-Usage"] = "estimated"
+    return out
+
+
+def _pace_text(text: str, chunk_size: int = 2, delay: float = 0.012):
+    """把大块文本平滑切分为仿原生 LLM 打字机的微流式 Token。
+    若传入文本本身微小（<= 3 字），直接秒级放行，零延迟；
+    若传入文本是大块（如 DOM 批量刷新），按每 chunk_size 字间隔 delay 平滑输出。
+    """
+    if not text:
+        return
+    if len(text) <= 3 or delay <= 0:
+        yield text
+        return
+    for i in range(0, len(text), chunk_size):
+        yield text[i:i + chunk_size]
+        if i + chunk_size < len(text):
+            time.sleep(delay)
+
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
+
+
+def _pick_chat_account(preferred_id: str | None = None) -> dict | None:
+    """Pick an idle account for chat endpoints so chat never queues behind a busy video account."""
+    busy = ACCOUNT_POOL.busy_snapshot()
+    if preferred_id and preferred_id not in busy:
+        acc = store.pick_account(
+            preferred_id=preferred_id, rotate=False, exclude_ids=busy or None, record_use=False
+        )
+        if acc and acc.get("id") == preferred_id:
+            return acc
+    if busy:
+        acc = store.pick_account(rotate=True, exclude_ids=busy, record_use=False)
+        if acc:
+            return acc
+    return store.pick_account(rotate=True, record_use=False)
+
+
+def _reasoning_enabled(req) -> bool:
+    if not getattr(CFG, "stream_reasoning", True):
+        return False
+    effort = getattr(req, "reasoning_effort", None)
+    if not effort and isinstance(getattr(req, "reasoning", None), dict):
+        effort = req.reasoning.get("effort")
+    if isinstance(effort, str) and effort.strip().lower() in ("none", "minimal", "off"):
+        return False
+    return True
+
+
+def _tool_protocol_enabled(request: Request | None) -> bool:
+    if request is not None:
+        raw = (request.headers.get("x-muse2api-tool-protocol") or "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+    return bool(CFG.tool_protocol)
+
+
+def _extract_session_key(request: Request | None, req: Any = None) -> str | None:
+    if request is not None:
+        for hdr in ("x-session-id", "x-conversation-id", "x-thread-id"):
+            val = (request.headers.get(hdr) or "").strip()
+            if val:
+                return val[:128]
+    meta = getattr(req, "metadata", None)
+    if isinstance(meta, dict):
+        for key in ("session_id", "conversation_id", "thread_id"):
+            val = str(meta.get(key) or "").strip()
+            if val:
+                return val[:128]
+    return None
+
+
+def _schedule_session_delete(account_id: str | None, session_id: str | None) -> None:
+    if not account_id or not session_id:
+        return
+    if not getattr(CFG, "auto_delete_threads", True) or getattr(CFG, "keep_threads", False):
+        return
+    acc = store.get_account(account_id)
+    if not acc or not acc.get("cookies"):
+        return
+    cookies = dict(acc["cookies"])
+    expires = dict(acc.get("cookies_exp") or {})
+
+    def _run():
+        try:
+            engine.delete_chat_session(cookies, session_id, expires=expires, account_id=account_id)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _schedule_deleted_entries(entries: list[ThreadEntry]) -> None:
+    for entry in entries:
+        _schedule_session_delete(entry.account_id, entry.session_id)
+
+
+def _open_chat_stream(
+    cookies: dict,
+    prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    *,
+    reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
+    emit_events: bool = False,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+    full_prompt: str | None = None,
+):
+    kw: dict[str, Any] = {"account_id": account_id}
+    if has_ref_arg:
+        kw["reference_images"] = reference_images
+    extra: dict[str, Any] = {}
+    if attachments:
+        extra["attachments"] = attachments
+    if emit_events:
+        extra["emit_events"] = True
+    if session_id:
+        extra["session_id"] = session_id
+    if baseline_seq:
+        extra["baseline_seq"] = baseline_seq
+    if turn_meta is not None:
+        extra["turn_meta"] = turn_meta
+    if full_prompt and full_prompt != prompt:
+        extra["full_prompt"] = full_prompt
+    if extra:
+        try:
+            return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **extra)
+        except TypeError:
+            # Fallback for test mocks with narrower signatures: keep only accepted kwargs.
+            import inspect
+            target_fn = getattr(safe_chat_stream, "side_effect", None)
+            if not callable(target_fn):
+                target_fn = safe_chat_stream
+            try:
+                params = inspect.signature(target_fn).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    filtered = extra
+                else:
+                    filtered = {k: v for k, v in extra.items() if k in params}
+            except (TypeError, ValueError):
+                filtered = {}
+            if filtered:
+                try:
+                    return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **filtered)
+                except TypeError:
+                    pass
+    return safe_chat_stream(cookies, prompt, expires, timeout, **kw)
+
+
+def _iter_chat_stream_events(
+    cookies: dict,
+    prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    reference_images: list[str] | None = None,
+    *,
+    attachments: list[dict] | None = None,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+    full_prompt: str | None = None,
+):
+    """Yield normalized (kind, text) events from safe_chat_stream(emit_events=True)."""
+    gen = _open_chat_stream(
+        cookies,
+        prompt,
+        expires,
+        timeout,
+        account_id,
+        reference_images=reference_images,
+        attachments=attachments,
+        emit_events=True,
+        session_id=session_id,
+        baseline_seq=baseline_seq,
+        turn_meta=turn_meta,
+        has_ref_arg=has_ref_arg,
+        full_prompt=full_prompt,
+    )
+    for item in gen:
+        if isinstance(item, tuple) and len(item) == 2:
+            yield item[0], item[1]
+        elif isinstance(item, str) and item:
+            yield "text", item
+
+
+def _prepare_thread_context(
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+) -> tuple[ThreadEntry | None, bool, dict | None]:
+    if not getattr(CFG, "thread_cache_enabled", True) or not messages:
+        return None, False, None
+    hit, is_resync, expired = THREAD_CACHE.find(
+        messages, header_key, session_key=session_key, mark_in_flight=True,
+    )
+    if expired:
+        _schedule_deleted_entries(expired)
+    return hit, is_resync, {"session_id": None, "seq": 0}
+
+
+def _finalize_thread_session(
+    acc_id: str,
+    turn_meta: dict | None,
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+    *,
+    assistant_reply: str | None = None,
+    cached_session_id: str | None = None,
+    tool_nonce: str | None = None,
+) -> None:
+    if cached_session_id:
+        THREAD_CACHE.release(cached_session_id)
+    if not turn_meta:
+        return
+    used_sid = turn_meta.get("session_id")
+    if not used_sid:
+        return
+    actual_acc_id = str(turn_meta.get("account_id") or acc_id)
+    used_seq = int(turn_meta.get("seq") or 0)
+    if getattr(CFG, "thread_cache_enabled", True) and messages:
+        cache_msgs = list(messages)
+        if assistant_reply:
+            cache_msgs.append({"role": "assistant", "content": assistant_reply})
+        evicted = THREAD_CACHE.remember(
+            used_sid,
+            actual_acc_id,
+            cache_msgs,
+            header_key,
+            baseline_seq=used_seq,
+            session_key=session_key,
+            tool_nonce=tool_nonce,
+        )
+        if evicted:
+            _schedule_deleted_entries([e for e in evicted if e.session_id != used_sid])
+    else:
+        _schedule_session_delete(actual_acc_id, used_sid)
+
+
+def _stream_events_with_session_retry(
+    cookies: dict,
+    send_prompt: str,
+    full_prompt: str,
+    expires: dict | None,
+    timeout: int,
+    acc_id: str,
+    *,
+    reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
+    cached_session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+):
+    yielded = False
+    try:
+        for ev in _iter_chat_stream_events(
+            cookies,
+            send_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            attachments=attachments,
+            session_id=cached_session_id,
+            baseline_seq=baseline_seq,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
+        ):
+            yielded = True
+            yield ev
+        return
+    except MuseAuthError:
+        if cached_session_id:
+            THREAD_CACHE.release(cached_session_id)
+        raise
+    except Exception:
+        if yielded or not cached_session_id:
+            if cached_session_id:
+                THREAD_CACHE.release(cached_session_id)
+            raise
+        THREAD_CACHE.remove(cached_session_id)
+        if turn_meta is not None:
+            turn_meta["session_id"] = None
+            turn_meta["seq"] = 0
+        for ev in _iter_chat_stream_events(
+            cookies,
+            full_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            attachments=attachments,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
+        ):
+            yield ev
+
+
+def _collect_chat_with_reasoning(
+    cookies: dict,
+    send_prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    reference_images: list[str] | None = None,
+    *,
+    attachments: list[dict] | None = None,
+    full_prompt: str | None = None,
+    cached_session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+    request: Request | None = None,
+    collect_media: list[dict] | None = None,
+) -> tuple[str, str]:
+    text_parts: list[str] = []
+    reason_parts: list[str] = []
+    for kind, chunk in _stream_events_with_session_retry(
+        cookies,
+        send_prompt,
+        full_prompt or send_prompt,
+        expires,
+        timeout,
+        account_id or "",
+        reference_images=reference_images,
+        attachments=attachments,
+        cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq,
+        turn_meta=turn_meta,
+        has_ref_arg=has_ref_arg,
+    ):
+        if kind == "reasoning":
+            reason_parts.append(chunk)
+        elif kind == "media" and isinstance(chunk, dict):
+            if collect_media is not None:
+                collect_media.append(chunk)
+            else:
+                md = _format_chat_media_markdown(chunk, request=request)
+                if md:
+                    text_parts.append(md)
+        else:
+            text_parts.append(chunk)
+    return "".join(text_parts), "".join(reason_parts)
+
+
+def _run_structured_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                         timeout: int, acc_id: str, spec: dict,
+                         reference_images: list[str] | None = None,
+                         attachments: list[dict] | None = None,
+                         full_prompt: str | None = None,
+                         cached_session_id: str | None = None,
+                         baseline_seq: int = 0,
+                         turn_meta: dict | None = None) -> str:
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta,
+    )
+    ok, normalized, errs = extract_and_validate_json(raw, spec)
+    if ok and normalized is not None:
+        return normalized
+    for attempt in (1, 2):
+        repair_prompt = build_repair_prompt(errs, attempt, max_attempts=2)
+        sid = meta.get("session_id")
+        bseq = int(meta.get("seq") or 0)
+        raw, _ = _collect_chat_with_reasoning(
+            cookies, repair_prompt, expires, timeout, acc_id,
+            reference_images=None, cached_session_id=sid,
+            baseline_seq=bseq, turn_meta=meta,
+        )
+        ok, normalized, errs = extract_and_validate_json(raw, spec)
+        if ok and normalized is not None:
+            return normalized
+    raise MuseGenerationError("Structured output validation failed: " + "; ".join(errs[:3]))
+
+
+def _run_upgraded_tool_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                            timeout: int, acc_id: str, tools: list | None,
+                            tool_choice: Any = None,
+                            parallel_tool_calls: bool | None = True,
+                            reference_images: list[str] | None = None,
+                            attachments: list[dict] | None = None,
+                            full_prompt: str | None = None,
+                            cached_session_id: str | None = None,
+                            baseline_seq: int = 0,
+                            turn_meta: dict | None = None,
+                            has_ref_arg: bool = True,
+                            request: Request | None = None,
+                            expected_nonce: str | None = None) -> tuple[list[dict] | None, str]:
+    allowed = tool_names_from_tools(tools)
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    media_items: list[dict] = []
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta, has_ref_arg=has_ref_arg,
+        request=request, collect_media=media_items,
+    )
+    media_suffix = "".join(_format_chat_media_markdown(m, request=request) for m in media_items)
+    parse_errs: list[str] = []
+    calls, text, malformed = parse_upgraded_tool_response(
+        raw, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+        expected_nonce=expected_nonce, tools=tools, errors_out=parse_errs,
+    )
+    if not malformed:
+        if not calls and media_suffix:
+            text = _SANDBOX_MD_LINK_RE.sub("", text or "").rstrip() + media_suffix
+        return calls, text
+    mode, forced_name = normalize_tool_choice(tool_choice)
+    nonce_hint = f',"_nonce":{json.dumps(expected_nonce)}' if expected_nonce else ""
+    if mode == "named" and forced_name:
+        err_msg = f'Output must be a single valid JSON object: {{"mode":"op"{nonce_hint},"ops":[{{"name":{json.dumps(forced_name)},"args":{{...}}}}]}}'
+    elif mode == "required":
+        err_msg = f'Output must be a single valid JSON object with "mode":"op" and at least one item in "ops": {{"mode":"op"{nonce_hint},"ops":[{{"name":"<operation_name>","args":{{...}}}}]}}'
+    else:
+        err_msg = f'Output must be a single valid JSON object matching {{"mode":"op"{nonce_hint},"ops":[{{"name":"<operation_name>","args":{{...}}}}]}} or {{"mode":"reply","text":"<answer>"}}'
+    repair_errs = parse_errs[:4] + [err_msg] if parse_errs else [err_msg]
+    repair_prompt = build_repair_prompt(repair_errs, 1, max_attempts=1)
+    sid = meta.get("session_id")
+    bseq = int(meta.get("seq") or 0)
+    media_items2: list[dict] = []
+    raw2, _ = _collect_chat_with_reasoning(
+        cookies, repair_prompt, expires, timeout, acc_id,
+        reference_images=None, cached_session_id=sid,
+        baseline_seq=bseq, turn_meta=meta, has_ref_arg=has_ref_arg,
+        request=request, collect_media=media_items2,
+    )
+    if media_items2:
+        media_suffix += "".join(_format_chat_media_markdown(m, request=request) for m in media_items2)
+    calls2, text2, malformed2 = parse_upgraded_tool_response(
+        raw2, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+        expected_nonce=expected_nonce, tools=tools,
+    )
+    if not malformed2:
+        if not calls2 and media_suffix:
+            text2 = _SANDBOX_MD_LINK_RE.sub("", text2 or "").rstrip() + media_suffix
+        return calls2, text2
+    # Never leak raw malformed JSON envelope to the client.
+    return None, media_suffix.strip()
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(req: ChatRequest, response: Response = None,
+                           request: Request = None, _=Depends(auth)):
+    """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
+
+    说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
+    都会落到同一个网页助手（自称 Koda，底层是 Muse 系列语言模型）。所以
+    `model` 字段只用于兼容下游，不影响路由结果。
+
+    请求带 `tools` 时，会注入【工具调用协议】并把模型输出的 JSON 解析回
+    `tool_calls`（muse.ai 没有原生 function calling，这层属于协议适配）。
+
+    对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
+    """
+    struct_spec = normalize_response_format(req.response_format)
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools and not struct_spec
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+    prompt = build_chat_prompt(req.messages, op_protocol=use_upgraded_tools) or (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "messages is empty")
+
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    has_tool_note = bool((not struct_note) and use_upgraded_tools and tool_names_from_tools(req.tools))
+
+    # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
+    refs = chat_images(req.messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(req.messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
+
+    model = resolve_model(req.model, default="muse-spark")
+    timeout = int(req.timeout or CFG.chat_timeout)
+    session_key = _extract_session_key(request, req)
+    header_key = f"chat:{model}:tp={int(has_tool_note)}:st={int(bool(struct_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(req.messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
+    if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
+        raise HTTPException(400, "No available accounts, import cookies first")
+
+    tool_note = ""
+    tool_nonce: str | None = None
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+    elif use_upgraded_tools:
+        # Reuse the cached session nonce so multi-turn Muse threads stay consistent.
+        tool_nonce = (hit.tool_nonce if hit and hit.tool_nonce else generate_tool_nonce())
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice, req.parallel_tool_calls, nonce=tool_nonce)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
+
+    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    acc_id = acc["id"]
+    cookies = acc["cookies"]
+    expires = acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(req.messages, resync=True, op_protocol=use_upgraded_tools)
+            if is_resync
+            else build_chat_prompt(req.messages[hit.messages_count:], update=True, op_protocol=use_upgraded_tools)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            suffix = struct_note or tool_note
+            send_prompt = delta_prompt + ("\n\n" + suffix if suffix else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
+
+    def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
+        """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
+        head = [{"index": i, "id": c["id"], "type": "function",
+                 "function": {"name": c["function"]["name"], "arguments": ""}}
+                for i, c in enumerate(calls)]
+        body = [{"index": i, "function": {"arguments": c["function"]["arguments"]}}
+                for i, c in enumerate(calls)]
+        return [head, body]
+
+    want_reasoning = _reasoning_enabled(req)
+
+    if req.stream:
+        def sync_stream():
+            try:
+                # 握手建立瞬间立即发送 role: assistant 首包，让下游客户端秒级捕获光标
+                yield _sse(_chat_chunk(cid, created, model, {"role": "assistant"}))
+
+                raw_out: list[str] = []
+
+                def _text_only_tee():
+                    for kind, piece in _stream_events_with_session_retry(
+                        cookies, send_prompt, prompt, expires, timeout, acc_id,
+                        reference_images=images,
+                        attachments=attachments,
+                        cached_session_id=cached_sid,
+                        baseline_seq=cached_seq,
+                        turn_meta=turn_meta,
+                    ):
+                        if kind == "reasoning":
+                            if want_reasoning and piece:
+                                yield ("reasoning", piece)
+                            continue
+                        if kind == "media" and isinstance(piece, dict):
+                            md = _format_chat_media_markdown(piece, request=request)
+                            if md:
+                                raw_out.append(md)
+                                yield ("text", md)
+                            continue
+                        raw_out.append(piece)
+                        yield ("text", piece)
+                if struct_spec:
+                    validated = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    raw_out.append(validated)
+                    for piece in _pace_text(validated):
+                        yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                    yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, req.parallel_tool_calls,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                        request=request, expected_nonce=tool_nonce,
+                    )
+                    if calls:
+                        raw_out.append(json.dumps(calls, ensure_ascii=False))
+                        if rest:
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        for piece in tool_call_deltas(calls):
+                            yield _sse(_chat_chunk(cid, created, model, {"tool_calls": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="tool_calls"))
+                    else:
+                        if rest:
+                            raw_out.append(rest)
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif not tool_note:
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                        else:
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                    yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                else:
+                    buf, mode = "", None
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                            continue
+                        if mode == "text":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            continue
+                        buf += chunk
+                        if mode is None:
+                            head = buf.lstrip()
+                            if len(head) >= 2:
+                                if head[0] in "{[" or head.startswith("```"):
+                                    mode = "maybe_tool"
+                                else:
+                                    mode = "text"
+                                    for piece in _pace_text(buf):
+                                        yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                                    buf = ""
+                    if mode == "text":
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                    else:
+                        calls, rest = parse_tool_calls(buf)
+                        if calls:
+                            if rest:
+                                for piece in _pace_text(rest):
+                                    yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            for piece in tool_call_deltas(calls):
+                                yield _sse(_chat_chunk(cid, created, model, {"tool_calls": piece}))
+                            yield _sse(_chat_chunk(cid, created, model, {}, finish="tool_calls"))
+                        else:
+                            if buf:
+                                for piece in _pace_text(buf):
+                                    yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                            yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                if _want_usage(req.stream_options):
+                    yield _sse({"id": cid, "object": "chat.completion.chunk",
+                                "created": created, "model": model,
+                                "choices": [],
+                                "usage": _chat_usage(prompt, "".join(raw_out))})
+                _finalize_thread_session(
+                    acc_id, turn_meta, req.messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                    tool_nonce=tool_nonce,
+                )
+                yield "data: [DONE]\n\n"
+            except MuseAuthError as exc:
+                yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
+            except MuseGenerationError as exc:
+                try:
+                    engine.reset_thread()
+                except Exception:
+                    pass
+                yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
+            except Exception as exc:
+                yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
+        return StreamingResponse(sync_stream(), media_type="text/event-stream",
+                                 headers=_usage_headers(_SSE_HEADERS))
+
+    def run():
+        if struct_spec:
+            return _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            ), ""
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, req.parallel_tool_calls,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+                request=request, expected_nonce=tool_nonce,
+            ), ""
+        return _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+            request=request,
+        )
+
+    try:
+        result, reasoning_text = await asyncio.to_thread(run)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
+
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, req.messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+        tool_nonce=tool_nonce,
+    )
+    if response is not None:
+        response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        usage = _chat_usage(prompt, rest or json.dumps(calls or [], ensure_ascii=False))
+        if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            return {"id": cid, "object": "chat.completion", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
+                    "usage": usage}
+        return {"id": cid, "object": "chat.completion", "created": created,
+                "model": model,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": rest}}],
+                "usage": usage}
+    text = result
+    usage = _chat_usage(prompt, text)
+    if tool_note:
+        calls, rest = parse_tool_calls(text)
+        if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            if want_reasoning and reasoning_text:
+                msg_obj["reasoning_content"] = reasoning_text
+            return {"id": cid, "object": "chat.completion", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
+                    "usage": usage}
+    msg_obj = {"role": "assistant", "content": text}
+    if want_reasoning and reasoning_text:
+        msg_obj["reasoning_content"] = reasoning_text
+    return {"id": cid, "object": "chat.completion", "created": created,
+            "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": msg_obj}],
+            "usage": usage}
+
+
+def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
+    """把 Responses API 的 instructions / input 归一成 messages。"""
+    msgs: list[ChatMessage] = []
+    if req.instructions:
+        msgs.append(ChatMessage(role="system", content=req.instructions))
+    inp = req.input
+    if isinstance(inp, str):
+        msgs.append(ChatMessage(role="user", content=inp))
+        return msgs
+    if isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                msgs.append(ChatMessage(role="user", content=item))
+                continue
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if item.get("role"):                      # message 形态
+                msgs.append(ChatMessage(role=item["role"],
+                                        content=item.get("content")))
+            elif itype == "input_text":
+                msgs.append(ChatMessage(role="user", content=item.get("text")))
+            elif itype in ("input_image", "input_file", "input_audio", "input_video"):
+                msgs.append(ChatMessage(role="user", content=[item]))
+            elif itype == "function_call_output":
+                msgs.append(ChatMessage(
+                    role="tool",
+                    tool_call_id=str(item.get("call_id") or ""),
+                    content=str(item.get("output") or ""),
+                ))
+            elif itype == "function_call":
+                raw_args = item.get("arguments")
+                if not isinstance(raw_args, str):
+                    raw_args = json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+                msgs.append(ChatMessage(
+                    role="assistant",
+                    tool_calls=[{
+                        "id": str(item.get("call_id") or item.get("id") or ""),
+                        "type": "function",
+                        "function": {
+                            "name": str(item.get("name") or ""),
+                            "arguments": raw_args,
+                        },
+                    }],
+                ))
+    return msgs
+
+
+def _sse_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/v1/responses")
+async def responses_api(req: ResponsesRequest, response: Response = None,
+                        request: Request = None, _=Depends(auth)):
+    """OpenAI Responses API (used by Codex CLI), supporting text, media, structured JSON, and function tools."""
+    messages = _responses_messages(req)
+    use_upgraded_tools = _tool_protocol_enabled(request)
+    prompt = build_chat_prompt(messages, op_protocol=use_upgraded_tools)
+    if not prompt:
+        raise HTTPException(400, "input is empty")
+
+    struct_spec = normalize_response_format(text_config=req.text)
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    resp_tools = [
+        t for t in (req.tools or ())
+        if isinstance(t, dict)
+        and t.get("type") in (None, "", "function")
+        and (t.get("name") or isinstance(t.get("function"), dict))
+    ]
+    has_resp_tool_note = bool((not struct_note) and resp_tools)
+
+    # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
+    refs = chat_images(messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
+
+    model = resolve_model(req.model, default="muse-spark")
+    timeout = int(req.timeout or CFG.chat_timeout)
+    session_key = _extract_session_key(request, req)
+    header_key = f"responses:{model}:tp={int(has_resp_tool_note)}:st={int(bool(struct_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
+    if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
+        raise HTTPException(400, "No available accounts, import cookies first")
+
+    tool_nonce: str | None = None
+    tool_note = ""
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+    elif resp_tools:
+        if use_upgraded_tools:
+            tool_nonce = (hit.tool_nonce if hit and hit.tool_nonce else generate_tool_nonce())
+            tool_note = build_upgraded_tools_prompt(
+                resp_tools, tool_choice=req.tool_choice,
+                parallel_tool_calls=req.parallel_tool_calls,
+                nonce=tool_nonce,
+            )
+        else:
+            tool_note = build_tools_prompt(resp_tools)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
+
+    rid = "resp_" + uuid.uuid4().hex[:24]
+    mid = "msg_" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(messages, resync=True, op_protocol=use_upgraded_tools)
+            if is_resync
+            else build_chat_prompt(messages[hit.messages_count:], update=True, op_protocol=use_upgraded_tools)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            suffix = struct_note or tool_note
+            send_prompt = delta_prompt + ("\n\n" + suffix if suffix else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
+
+    def _to_response_call_items(calls: list[dict]) -> list[dict]:
+        items = []
+        for c in calls:
+            fn = c.get("function") or {}
+            items.append({
+                "type": "function_call",
+                "id": "fc_" + uuid.uuid4().hex[:20],
+                "call_id": c["id"],
+                "name": fn.get("name") or "",
+                "arguments": fn.get("arguments") or "{}",
+                "status": "completed",
+            })
+        return items
+
+    def envelope(status: str, text: str = "", call_items: list[dict] | None = None) -> dict:
+        done = status == "completed"
+        usage_src = text + (json.dumps(call_items, ensure_ascii=False) if call_items else "")
+        u = _chat_usage(prompt, usage_src) if done else _ZERO_USAGE
+        out_items: list[dict] = []
+        if text or not call_items:
+            out_items.append({
+                "type": "message", "id": mid, "role": "assistant",
+                "status": "completed" if done else "in_progress",
+                "content": ([{"type": "output_text", "text": text,
+                              "annotations": []}] if text else []),
+            })
+        if call_items:
+            out_items.extend(call_items)
+        return {"id": rid, "object": "response", "created_at": created,
+                "status": status, "model": model,
+                "output": out_items,
+                "usage": {"input_tokens": u["prompt_tokens"],
+                          "output_tokens": u["completion_tokens"],
+                          "total_tokens": u["total_tokens"]}}
+
+    if req.stream:
+        def sync_stream():
+            try:
+                yield _sse_event("response.created", {
+                    "type": "response.created",
+                    "response": envelope("in_progress")})
+
+                def _emit_message(text_val: str, out_idx: int):
+                    yield _sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": out_idx,
+                        "item": {"id": mid, "type": "message", "role": "assistant",
+                                 "status": "in_progress", "content": []}})
+                    yield _sse_event("response.content_part.added", {
+                        "type": "response.content_part.added", "item_id": mid,
+                        "output_index": out_idx, "content_index": 0,
+                        "part": {"type": "output_text", "text": "",
+                                 "annotations": []}})
+                    if text_val:
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": out_idx, "content_index": 0, "delta": text_val})
+                    yield _sse_event("response.output_text.done", {
+                        "type": "response.output_text.done", "item_id": mid,
+                        "output_index": out_idx, "content_index": 0, "text": text_val})
+                    yield _sse_event("response.content_part.done", {
+                        "type": "response.content_part.done", "item_id": mid,
+                        "output_index": out_idx, "content_index": 0,
+                        "part": {"type": "output_text", "text": text_val,
+                                 "annotations": []}})
+                    yield _sse_event("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": out_idx,
+                        "item": {"id": mid, "type": "message", "role": "assistant",
+                                 "status": "completed",
+                                 "content": [{"type": "output_text", "text": text_val,
+                                              "annotations": []}]}})
+
+                def _emit_calls(call_items: list[dict], start_idx: int):
+                    for offset, ci in enumerate(call_items):
+                        idx = start_idx + offset
+                        yield _sse_event("response.output_item.added", {
+                            "type": "response.output_item.added", "output_index": idx,
+                            "item": {**ci, "arguments": "", "status": "in_progress"}})
+                        if ci["arguments"]:
+                            yield _sse_event("response.function_call_arguments.delta", {
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": ci["id"], "output_index": idx,
+                                "delta": ci["arguments"]})
+                        yield _sse_event("response.function_call_arguments.done", {
+                            "type": "response.function_call_arguments.done",
+                            "item_id": ci["id"], "output_index": idx,
+                            "arguments": ci["arguments"]})
+                        yield _sse_event("response.output_item.done", {
+                            "type": "response.output_item.done", "output_index": idx,
+                            "item": ci})
+
+                if tool_note:
+                    if use_upgraded_tools:
+                        calls, rest = _run_upgraded_tool_turn(
+                            cookies, send_prompt, expires, timeout, acc_id,
+                            resp_tools, req.tool_choice, req.parallel_tool_calls,
+                            reference_images=images, attachments=attachments,
+                            full_prompt=prompt, cached_session_id=cached_sid,
+                            baseline_seq=cached_seq, turn_meta=turn_meta,
+                            request=request, expected_nonce=tool_nonce,
+                        )
+                    else:
+                        raw_txt, _ = _collect_chat_with_reasoning(
+                            cookies, send_prompt, expires, timeout, acc_id, images,
+                            attachments=attachments,
+                            full_prompt=prompt, cached_session_id=cached_sid,
+                            baseline_seq=cached_seq, turn_meta=turn_meta,
+                            request=request,
+                        )
+                        calls, rest = parse_tool_calls(raw_txt)
+                    call_items = _to_response_call_items(calls) if calls else []
+                    out_idx = 0
+                    if rest or not call_items:
+                        yield from _emit_message(rest or "", out_idx)
+                        out_idx += 1
+                    if call_items:
+                        yield from _emit_calls(call_items, out_idx)
+                    reply_for_cache = json.dumps(calls, ensure_ascii=False) if calls else (rest or "")
+                    _finalize_thread_session(
+                        acc_id, turn_meta, messages, header_key, session_key,
+                        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+                        tool_nonce=tool_nonce,
+                    )
+                    yield _sse_event("response.completed", {
+                        "type": "response.completed",
+                        "response": envelope("completed", rest or "", call_items=call_items)})
+                    return
+
+                yield _sse_event("response.output_item.added", {
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": mid, "type": "message", "role": "assistant",
+                             "status": "in_progress", "content": []}})
+                yield _sse_event("response.content_part.added", {
+                    "type": "response.content_part.added", "item_id": mid,
+                    "output_index": 0, "content_index": 0,
+                    "part": {"type": "output_text", "text": "",
+                             "annotations": []}})
+                full = ""
+                if struct_spec:
+                    full = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    yield _sse_event("response.output_text.delta", {
+                        "type": "response.output_text.delta", "item_id": mid,
+                        "output_index": 0, "content_index": 0, "delta": full})
+                else:
+                    want_reasoning = _reasoning_enabled(req)
+                    for kind, chunk in _stream_events_with_session_retry(
+                            cookies, send_prompt, prompt, expires, timeout, acc_id,
+                            reference_images=images,
+                            attachments=attachments,
+                            cached_session_id=cached_sid,
+                            baseline_seq=cached_seq,
+                            turn_meta=turn_meta):
+                        if kind == "reasoning":
+                            if want_reasoning and chunk:
+                                yield _sse_event("response.reasoning_summary_text.delta", {
+                                    "type": "response.reasoning_summary_text.delta", "item_id": mid,
+                                    "output_index": 0, "summary_index": 0, "delta": chunk})
+                            continue
+                        if kind == "media" and isinstance(chunk, dict):
+                            chunk = _format_chat_media_markdown(chunk, request=request)
+                            if not chunk:
+                                continue
+                        full += chunk
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": chunk})
+                yield _sse_event("response.output_text.done", {
+                    "type": "response.output_text.done", "item_id": mid,
+                    "output_index": 0, "content_index": 0, "text": full})
+                yield _sse_event("response.output_item.done", {
+                    "type": "response.output_item.done", "output_index": 0,
+                    "item": {"id": mid, "type": "message", "role": "assistant",
+                             "status": "completed",
+                             "content": [{"type": "output_text", "text": full,
+                                          "annotations": []}]}})
+                _finalize_thread_session(
+                    acc_id, turn_meta, messages, header_key, session_key,
+                    assistant_reply=full, cached_session_id=cached_sid,
+                    tool_nonce=tool_nonce,
+                )
+                yield _sse_event("response.completed", {
+                    "type": "response.completed",
+                    "response": envelope("completed", full)})
+            except Exception as exc:  # noqa: BLE001
+                log.warning("responses 流式失败: %s", exc)
+                yield _sse_event("response.failed", {
+                    "type": "response.failed",
+                    "response": envelope("failed")})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
+        return StreamingResponse(sync_stream(), media_type="text/event-stream",
+                                 headers=_usage_headers(_SSE_HEADERS))
+
+    def run() -> tuple[list[dict] | None, str]:
+        if struct_spec:
+            return None, _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            )
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                resp_tools, req.tool_choice, req.parallel_tool_calls,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+                request=request, expected_nonce=tool_nonce,
+            )
+        text, _ = _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+            request=request,
+        )
+        if tool_note:
+            return parse_tool_calls(text)
+        return None, text
+
+    try:
+        calls, text = await asyncio.to_thread(run)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
+
+    call_items = _to_response_call_items(calls) if calls else []
+    reply_for_cache = json.dumps(calls, ensure_ascii=False) if calls else text
+    _finalize_thread_session(
+        acc_id, turn_meta, messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+        tool_nonce=tool_nonce,
+    )
+    if response is not None:
+        response.headers.update(_usage_headers())
+    return envelope("completed", text, call_items=call_items)
+
+
+@app.post("/v1/responses/compact")
+async def responses_compact(req: ResponsesRequest, response: Response = None,
+                            request: Request = None, _=Depends(auth)):
+    """Compact a long Codex CLI conversation into a concise summary response."""
+    messages = _responses_messages(req)
+    history = build_chat_prompt(messages, op_protocol=False)
+    if not history:
+        raise HTTPException(400, "input is empty")
+    compact_prompt = (
+        "Summarize the conversation above into a concise, lossless handoff brief for continuing the task. "
+        "Preserve exact file paths, symbol names, decisions, errors, and next steps. Omit repetitive tool output.\n\n"
+        + history
+    )
+    acc = _pick_chat_account()
+    if not acc:
+        raise HTTPException(400, "No available accounts, import cookies first")
+    model = resolve_model(req.model, default="muse-spark")
+    timeout = int(req.timeout or CFG.chat_timeout)
+    turn_meta = {"session_id": None, "seq": 0}
+    try:
+        summary, _ = await asyncio.to_thread(
+            _collect_chat_with_reasoning,
+            acc["cookies"], compact_prompt, acc.get("cookies_exp"), timeout, acc["id"],
+            turn_meta=turn_meta, request=request,
+        )
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        used_sid = turn_meta.get("session_id")
+        if used_sid:
+            _schedule_session_delete(str(turn_meta.get("account_id") or acc["id"]), used_sid)
+    rid = "resp_" + uuid.uuid4().hex[:24]
+    mid = "msg_" + uuid.uuid4().hex[:24]
+    u = _chat_usage(compact_prompt, summary)
+    if response is not None:
+        response.headers.update(_usage_headers())
+    return {
+        "id": rid,
+        "object": "response.compaction",
+        "created_at": int(time.time()),
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "type": "message",
+            "id": mid,
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": summary, "annotations": []}],
+        }],
+        "usage": {
+            "input_tokens": u["prompt_tokens"],
+            "output_tokens": u["completion_tokens"],
+            "total_tokens": u["total_tokens"],
+        },
+    }
+
+
+class AnthropicMessagesRequest(BaseModel):
+    model: str = "claude-3-5-sonnet-20241022"
+    messages: list[dict] = Field(default_factory=list)
+    system: Any = None
+    max_tokens: int | None = 4096
+    stream: bool = False
+    temperature: float | None = None
+    tools: list[dict] | None = None
+    tool_choice: Any = None
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None,
+                             request: Request = None, _=Depends(auth)):
+    """Anthropic Messages API 兼容端点 —— 仅支持纯文本对话（含流式事件）。
+
+    只实现纯文本子集：文本进 → 文本出（历史 tool_use / tool_result 块仅
+    扁平化为纯文本上下文，不处理 req.tools，也不会返回结构化的 tool_use，
+    固定输出 text_delta 与 stop_reason: "end_turn"）。
+    关于工具调用的边界见 README。
+    """
+    system_text = ""
+    if isinstance(req.system, str):
+        system_text = req.system.strip()
+    elif isinstance(req.system, list):
+        parts = []
+        for item in req.system:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        system_text = "\n".join(parts).strip()
+
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+    clean_messages = repair_orphan_tool_messages(req.messages)
+
+    turns = []
+    tool_use_id_to_name: dict[str, str] = {}
+    for m in clean_messages:
+        role = (m.get("role") or "").strip().lower()
+        content = m.get("content")
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text_blocks = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        text_blocks.append(str(block.get("text") or ""))
+                    elif block.get("type") == "image":
+                        text_blocks.append("[图片]")
+                    elif block.get("type") == "document":
+                        title = str(block.get("title") or "").strip()
+                        text_blocks.append(f"[文件: {title}]" if title else "[文件]")
+                    elif block.get("type") == "tool_result":
+                        content_sub = block.get("content")
+                        if isinstance(content_sub, list):
+                            sub_texts = [str(x.get("text") or "") for x in content_sub if isinstance(x, dict)]
+                            sub_body = "\n".join(sub_texts)
+                        else:
+                            sub_body = str(content_sub or "")
+                        if getattr(CFG, "rtk_compress_enabled", False) and sub_body:
+                            sub_body, _rtk_f = compress_tool_output(sub_body)
+                        if use_upgraded_tools:
+                            tid = sanitize_tool_id(block.get("tool_use_id"), prefix="toolu")
+                            tname = tool_use_id_to_name.get(tid, "")
+                            label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                            text_blocks.append(label + sub_body)
+                        else:
+                            text_blocks.append("【工具结果】\n" + sub_body)
+                    elif block.get("type") == "tool_use":
+                        bname = str(block.get("name") or "")
+                        bid = sanitize_tool_id(block.get("id"), prefix="toolu")
+                        if bid and bname:
+                            tool_use_id_to_name[bid] = bname
+                        if use_upgraded_tools:
+                            op_json = json.dumps(
+                                {"mode": "op", "ops": [{"name": bname, "args": block.get("input") or {}}]},
+                                ensure_ascii=False,
+                            )
+                            text_blocks.append(op_json)
+                        else:
+                            text_blocks.append(f"【调用工具 {bname}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
+                elif isinstance(block, str):
+                    text_blocks.append(block)
+            text = "\n".join(text_blocks)
+        if text.strip():
+            turns.append((role, text.strip()))
+
+    full_parts = []
+    if system_text:
+        full_parts.append(f"System instructions:\n{system_text}\n" if use_upgraded_tools else f"【系统设定】\n{system_text}\n")
+    for r, t in turns:
+        r_name = "User" if r == "user" else "Assistant"
+        full_parts.append(f"{r_name}: {t}")
+    prompt = "\n\n".join(full_parts)
+    if not turns or not prompt:
+        raise HTTPException(400, "messages is empty")
+
+    raw_atts = _anthropic_chat_attachments(clean_messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    has_ant_tool_note = bool(use_upgraded_tools and tool_names_from_tools(req.tools))
+
+    model = resolve_model(req.model, default="muse-spark")
+    cache_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
+        {"role": r, "content": t} for r, t in turns
+    ]
+    session_key = _extract_session_key(request, req)
+    header_key = f"anthropic:{model}:tp={int(has_ant_tool_note)}"
+    hit, is_resync, turn_meta = _prepare_thread_context(cache_messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
+    if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
+        raise HTTPException(400, "No available accounts, import cookies first")
+
+    tool_note = ""
+    tool_nonce: str | None = None
+    if use_upgraded_tools:
+        tool_nonce = (hit.tool_nonce if hit and hit.tool_nonce else generate_tool_nonce())
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice, nonce=tool_nonce)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
+
+    msg_id = "msg_" + uuid.uuid4().hex[:24]
+    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+    timeout = int(CFG.chat_timeout)
+
+    want_reasoning = _reasoning_enabled(req)
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        if is_resync:
+            send_prompt = f"[CONVERSATION RESYNC]\n{prompt}"
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+        else:
+            delta_turns = cache_messages[hit.messages_count:]
+            delta_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                for m in delta_turns if m.get("role") in ("user", "assistant")
+            ]
+            if delta_lines:
+                send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines) + ("\n\n" + tool_note if tool_note else "")
+                cached_sid = hit.session_id
+                cached_seq = hit.baseline_seq
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
+
+    if req.stream:
+        def sync_stream():
+            try:
+                start_usage = _chat_usage(prompt, "")
+                yield _sse_event("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": model,
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {
+                            "input_tokens": start_usage["prompt_tokens"],
+                            "output_tokens": 0,
+                        },
+                    },
+                })
+                if use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, True,
+                        attachments=attachments, full_prompt=prompt,
+                        cached_session_id=cached_sid, baseline_seq=cached_seq,
+                        turn_meta=turn_meta, has_ref_arg=False,
+                        request=request, expected_nonce=tool_nonce,
+                    )
+                    if calls:
+                        blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+                        block_idx = 0
+                        for blk in blocks:
+                            if blk["type"] == "text":
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "text", "text": ""},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "text_delta", "text": blk["text"]},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            else:
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": {}},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(blk["input"], ensure_ascii=False)},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            block_idx += 1
+                        _finalize_thread_session(
+                            acc_id, turn_meta, cache_messages, header_key, session_key,
+                            assistant_reply=rest or None, cached_session_id=cached_sid,
+                            tool_nonce=tool_nonce,
+                        )
+                        final_usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+                        yield _sse_event("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "usage": {"output_tokens": final_usage["completion_tokens"]},
+                        })
+                        yield _sse_event("message_stop", {"type": "message_stop"})
+                        return
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                    if rest:
+                        for piece in _pace_text(rest):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": piece},
+                            })
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    _finalize_thread_session(
+                        acc_id, turn_meta, cache_messages, header_key, session_key,
+                        assistant_reply=rest or None, cached_session_id=cached_sid,
+                        tool_nonce=tool_nonce,
+                    )
+                    final_usage = _chat_usage(prompt, rest)
+                    yield _sse_event("message_delta", {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": final_usage["completion_tokens"]},
+                    })
+                    yield _sse_event("message_stop", {"type": "message_stop"})
+                    return
+
+                block_idx = 0
+                thinking_open = False
+                text_open = False
+                raw_out: list[str] = []
+                for kind, chunk in _stream_events_with_session_retry(
+                    cookies, send_prompt, prompt, expires, timeout, acc_id,
+                    attachments=attachments,
+                    cached_session_id=cached_sid,
+                    baseline_seq=cached_seq,
+                    turn_meta=turn_meta,
+                    has_ref_arg=False,
+                ):
+                    if kind == "reasoning":
+                        if not want_reasoning or not chunk:
+                            continue
+                        if text_open:
+                            continue
+                        if not thinking_open:
+                            thinking_open = True
+                            yield _sse_event("content_block_start", {
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            })
+                        for piece in _pace_text(chunk):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {"type": "thinking_delta", "thinking": piece},
+                            })
+                        continue
+                    if kind == "media" and isinstance(chunk, dict):
+                        chunk = _format_chat_media_markdown(chunk, request=request)
+                        if not chunk:
+                            continue
+                    if thinking_open and not text_open:
+                        yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        block_idx += 1
+                        thinking_open = False
+                    if not text_open:
+                        text_open = True
+                        yield _sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
+                    raw_out.append(chunk)
+                    for piece in _pace_text(chunk):
+                        yield _sse_event("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": block_idx,
+                            "delta": {"type": "text_delta", "text": piece},
+                        })
+                if thinking_open:
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                    block_idx += 1
+                if not text_open:
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                _finalize_thread_session(
+                    acc_id, turn_meta, cache_messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                    tool_nonce=tool_nonce,
+                )
+                final_usage = _chat_usage(prompt, "".join(raw_out))
+                yield _sse_event("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": final_usage["completion_tokens"]},
+                })
+                yield _sse_event("message_stop", {"type": "message_stop"})
+            except MuseAuthError as exc:
+                yield _sse_event("error", {"type": "error", "error": {"type": "authentication_error", "message": str(exc)}})
+            except MuseGenerationError as exc:
+                yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            except Exception as exc:  # noqa: BLE001
+                log.warning("anthropic messages 流式失败: %s", exc)
+                yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
+
+        return StreamingResponse(
+            sync_stream(),
+            media_type="text/event-stream; charset=utf-8",
+            headers=_usage_headers(_SSE_HEADERS),
+        )
+
+    def run():
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, True,
+                attachments=attachments, full_prompt=prompt,
+                cached_session_id=cached_sid, baseline_seq=cached_seq,
+                turn_meta=turn_meta, has_ref_arg=False,
+                request=request, expected_nonce=tool_nonce,
+            ), ""
+        return _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+            has_ref_arg=False,
+            request=request,
+        )
+
+    try:
+        result, reasoning_text = await asyncio.to_thread(run)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
+
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, cache_messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+        tool_nonce=tool_nonce,
+    )
+    if response is not None:
+        response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        if calls:
+            blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+            usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+            return {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": usage["prompt_tokens"],
+                    "output_tokens": usage["completion_tokens"],
+                },
+            }
+        text = rest
+    else:
+        text = result
+    usage = _chat_usage(prompt, text)
+    blocks = []
+    if want_reasoning and reasoning_text:
+        blocks.append({"type": "thinking", "thinking": reasoning_text})
+    blocks.append({"type": "text", "text": text})
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": blocks,
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": usage["prompt_tokens"],
+            "output_tokens": usage["completion_tokens"],
+        },
+    }
+
+
+def _count_anthropic_chars(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, (int, float, bool)):
+        return len(str(value))
+    if isinstance(value, list):
+        return sum(_count_anthropic_chars(item) for item in value)
+    if isinstance(value, dict):
+        btype = value.get("type")
+        if btype == "text":
+            return _count_anthropic_chars(value.get("text"))
+        if btype == "tool_use":
+            return _count_anthropic_chars(value.get("name")) + _count_anthropic_chars(value.get("input"))
+        if btype == "tool_result":
+            return _count_anthropic_chars(value.get("content"))
+        if btype == "thinking":
+            return _count_anthropic_chars(value.get("thinking"))
+        if btype == "image":
+            return 1024
+        return sum(len(str(k)) + _count_anthropic_chars(v) for k, v in value.items())
+    return 0
+
+
+@app.post("/v1/messages/count_tokens")
+async def anthropic_count_tokens(request: Request, _=Depends(auth)):
+    """Estimate Anthropic input tokens locally (used by Claude Code for context budgeting)."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object")
+    total_chars = (
+        _count_anthropic_chars(body.get("system"))
+        + _count_anthropic_chars(body.get("tools"))
+        + _count_anthropic_chars(body.get("messages"))
+    )
+    return {"input_tokens": max(1, (total_chars + 3) // 4) if total_chars else 0}
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request, _=Depends(auth)):
+    if not getattr(CFG, "mcp_enabled", True):
+        raise HTTPException(404, "MCP server is disabled")
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    async def _ask_muse(args: dict) -> str:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        msgs = []
+        if args.get("system"):
+            msgs.append(ChatMessage(role="system", content=str(args["system"])))
+        msgs.append(ChatMessage(role="user", content=prompt_text))
+        full_prompt = build_chat_prompt(msgs)
+        acc = _pick_chat_account()
+        if not acc:
+            raise RuntimeError("No available accounts, import cookies first")
+        return await asyncio.to_thread(
+            lambda: "".join(safe_chat_stream(
+                acc["cookies"], full_prompt, acc.get("cookies_exp"),
+                int(CFG.chat_timeout), account_id=acc["id"],
+            ))
+        )
+
+    def _absolutize_media_urls(res: dict) -> dict:
+        if isinstance(res, dict) and isinstance(res.get("data"), list):
+            for it in res["data"]:
+                if isinstance(it, dict) and isinstance(it.get("url"), str) and it["url"].startswith("/v1/media/"):
+                    it["url"] = media_url(it["url"][len("/v1/media/"):], request=request)
+        return res
+
+    async def _gen_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            n=int(args.get("n") or 1),
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return _absolutize_media_urls(await images_generations(img_req))
+
+    async def _edit_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        refs = args.get("reference_images") or []
+        if not prompt_text or not isinstance(refs, list) or not refs:
+            raise ValueError("prompt and reference_images are required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            reference_images=refs,
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return _absolutize_media_urls(await images_generations(img_req))
+
+    async def _gen_video(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        refs = args.get("reference_images") or []
+        if refs and not isinstance(refs, list):
+            raise ValueError("reference_images must be a list")
+        vid_req = VideoRequest(
+            prompt=prompt_text,
+            model="muse-video",
+            duration=args.get("duration"),
+            aspect_ratio=args.get("aspect_ratio"),
+            video_mode=args.get("video_mode"),
+            reference_images=refs or None,
+        )
+        prepared_refs = await asyncio.to_thread(_prepare_reference_images, _video_references(vid_req))
+        kinds = _reference_kinds(prepared_refs)
+        if (vid_req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
+            prepared_refs, kinds = videos_first(prepared_refs, kinds)
+        full_prompt = build_video_prompt(vid_req, kinds)
+        res, _acc = await asyncio.to_thread(
+            _run_generation, full_prompt, "video", int(CFG.video_timeout),
+            reference_images=prepared_refs,
+        )
+        return {
+            "url": media_url(res["filename"], request=request),
+            "filename": res["filename"],
+            "bytes": res["size"],
+            "kind": res["kind"],
+            "duration": video_seconds(vid_req.duration),
+        }
+
+    async def _quota(_args: dict) -> dict:
+        return await asyncio.to_thread(store.quota_snapshot, 50)
+
+    status, body = await handle_mcp_request(
+        payload,
+        {
+            "ask_muse": _ask_muse,
+            "muse_generate_image": _gen_image,
+            "muse_edit_image": _edit_image,
+            "muse_generate_video": _gen_video,
+            "muse_quota": _quota,
+        },
+        server_version=app.version,
+    )
+    if body is None:
+        return Response(status_code=status)
+    return JSONResponse(status_code=status, content=body)
+
+
+# ------------------------- Gemini Native API (/v1beta/models) -------------------------
+def _gemini_models_list() -> list[dict]:
+    items = []
+    for m in MODELS:
+        mid = m["id"]
+        items.append({
+            "name": f"models/{mid}",
+            "version": app.version,
+            "displayName": mid,
+            "description": f"Muse2API {mid}",
+            "inputTokenLimit": 128000,
+            "outputTokenLimit": 16384,
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+        })
+    return items
+
+
+@app.get("/v1beta/models")
+def gemini_list_models(_=Depends(auth)):
+    return {"models": _gemini_models_list()}
+
+
+def _gemini_tools_to_openai(raw_tools: Any) -> list[dict]:
+    out: list[dict] = []
+    if not isinstance(raw_tools, list):
+        return out
+    for grp in raw_tools:
+        if not isinstance(grp, dict):
+            continue
+        decls = grp.get("functionDeclarations") or grp.get("function_declarations") or []
+        if not isinstance(decls, list):
+            continue
+        for decl in decls:
+            if not isinstance(decl, dict) or not decl.get("name"):
+                continue
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": str(decl["name"]),
+                    "description": str(decl.get("description") or ""),
+                    "parameters": decl.get("parameters") or decl.get("parametersJsonSchema") or {},
+                },
+            })
+    return out
+
+
+def _gemini_body_to_messages(body: dict) -> tuple[list[ChatMessage], list[str]]:
+    msgs: list[ChatMessage] = []
+    inline_refs: list[str] = []
+    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+    if isinstance(sys_inst, dict):
+        sys_parts = [str(p.get("text") or "") for p in (sys_inst.get("parts") or ()) if isinstance(p, dict) and p.get("text")]
+        if sys_parts:
+            msgs.append(ChatMessage(role="system", content="\n".join(sys_parts)))
+    elif isinstance(sys_inst, str) and sys_inst.strip():
+        msgs.append(ChatMessage(role="system", content=sys_inst.strip()))
+
+    for turn in (body.get("contents") or ()):
+        if not isinstance(turn, dict):
+            continue
+        raw_role = str(turn.get("role") or "user").strip().lower()
+        role = "assistant" if raw_role == "model" else "user"
+        parts = turn.get("parts") or ()
+        text_buf: list[str] = []
+        fn_calls: list[dict] = []
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            if p.get("text"):
+                text_buf.append(str(p["text"]))
+            inl = p.get("inlineData") or p.get("inline_data")
+            if isinstance(inl, dict) and inl.get("data"):
+                mime = str(inl.get("mimeType") or inl.get("mime_type") or "image/png")
+                inline_refs.append(f"data:{mime};base64,{inl['data']}")
+            fc = p.get("functionCall") or p.get("function_call")
+            if isinstance(fc, dict) and fc.get("name"):
+                fn_calls.append({
+                    "id": sanitize_tool_id(fc.get("id") or f"call_{fc['name']}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(fc["name"]),
+                        "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                    },
+                })
+            fr = p.get("functionResponse") or p.get("function_response")
+            if isinstance(fr, dict):
+                resp_val = fr.get("response")
+                resp_txt = resp_val if isinstance(resp_val, str) else json.dumps(resp_val or {}, ensure_ascii=False)
+                msgs.append(ChatMessage(
+                    role="tool",
+                    name=str(fr.get("name") or ""),
+                    tool_call_id=sanitize_tool_id(fr.get("id") or f"call_{fr.get('name') or 'fn'}"),
+                    content=resp_txt,
+                ))
+        if fn_calls:
+            msgs.append(ChatMessage(role="assistant", content="\n".join(text_buf) or None, tool_calls=fn_calls))
+        elif text_buf:
+            msgs.append(ChatMessage(role=role, content="\n".join(text_buf)))
+    return msgs, inline_refs
+
+
+def _gemini_candidate_payload(model: str, parts: list[dict], finish_reason: str | None = None,
+                              usage: dict | None = None) -> dict:
+    cand: dict[str, Any] = {
+        "index": 0,
+        "content": {"role": "model", "parts": parts},
+    }
+    if finish_reason:
+        cand["finishReason"] = finish_reason
+    out: dict[str, Any] = {"candidates": [cand], "modelVersion": model}
+    if usage is not None:
+        out["usageMetadata"] = {
+            "promptTokenCount": usage["prompt_tokens"],
+            "candidatesTokenCount": usage["completion_tokens"],
+            "totalTokenCount": usage["total_tokens"],
+        }
+    return out
+
+
+@app.post("/v1beta/models/{model_action:path}")
+async def gemini_generate_content(model_action: str, request: Request,
+                                  response: Response = None, _=Depends(auth)):
+    """Google Gemini native API (:generateContent and :streamGenerateContent) for Gemini CLI and @google/genai."""
+    if ":" not in model_action:
+        raise HTTPException(404, "Expected /v1beta/models/{model}:generateContent or :streamGenerateContent")
+    raw_model, action = model_action.rsplit(":", 1)
+    if action not in ("generateContent", "streamGenerateContent"):
+        raise HTTPException(404, f"Unsupported Gemini action: {action}")
+    stream = action == "streamGenerateContent"
+    model = resolve_model(raw_model.split("/")[-1], default="muse-spark")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object")
+
+    messages, inline_refs = _gemini_body_to_messages(body)
+    gem_tools = _gemini_tools_to_openai(body.get("tools"))
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and gem_tools)
+    prompt = build_chat_prompt(messages, op_protocol=use_upgraded_tools)
+    if not prompt:
+        raise HTTPException(400, "contents is empty")
+
+    tool_note = ""
+    tool_nonce: str | None = None
+    if use_upgraded_tools:
+        tool_nonce = generate_tool_nonce()
+        tool_note = build_upgraded_tools_prompt(gem_tools, nonce=tool_nonce)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
+
+    images = await asyncio.to_thread(_prepare_reference_images, inline_refs) if inline_refs else []
+    acc = _pick_chat_account()
+    if not acc:
+        raise HTTPException(400, "No available accounts, import cookies first")
+    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+    timeout = int(CFG.chat_timeout)
+    turn_meta = {"session_id": None, "seq": 0}
+
+    def _calls_to_gemini_parts(calls: list[dict], rest_text: str) -> list[dict]:
+        parts: list[dict] = []
+        if rest_text and rest_text.strip():
+            parts.append({"text": rest_text})
+        for c in calls:
+            fn = c.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {"value": parsed_args}
+            except Exception:
+                parsed_args = {}
+            parts.append({"functionCall": {"name": fn.get("name") or "", "args": parsed_args}})
+        return parts
+
+    if stream:
+        def sync_stream():
+            try:
+                if use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, prompt, expires, timeout, acc_id,
+                        gem_tools, None, True,
+                        reference_images=images, full_prompt=prompt,
+                        turn_meta=turn_meta, request=request, expected_nonce=tool_nonce,
+                    )
+                    parts = _calls_to_gemini_parts(calls, rest) if calls else [{"text": rest or ""}]
+                    usage = _chat_usage(prompt, rest or json.dumps(parts, ensure_ascii=False))
+                    yield f"data: {json.dumps(_gemini_candidate_payload(model, parts, 'STOP', usage), ensure_ascii=False)}\n\n"
+                    return
+                full_text: list[str] = []
+                want_reasoning = bool(getattr(CFG, "stream_reasoning", True))
+                for kind, chunk in _stream_events_with_session_retry(
+                    cookies, prompt, prompt, expires, timeout, acc_id,
+                    reference_images=images, turn_meta=turn_meta,
+                ):
+                    if kind == "reasoning":
+                        if want_reasoning and chunk:
+                            yield f"data: {json.dumps(_gemini_candidate_payload(model, [{'text': chunk, 'thought': True}]), ensure_ascii=False)}\n\n"
+                        continue
+                    if kind == "media" and isinstance(chunk, dict):
+                        chunk = _format_chat_media_markdown(chunk, request=request)
+                        if not chunk:
+                            continue
+                    full_text.append(chunk)
+                    yield f"data: {json.dumps(_gemini_candidate_payload(model, [{'text': chunk}]), ensure_ascii=False)}\n\n"
+                usage = _chat_usage(prompt, "".join(full_text))
+                yield f"data: {json.dumps(_gemini_candidate_payload(model, [{'text': ''}], 'STOP', usage), ensure_ascii=False)}\n\n"
+            except Exception as exc:  # noqa: BLE001
+                log.warning("gemini stream error: %s", exc)
+                yield f"data: {json.dumps({'error': {'code': 502, 'message': str(exc)}}, ensure_ascii=False)}\n\n"
+            finally:
+                used_sid = turn_meta.get("session_id")
+                if used_sid:
+                    _schedule_session_delete(str(turn_meta.get("account_id") or acc_id), used_sid)
+        return StreamingResponse(sync_stream(), media_type="text/event-stream; charset=utf-8",
+                                 headers=_usage_headers(_SSE_HEADERS))
+
+    def run_sync():
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, prompt, expires, timeout, acc_id,
+                gem_tools, None, True,
+                reference_images=images, full_prompt=prompt,
+                turn_meta=turn_meta, request=request, expected_nonce=tool_nonce,
+            ), ""
+        text, reasoning = _collect_chat_with_reasoning(
+            cookies, prompt, expires, timeout, acc_id, images,
+            full_prompt=prompt, turn_meta=turn_meta, request=request,
+        )
+        return (None, text), reasoning
+
+    try:
+        (calls, text), reasoning = await asyncio.to_thread(run_sync)
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+    finally:
+        used_sid = turn_meta.get("session_id")
+        if used_sid:
+            _schedule_session_delete(str(turn_meta.get("account_id") or acc_id), used_sid)
+    parts: list[dict] = []
+    if reasoning and getattr(CFG, "stream_reasoning", True) and not calls:
+        parts.append({"text": reasoning, "thought": True})
+    if calls:
+        parts.extend(_calls_to_gemini_parts(calls, text))
+    else:
+        parts.append({"text": text or ""})
+    usage = _chat_usage(prompt, text or json.dumps(parts, ensure_ascii=False))
+    if response is not None:
+        response.headers.update(_usage_headers())
+    return _gemini_candidate_payload(model, parts, "STOP", usage)
+
+
+# ------------------------- 1-Click Local CLI / Agent Setup -------------------------
+class CliToolApplyRequest(BaseModel):
+    model: str = "muse-spark"
+    base_url: str | None = None
+    include_mcp: bool = True
+
+
+def _resolve_cli_base_url(request: Request, override: str | None = None) -> str:
+    if override and override.strip():
+        return override.strip().rstrip("/")
+    pub = _public_base()
+    if pub:
+        return pub
+    return str(request.base_url).rstrip("/")
+
+
+def _is_loopback_cli_request(request: Request) -> bool:
+    """Restrict host-filesystem CLI config writes strictly to loopback with no proxy headers."""
+    if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
+        return False
+    host = _admin_client_ip(request)
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@app.get("/admin/cli-tools")
+def admin_list_cli_tools(request: Request, model: str = "muse-spark", _=Depends(auth)):
+    base = _resolve_cli_base_url(request)
+    res = list_cli_tools(CFG.data_dir, base, CFG.api_key or "", model=model)
+    if not _is_loopback_cli_request(request):
+        res["local_supported"] = False
+    return res
+
+
+@app.post("/admin/cli-tools/{tool_id}/apply")
+def admin_apply_cli_tool(tool_id: str, req: CliToolApplyRequest, request: Request, _=Depends(auth)):
+    if not _is_loopback_cli_request(request) or not is_local_cli_setup_supported():
+        raise HTTPException(403, "One-click CLI setup is only available on local desktop installations")
+    base = _resolve_cli_base_url(request, req.base_url)
+    try:
+        return apply_cli_tool(
+            tool_id, CFG.data_dir, base, CFG.api_key or "",
+            model=req.model, include_mcp=req.include_mcp,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+
+
+@app.post("/admin/cli-tools/{tool_id}/restore")
+def admin_restore_cli_tool(tool_id: str, request: Request, _=Depends(auth)):
+    if not _is_loopback_cli_request(request) or not is_local_cli_setup_supported():
+        raise HTTPException(403, "One-click CLI setup is only available on local desktop installations")
+    try:
+        return restore_cli_tool(tool_id, CFG.data_dir)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+
+
+_SAFE_MEDIA_INLINE_MIMES = frozenset({
+    "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif",
+    "video/mp4", "video/webm", "video/quicktime", "video/3gpp",
+    "audio/mpeg", "audio/wav", "audio/mp4", "audio/ogg", "audio/flac", "audio/aac", "audio/opus",
+})
+
+
+@app.get("/v1/media/{name}")
+def get_media(name: str):
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(400, "Invalid filename")
+    p = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(p):
+        raise HTTPException(404, "File not found")
+    guessed = (mimetypes.guess_type(p)[0] or "").lower()
+    headers = {
+        "Cache-Control": "public, max-age=259200, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Referrer-Policy": "no-referrer",
+    }
+    if guessed in _SAFE_MEDIA_INLINE_MIMES:
+        return FileResponse(p, media_type=guessed, headers=headers)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(p))
+    headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    return FileResponse(p, media_type="application/octet-stream", headers=headers)
+
+
+@app.get("/admin/generation-queue")
+def get_generation_queue(_=Depends(auth)):
+    return QUEUE_POLICY.settings()
+
+@app.put("/admin/generation-queue")
+def save_generation_queue(req: QueueSettings, _=Depends(auth)):
+    QUEUE_POLICY.save(req)
+    RUNTIME_SETTINGS.sync_queue_timeout(req.queue_timeout)
+    return QUEUE_POLICY.settings()
+
+
+@app.get("/admin/runtime-settings")
+def get_runtime_settings(_=Depends(auth)):
+    base = _public_base()
+    return {
+        "settings": RUNTIME_SETTINGS.snapshot(),
+        "base_url": f"{base}/v1" if base else "",
+    }
+
+
+@app.put("/admin/runtime-settings")
+def save_runtime_settings(req: RuntimeSettingsPatch, _=Depends(auth)):
+    snap = RUNTIME_SETTINGS.update(req)
+    base = _public_base()
+    return {
+        "ok": True,
+        "settings": snap,
+        "base_url": f"{base}/v1" if base else "",
+    }
+
+@app.get("/v1/media/{name}/thumbnail")
+def get_media_thumbnail(name: str):
+    try:
+        path = video_thumbnail(CFG.media_dir, os.path.join(CFG.data_dir, "thumbnails"), name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileNotFoundError:
+        raise HTTPException(404, "File not found")
+    except ThumbnailUnavailable:
+        raise HTTPException(503, "Video thumbnail unavailable")
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+def _clear_media_thumbnail(name: str):
+    try:
+        clear_thumbnail(os.path.join(CFG.data_dir, "thumbnails"), name)
+    except OSError:
+        log.warning("Could not remove cached thumbnail for %s", name)
+
+
+# ------------------------- 管理：总览 -------------------------
+@app.get("/admin/status")
+def admin_status(_=Depends(auth)):
+    base = _public_base()
+    rh = rust_bridge.health(CFG, timeout=0.3)
+    fb = engine.browser_fallback_stats()
+    return {
+        "accounts": store.list_accounts(),
+        "stats": store.stats(),
+        "generation_queue": QUEUE_POLICY.settings(),
+        "runtime_settings": RUNTIME_SETTINGS.snapshot(),
+        "tasks": store.list_tasks(20),
+        "media_count": len(os.listdir(CFG.media_dir))
+        if os.path.isdir(CFG.media_dir) else 0,
+        "browser_running": bool(engine.proc and engine.proc.poll() is None),
+        "browser_fallback_count": fb["total"],
+        "browser_fallbacks": fb,
+        "transport": getattr(CFG, "transport", "auto"),
+        "noise_available": NOISE_AVAILABLE,
+        "rust_worker": bool(rh),
+        "rust_active_tasks": (rh or {}).get("active_tasks", 0),
+        "warm_noise_conns": (rh or {}).get("warm_noise_conns", 0) + warm_pool_count(),
+        "max_concurrency": getattr(CFG, "max_concurrency", 0),
+        "essential_cookies": list(ESSENTIAL_COOKIES),
+        "base_url": f"{base}/v1" if base else "",
+        "tunnel": tunnel_mgr.status(),
+        "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
+                   "image_timeout": CFG.image_timeout,
+                   "video_timeout": CFG.video_timeout,
+                   "chat_timeout": CFG.chat_timeout,
+                   "host": CFG.host, "port": CFG.port,
+                   "public_base": base},
+    }
+
+
+# ------------------------- 管理：账号池 -------------------------
+@app.get("/admin/accounts")
+def list_accounts(_=Depends(auth)):
+    return {"accounts": store.list_accounts(), "stats": store.stats()}
+
+
+@app.post("/admin/accounts")
+def add_account(req: AccountRequest, _=Depends(auth)):
+    proxy = req.proxy.configuration() if req.proxy else None
+    pending: list[tuple[str, dict, dict | None]] = []
+
+    if req.batch:
+        for label, cookies in parse_batch(req.batch):
+            pending.append((label, cookies, None))
+
+    cookies = dict(req.cookies)
+    header_label = ""
+    if req.cookie_header:
+        header_label, parsed = parse_cookie_input(req.cookie_header)
+        cookies.update(parsed)
+    if cookies:
+        pending.append((req.label.strip() or header_label, cookies, req.expires))
+
+    if not pending:
+        raise HTTPException(400, "No cookies parsed, check format")
+
+    added: list[dict] = []
+    seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
+    with ACCOUNT_POOL.cond:
+        if proxy:
+            err = proxy_capacity_error(
+                store.accounts,
+                proxy,
+                adding=len(pending),
+                limit=proxy_pool.max_accounts_per_proxy,
+            )
+            if err:
+                raise HTTPException(409, err)
+        for label, ck, exp in pending:
+            acc = store.add_account(ck, label, cookies_exp=exp)
+            if proxy:
+                store.update_account(acc["id"], proxy=proxy)
+            seen.append(ck)
+            added.append({"id": acc["id"], "label": acc["label"],
+                          "cookie_count": len(ck),
+                          "expires_at": acc.get("expires_at")})
+
+    # 只要有一个账号把核心 cookie 凑齐就算通过（批量时按整体判断）
+    missing = [n for n in ESSENTIAL_COOKIES
+               if not any(n in c for c in seen)]
+    return {"added": added, "count": len(added),
+            "essential_missing": missing,
+            "warning": (f"Missing required cookie: {', '.join(missing)}"
+                        if missing else "")}
+
+
+# One short-lived receipt per account; credentials are represented only by a hash.
+_PROXY_TEST_RECEIPTS: dict[str, dict] = {}
+_PROXY_TEST_RECEIPT_TTL = 300
+
+
+def _proxy_test_identity(proxy: dict, cookies: dict | None) -> str:
+    value = json.dumps({"proxy": proxy, "cookies": cookies or {}},
+                       sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+@app.patch("/admin/accounts/{aid}")
+def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        existing = store.get_account(aid)
+        if not existing:
+            raise HTTPException(404, "Account not found")
+        changes = {"label": req.label, "enabled": req.enabled, "video_enabled": req.video_enabled}
+        has_pool_pick = bool(req.proxy_pool_id)
+        if has_pool_pick or "proxy" in req.model_fields_set:
+            if aid in ACCOUNT_POOL.busy_accounts:
+                raise HTTPException(409, "Account is busy, retry later")
+            if has_pool_pick:
+                pool_entry = proxy_pool.get_entry(str(req.proxy_pool_id))
+                if not pool_entry:
+                    raise HTTPException(404, "Pool proxy not found")
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+                resolved = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
+                if not resolved:
+                    raise HTTPException(404, "Pool proxy not found")
+                proxy = resolved
+            else:
+                proxy = req.proxy.configuration(existing.get("proxy")) if req.proxy else {}
+                _assert_proxy_server_eligible(proxy.get("server"))
+            prev_server = (existing.get("proxy") or {}).get("server")
+            if proxy and proxy.get("server") != prev_server:
+                cap_err = proxy_capacity_error(
+                    store.accounts,
+                    proxy,
+                    exclude_account_id=aid,
+                    limit=proxy_pool.max_accounts_per_proxy,
+                )
+                if cap_err:
+                    raise HTTPException(409, cap_err)
+            if proxy != (existing.get("proxy") or {}):
+                changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
+                               checked_at=0, proxy_status={}, ok=None,
+                               note="Proxy changed, retest required")
+                receipt = _PROXY_TEST_RECEIPTS.get(aid)
+                if (proxy and receipt and 0 <= time.monotonic() - receipt["at"] <= _PROXY_TEST_RECEIPT_TTL
+                        and receipt["identity"] == _proxy_test_identity(proxy, existing.get("cookies"))):
+                    changes["proxy_status"] = dict(receipt["result"])
+                    changes["note"] = "Proxy saved, browser check pending"
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+            _PROXY_TEST_RECEIPTS.pop(aid, None)
+        acc = store.update_account(aid, **changes)
+        return store.public_account(acc)
+
+
+@app.post("/admin/accounts/{aid}/proxy/test")
+def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(auth)):
+    import ipaddress
+    import requests
+    with _account_operation(aid) as acc:
+        if req is not None and req.proxy_pool_id:
+            proxy = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
+            if not proxy:
+                raise HTTPException(404, "Pool proxy not found")
+        elif req is not None and req.proxy is not None:
+            proxy = req.proxy.configuration(acc.get("proxy"))
+        elif req is not None:
+            raise HTTPException(400, "Proxy URL is required")
+        else:
+            proxy = _account_proxy(acc)
+        if not proxy:
+            raise HTTPException(400, "Provide a proxy URL or save a proxy on this account first")
+        identity = _proxy_test_identity(proxy, acc.get("cookies"))
+        result = {"ok": False, "proxy_configured": True, "proxy_reachable": False,
+                  "exit_ip": None, "session_ok": None, "workspace_status": None}
+        try:
+            # Fixed HTTPS endpoint receives no Muse cookies or proxy credentials.
+            with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
+                session.trust_env = False
+                response = session.get("https://api64.ipify.org?format=json",
+                                       timeout=(5, 10), allow_redirects=False,
+                                       **proxy_options)
+            if response.status_code != 200:
+                raise MuseProxyError("Proxy egress check failed, verify proxy and credentials")
+            result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
+            result["proxy_reachable"] = True
+            checked = engine.renew_session_http(acc.get("cookies") or {}, acc.get("cookies_exp"),
+                                                wake_vm=False, proxy=proxy)
+            result.update(ok=True, session_ok=True, workspace_status=checked.get("status"),
+                          message="Proxy egress and Muse session verified")
+        except MuseAuthError:
+            result.update(session_ok=False, message="Proxy reachable, Muse session failed")
+        except MuseProxyError as exc:
+            result["message"] = str(exc)
+        except MuseSessionUnavailable as exc:
+            _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
+            result.update(session_ok=False, message=str(exc))
+        except MuseGenerationError as exc:
+            result.update(session_ok=False, message=str(exc))
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            result["message"] = "Proxy egress check failed"
+        recorded = {**result, "checked_at": int(time.time())}
+        tested_saved = False
+        with ACCOUNT_POOL.cond:
+            current = store.get_account(aid)
+            if current and identity == _proxy_test_identity(proxy, current.get("cookies")):
+                # Unsaved routes stay only in memory; saving the exact configuration may adopt this proof.
+                _PROXY_TEST_RECEIPTS[aid] = {"identity": identity, "at": time.monotonic(),
+                                           "result": dict(recorded)}
+                tested_saved = proxy == _account_proxy(current)
+                if tested_saved:
+                    store.update_account(aid, proxy_status=dict(recorded))
+        result["tested_saved_proxy"] = tested_saved
+        return result
+
+
+@app.delete("/admin/accounts/{aid}")
+def del_account(aid: str, _=Depends(auth)):
+    ok = store.delete_account(aid)
+    if not ok:
+        raise HTTPException(404, "Account not found")
+    with ACCOUNT_POOL.cond:
+        _PROXY_TEST_RECEIPTS.pop(aid, None)
+    return {"deleted": True, "id": aid}
+
+
+@app.post("/admin/accounts/{aid}/test")
+async def test_account(aid: str, _=Depends(auth)):
+    """真实打开 muse.ai 验证该账号 cookie 是否仍可登录。"""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    if not acc.get("cookies"):
+        raise HTTPException(400, "Account has no cookies")
+
+    def _probe():
+        with GEN_LOCK, _account_operation(aid) as acc:
+            try:
+                engine.start()
+                engine.refresh(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+                synced = _sync_cookies(aid)
+                quota = None
+                quota_error = None
+                try:  # Session validity and quota readability are independent results.
+                    fresh = store.get_account(aid) or acc
+                    try:
+                        quota = _fetch_account_quota_http(
+                            aid, fresh["cookies"], fresh.get("cookies_exp"),
+                            proxy=_account_proxy(fresh), timeout=10.0,
+                        )
+                    except Exception:
+                        quota = engine.quota(fresh["cookies"],
+                                             fresh.get("cookies_exp"), account_id=aid)
+                        if quota.get("found"):
+                            quota["checked_at"] = int(time.time())
+                            store.update_account(aid, quota=quota)
+                        else:
+                            quota_error = "Could not read quota from Muse, kept previous cache"
+                            quota = None
+                except Exception as exc:  # noqa: BLE001
+                    quota_error = f"Quota cache not updated ({type(exc).__name__})"
+                store.mark(aid, True, "Session valid, quota read failed" if quota_error else "Session valid")
+                return {"ok": True, "message": "Session valid",
+                        "synced": synced, "quota": quota,
+                        "quota_error": quota_error}
+            except MuseAuthError as exc:
+                store.mark(aid, False, str(exc)[:200])
+                return {"ok": False, "message": str(exc)[:200]}
+            except Exception as exc:  # noqa: BLE001
+                store.touch_keepalive(aid, None, f"Check unconfirmed (status kept): {str(exc)[:200]}")
+                return {"ok": False, "message": str(exc)[:200]}
+
+    res = await asyncio.to_thread(_probe)
+    if not res["ok"]:
+        return JSONResponse(res, status_code=200)
+    return res
+
+
+@app.post("/admin/accounts/{aid}/relogin")
+async def relogin_account(aid: str, _=Depends(auth)):
+    return await test_account(aid, _)
+
+
+@app.post("/admin/accounts/{aid}/cookies")
+def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
+    """更新某个账号的 cookie（用于会话过期后补新 cookie）。"""
+    cookies = dict(payload.get("cookies") or {})
+    if payload.get("cookie_header"):
+        _, parsed = parse_cookie_input(payload["cookie_header"])
+        cookies.update(parsed)
+    if not cookies:
+        raise HTTPException(400, "No cookies parsed")
+    exp = {k: int(v) for k, v in (payload.get("expires") or {}).items()
+           if _pos(v)}
+    acc = store.update_account(aid, cookies=cookies, ok=None,
+                               note="Cookies updated",
+                               expiry_anchor=int(time.time()),
+                               cookies_exp=exp or None)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    return {"ok": True, "id": aid, "cookie_count": len(cookies),
+            "expires_at": acc.get("expires_at")}
+
+
+@app.post("/admin/relogin")
+def relogin(_=Depends(auth)):
+    acc = store.pick_account(rotate=True)
+    if not acc:
+        raise HTTPException(400, "No available accounts")
+    try:
+        with GEN_LOCK, _account_operation(acc["id"]) as selected:
+            engine.start()
+            engine.refresh(selected["cookies"], selected.get("cookies_exp"), account_id=selected["id"])
+            return {"ok": True, "account": selected["id"]}
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+# ------------------------- 管理：额度 -------------------------
+@app.post("/admin/accounts/{aid}/quota")
+async def query_quota(aid: str, _=Depends(auth)):
+    """打开 muse.ai 的 Settings 面板读该账号的额度（实时），并缓存到账号记录。
+
+    返回例：{"plan":"Free plan","weekly_reset":"Sep 30",
+             "weekly_used_pct":1,"extra_left":"2B tokens left",
+             "extra_used_pct":0,"extra_expires":"never"}
+    """
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    if not acc.get("cookies"):
+        raise HTTPException(400, "Account has no cookies")
+
+    def _probe():
+        # Fast-path: pure HTTP fetchSubscriptionAction (returns exact resetsAt without Chromium or GEN_LOCK).
+        # Only MuseProxyError aborts directly; transient Server Action 401 falls back to Chromium confirmation.
+        with _account_operation(aid) as acc:
+            try:
+                return _fetch_account_quota_http(
+                    aid, acc["cookies"], acc.get("cookies_exp"),
+                    proxy=_account_proxy(acc), timeout=12.0,
+                )
+            except MuseProxyError:
+                raise
+            except Exception as http_exc:  # noqa: BLE001
+                log.info("【额度查询】账号 %s HTTP 通道未命中 (%s)，回退浏览器读取", aid, http_exc)
+        with GEN_LOCK, _account_operation(aid) as acc:
+            engine.start()
+            q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+            if not q.get("found"):
+                raise MuseGenerationError("Could not read quota from Muse, kept previous cache")
+            q["checked_at"] = int(time.time())
+            store.update_account(aid, quota=q)
+            return q
+
+    try:
+        return await asyncio.to_thread(_probe)
+    except HTTPException:
+        raise
+    except MuseAuthError as exc:
+        store.mark(aid, False, str(exc)[:200])
+        raise HTTPException(401, str(exc)) from exc
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"Quota check failed: {exc}") from exc
+
+
+@app.post("/admin/accounts/{aid}/clear-cooldown")
+async def clear_account_cooldown(aid: str, _=Depends(auth)):
+    if not store.get_account(aid):
+        raise HTTPException(404, "Account not found")
+    store.clear_video_cooldown(aid)
+    return {"ok": True}
+
+
+@app.post("/admin/accounts/{aid}/reset-vm")
+async def reset_account_vm(
+    aid: str,
+    req: AccountResetVmRequest = Body(default_factory=AccountResetVmRequest),
+    _=Depends(auth),
+):
+    """Reset an account's Muse VM and provision a fresh standard VM purely via HTTP."""
+    acc_snap = store.get_account(aid)
+    if not acc_snap:
+        raise HTTPException(404, "Account not found")
+    if not (acc_snap.get("cookies") or {}).get("hatch_sess"):
+        raise HTTPException(400, "Missing required cookie: hatch_sess")
+
+    def _run():
+        with _account_operation(aid) as acc:
+            effective_proxy = dict(acc.get("proxy") or {}) or None
+            pool_entry = None
+
+            if req.proxy_pool_id:
+                pool_entry = proxy_pool.get_entry(str(req.proxy_pool_id))
+                if not pool_entry:
+                    raise HTTPException(404, "Pool proxy not found")
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+                resolved = proxy_pool.resolve_proxy_config(str(req.proxy_pool_id))
+                if not resolved:
+                    raise HTTPException(404, "Pool proxy not found")
+                prev_srv = (effective_proxy or {}).get("server")
+                if resolved.get("server") != prev_srv:
+                    cap_err = proxy_capacity_error(
+                        store.accounts,
+                        resolved,
+                        exclude_account_id=aid,
+                        limit=proxy_pool.max_accounts_per_proxy,
+                    )
+                    if cap_err:
+                        raise HTTPException(409, cap_err)
+                effective_proxy = resolved
+            elif effective_proxy and effective_proxy.get("server"):
+                pool_entry = proxy_pool.find_by_server(str(effective_proxy["server"]))
+
+            tz = "America/Los_Angeles"
+            if effective_proxy is None and proxy_pool.entries:
+                raise HTTPException(400, "Switch to a healthy supported-region proxy before resetting VM")
+            if pool_entry is not None:
+                if not is_proxy_quality_eligible(pool_entry):
+                    raise HTTPException(400, "Switch to a healthy supported-region proxy before resetting VM")
+                st = pool_entry.get("status") or {}
+                if not st.get("checked_at"):
+                    pool_entry = proxy_pool.test_entry(
+                        pool_entry["id"],
+                        auto_disable_bad=True,
+                        access_probe_cookies=_pick_access_probe_cookies(),
+                    )
+                    st = pool_entry.get("status") or {}
+                    if not st.get("ok"):
+                        _reconcile_disabled_proxies([pool_entry["id"]])
+                        raise HTTPException(
+                            400,
+                            f"Proxy failed IP quality check before reset: {st.get('error') or 'unhealthy'}",
+                        )
+                cc = str(st.get("country") or "").strip().upper()
+                if cc and cc not in MUSE_SUPPORTED_COUNTRIES:
+                    raise HTTPException(400, f"Unsupported country ({cc}) for Muse, switch proxy before reset")
+                tz = guess_timezone(cc, str(st.get("region") or ""))
+
+            # Persist proxy switch only after the proxy passes eligibility & quality checks.
+            if req.proxy_pool_id and effective_proxy != (acc.get("proxy") or {}):
+                store.update_account(aid, proxy=effective_proxy, proxy_status={}, synced_at=0)
+                invalidate_token_cache(aid)
+
+            res = engine.reset_vm_http(
+                acc["cookies"],
+                acc.get("cookies_exp"),
+                proxy=effective_proxy,
+                timezone=tz,
+            )
+            now_ts = int(time.time())
+            new_cookies = res["cookies"]
+            new_exp = res["cookies_exp"]
+            new_vm_id = str(res["new_vm_id"])
+            old_vm_id = res.get("old_vm_id")
+            short_new = new_vm_id[:8]
+            updated = store.update_account(
+                aid,
+                cookies=new_cookies,
+                cookies_exp=new_exp,
+                expires_at=account_expiry(new_exp, acc.get("expiry_anchor") or acc.get("created_at")),
+                synced_at=now_ts,
+                last_keepalive=now_ts,
+                checked_at=now_ts,
+                ok=True,
+                note=f"VM reset ({short_new})",
+            )
+            store.clear_video_cooldown(aid)
+            engine._last_http_renew.pop(aid, None)
+            invalidate_token_cache(aid)
+            seed_session_vm(aid, effective_proxy, new_vm_id, res.get("endpoint_url"))
+            return {
+                "ok": True,
+                "old_vm_id": old_vm_id,
+                "new_vm_id": new_vm_id,
+                "vm_state": res.get("vm_state"),
+                "timezone": res.get("timezone"),
+                "account": store.public_account(updated or store.get_account(aid)),
+            }
+
+    def _cleanup_partial_reset(exc: Exception) -> None:
+        if not getattr(exc, "vm_deleted", False):
+            ck = getattr(exc, "cookies", None)
+            if ck:
+                _persist_session_cookies(aid, ck, getattr(exc, "cookies_exp", None))
+            return
+        cur = store.get_account(aid)
+        if cur:
+            base_ck = dict(cur.get("cookies") or {})
+            base_exp = dict(cur.get("cookies_exp") or {})
+            for k, v in (getattr(exc, "cookies", None) or {}).items():
+                if v:
+                    base_ck[k] = v
+            for k, v in (getattr(exc, "cookies_exp", None) or {}).items():
+                if v:
+                    base_exp[k] = v
+            base_ck.pop("hatch_vml", None)
+            base_ck.pop("hatch_gw", None)
+            base_exp.pop("hatch_vml", None)
+            base_exp.pop("hatch_gw", None)
+            cleaned_ck, cleaned_exp = clean_auth_cookies(base_ck, base_exp)
+            store.update_account(aid, cookies=cleaned_ck, cookies_exp=cleaned_exp, synced_at=0)
+        engine._last_http_renew.pop(aid, None)
+        invalidate_token_cache(aid)
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except MuseVmResetBlockedError as exc:
+        _cleanup_partial_reset(exc)
+        raise HTTPException(409, str(exc)) from exc
+    except MuseAuthError as exc:
+        _cleanup_partial_reset(exc)
+        store.mark(aid, False, str(exc)[:200])
+        raise HTTPException(401, str(exc)) from exc
+    except (MuseProxyError, MuseGenerationError) as exc:
+        _cleanup_partial_reset(exc)
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _cleanup_partial_reset(exc)
+        raise HTTPException(502, f"VM reset failed: {exc}") from exc
+
+
+@app.post("/admin/quota")
+async def query_any_quota(_=Depends(auth)):
+    """用当前最久未用的可用账号查一次额度（同池账号共享同一 muse.ai 计划的
+    通常只有一人使用时够用；多账号时建议按账号查）。"""
+    acc = store.pick_account(rotate=True)
+    if not acc:
+        raise HTTPException(400, "No available accounts")
+    return await query_quota(acc["id"], _)
+
+
+# ------------------------- 管理：代理池 (Proxy Pool) -------------------------
+_PROXY_REGION_STRIKES_LOCK = threading.Lock()
+_PROXY_REGION_STRIKES: dict[str, list[tuple[float, str]]] = {}
+_PROXY_REGION_STRIKE_INFLIGHT: set[str] = set()
+_PROXY_REGION_STRIKE_WINDOW = 1800.0
+
+
+def _release_and_reconcile_account(acc: dict | None) -> None:
+    """Release an account lease and immediately migrate it if its proxy was quarantined while busy."""
+    if not acc:
+        return
+    ACCOUNT_POOL.release(acc.get("id"))
+    rel_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+    if rel_srv:
+        pe = proxy_pool.find_by_server(rel_srv)
+        if pe is not None and not is_proxy_quality_eligible(pe):
+            _reconcile_disabled_proxies([pe["id"]])
+
+
+def _clear_proxy_region_strikes(server: str | None) -> None:
+    srv = str(server or "").strip()
+    if not srv:
+        return
+    with _PROXY_REGION_STRIKES_LOCK:
+        _PROXY_REGION_STRIKES.pop(srv, None)
+
+
+def _assert_proxy_server_eligible(server: str | None) -> None:
+    """Reject binding or using a pool proxy that failed IP quality checks or is disabled."""
+    srv = str(server or "").strip()
+    if not srv:
+        return
+    pool_entry = proxy_pool.find_by_server(srv)
+    if pool_entry is not None and not is_proxy_quality_eligible(pool_entry):
+        raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+
+
+def _pick_access_probe_cookies() -> dict | None:
+    """Return an unactivated (no hatch_vml) disabled account's hatch_sess for live Meta /access checks."""
+    for a in list(store.accounts):
+        if a.get("enabled", True):
+            continue
+        ck = a.get("cookies")
+        if isinstance(ck, dict) and ck.get("hatch_sess") and not ck.get("hatch_vml"):
+            return {"hatch_sess": ck["hatch_sess"]}
+    return None
+
+
+def _reconcile_all_disabled_proxies() -> dict:
+    """Catch any previously busy accounts still bound to disabled or bad pool proxies."""
+    bad_ids = [
+        e["id"] for e in list(proxy_pool.entries)
+        if not is_proxy_quality_eligible(e)
+    ]
+    return _reconcile_disabled_proxies(bad_ids) if bad_ids else {
+        "migrated_accounts": [],
+        "disabled_accounts": [],
+        "skipped_busy": [],
+    }
+
+
+def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
+    """Migrate accounts off auto-disabled proxies onto healthy pool proxies, never falling back to direct IP."""
+    if not disabled_ids:
+        return {"migrated_accounts": [], "disabled_accounts": [], "skipped_busy": []}
+    bad_entries = [e for e in (proxy_pool.get_entry(pid) for pid in disabled_ids) if e is not None]
+    bad_servers = {str(e.get("server") or "") for e in bad_entries if e.get("server")}
+    if not bad_servers:
+        return {"migrated_accounts": [], "disabled_accounts": [], "skipped_busy": []}
+
+    migrated: list[dict] = []
+    disabled_accs: list[dict] = []
+    skipped_busy: list[str] = []
+    server_to_name = {str(e.get("server") or ""): str(e.get("name") or e.get("id") or "") for e in bad_entries}
+
+    with ACCOUNT_POOL.cond:
+        affected = [
+            a for a in list(store.accounts)
+            if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in bad_servers
+        ]
+        for acc in affected:
+            aid = acc["id"]
+            if aid in ACCOUNT_POOL.busy_accounts:
+                skipped_busy.append(aid)
+                continue
+            bad_srv = str((acc.get("proxy") or {}).get("server") or "")
+            bad_name = server_to_name.get(bad_srv, bad_srv)
+            picked = proxy_pool.pick_proxy(
+                list(store.accounts),
+                allow_sharing=True,
+                exclude_account_id=aid,
+                exclude_servers=bad_servers,
+            )
+            if picked:
+                cfg = picked["config"]
+                store.update_account(
+                    aid,
+                    proxy=cfg,
+                    synced_at=0,
+                    last_keepalive=0,
+                    checked_at=0,
+                    proxy_status={},
+                    note=f"Auto-switched from blocked proxy {bad_name}",
+                )
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                migrated.append({
+                    "account_id": aid,
+                    "label": acc.get("label") or aid,
+                    "from_proxy": bad_name,
+                    "to_proxy": picked["name"],
+                })
+            else:
+                # Keep the old (stopped) proxy binding while disabling the account so flipping
+                # enabled=True by mistake can never leak the host's direct IP.
+                store.update_account(
+                    aid,
+                    enabled=False,
+                    synced_at=0,
+                    last_keepalive=0,
+                    checked_at=0,
+                    proxy_status={},
+                    note=f"Disabled: proxy {bad_name} failed IP check, no healthy fallback",
+                )
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                disabled_accs.append({
+                    "account_id": aid,
+                    "label": acc.get("label") or aid,
+                    "from_proxy": bad_name,
+                })
+    if migrated or disabled_accs:
+        log.warning(
+            "Proxy quarantine reconciled: migrated=%d disabled_accounts=%d skipped_busy=%d",
+            len(migrated), len(disabled_accs), len(skipped_busy),
+        )
+    return {
+        "migrated_accounts": migrated,
+        "disabled_accounts": disabled_accs,
+        "skipped_busy": skipped_busy,
+    }
+
+
+def _record_proxy_region_strike(cur_acc: dict) -> None:
+    """Verify or quarantine a pool proxy after an account hits a Muse region/IP block."""
+    srv = str((cur_acc.get("proxy") or {}).get("server") or "").strip()
+    if not srv:
+        return
+    entry = proxy_pool.find_by_server(srv)
+    if not entry or not entry.get("enabled", True):
+        return
+    pid = entry["id"]
+    now_m = time.monotonic()
+    with _PROXY_REGION_STRIKES_LOCK:
+        hist = [
+            (ts, aid) for ts, aid in _PROXY_REGION_STRIKES.get(srv, [])
+            if now_m - ts <= _PROXY_REGION_STRIKE_WINDOW
+        ]
+        hist.append((now_m, str(cur_acc.get("id") or "")))
+        _PROXY_REGION_STRIKES[srv] = hist
+        distinct_accounts = {aid for _, aid in hist if aid}
+        immediate_quarantine = len(distinct_accounts) >= 2
+        if not immediate_quarantine:
+            if pid in _PROXY_REGION_STRIKE_INFLIGHT:
+                return
+            _PROXY_REGION_STRIKE_INFLIGHT.add(pid)
+
+    def _check_or_quarantine():
+        try:
+            if immediate_quarantine:
+                proxy_pool.mark_bad(
+                    pid,
+                    "Proxy IP blocked by Muse region check",
+                    quality_code="muse_geo_blocked",
+                    disable=True,
+                )
+                _reconcile_disabled_proxies([pid])
+                return
+            tested = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=True,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+            if not (tested.get("status") or {}).get("ok"):
+                _reconcile_disabled_proxies([pid])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Proxy region strike check failed for %s: %s", pid, exc)
+        finally:
+            if not immediate_quarantine:
+                with _PROXY_REGION_STRIKES_LOCK:
+                    _PROXY_REGION_STRIKE_INFLIGHT.discard(pid)
+
+    threading.Thread(target=_check_or_quarantine, daemon=True).start()
+
+
+def _proxies_payload() -> dict:
+    items = proxy_pool.list_public(store.accounts)
+    healthy = sum(1 for p in items if (p.get("status") or {}).get("ok") is True)
+    wg_count = sum(1 for p in items if p.get("kind") == "wireguard")
+    bound_accounts = sum(len(p.get("assigned_accounts") or []) for p in items)
+    return {
+        "proxies": items,
+        "wireproxy_available": proxy_pool.wireproxy_available(),
+        "port_range": [CFG.wg_port_start, CFG.wg_port_end],
+        "max_accounts_per_proxy": proxy_pool.max_accounts_per_proxy,
+        "stats": {
+            "total": len(items),
+            "enabled": sum(1 for p in items if p.get("enabled", True)),
+            "healthy": healthy,
+            "wireguard": wg_count,
+            "bound_accounts": bound_accounts,
+        },
+    }
+
+
+@app.get("/admin/proxies")
+def list_proxies(_=Depends(auth)):
+    return _proxies_payload()
+
+
+def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
+    """Build test counts and optionally reconcile accounts off auto-disabled proxies."""
+    ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
+    disabled_ids = [
+        e["id"] for e in tested
+        if (e.get("status") or {}).get("auto_disabled") is True
+    ]
+    out: dict = {
+        "tested_count": len(tested),
+        "ok_count": ok_count,
+        "auto_disabled_count": len(disabled_ids),
+        "auto_disabled": disabled_ids,
+    }
+    if reconcile:
+        reconciled = _reconcile_disabled_proxies(disabled_ids) if disabled_ids else {
+            "migrated_accounts": [],
+            "disabled_accounts": [],
+            "skipped_busy": [],
+        }
+        out.update(reconciled)
+    return out
+
+
+def _verify_added_proxies(entries: list[dict]) -> tuple[list[dict], dict]:
+    """Run IP quality checks on newly added proxies and immediately quarantine bad ones."""
+    if not entries:
+        return [], _summarize_proxy_tests([])
+    tested = proxy_pool.test_entries(
+        [e["id"] for e in entries],
+        auto_disable_bad=True,
+        access_probe_cookies=_pick_access_probe_cookies(),
+    )
+    return tested, _summarize_proxy_tests(tested)
+
+
+@app.post("/admin/proxies")
+async def add_proxies(req: ProxyPoolAddRequest, _=Depends(auth)):
+    if req.batch and req.batch.strip():
+        def _run_batch():
+            res = proxy_pool.add_batch_text(req.batch)
+            added = list(res["added"])
+            verify_meta: dict = {}
+            if req.verify and added:
+                added, verify_meta = _verify_added_proxies(added)
+            return {
+                "ok": True,
+                "added_count": len(added),
+                "skipped_count": len(res["skipped"]),
+                "errors": res["errors"],
+                "added": [proxy_pool.public_entry(e, store.accounts) for e in added],
+                **verify_meta,
+                **_proxies_payload(),
+            }
+        return await asyncio.to_thread(_run_batch)
+    if not req.server or not req.server.strip():
+        raise HTTPException(400, "Provide a proxy URL or batch list")
+
+    def _run_one():
+        try:
+            entry = proxy_pool.add_http_or_socks(
+                req.server,
+                name=req.name,
+                username=req.username,
+                password=req.password,
+            )
+        except (ProxyPoolError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        verify_meta: dict = {}
+        if req.verify:
+            tested, verify_meta = _verify_added_proxies([entry])
+            if tested:
+                entry = tested[0]
+        return {
+            "ok": True,
+            "proxy": proxy_pool.public_entry(entry, store.accounts),
+            **verify_meta,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run_one)
+
+
+@app.post("/admin/proxies/wireguard")
+async def add_wireguard_proxies(req: ProxyPoolWgRequest, _=Depends(auth)):
+    items: list[tuple[str, str]] = []
+    if req.items:
+        for it in req.items:
+            if it.config and it.config.strip():
+                items.append((it.name, it.config))
+    elif req.config and req.config.strip():
+        items.append((req.name, req.config))
+    if not items:
+        raise HTTPException(400, "Provide at least one WireGuard .conf")
+
+    def _run():
+        added = []
+        errors = []
+        for nm, cfg_txt in items:
+            try:
+                added.append(proxy_pool.add_wireguard(cfg_txt, name=nm))
+            except (ProxyPoolError, ValueError) as exc:
+                errors.append(str(exc))
+        if not added and errors:
+            raise HTTPException(400, errors[0])
+        verify_meta: dict = {}
+        if req.verify and added:
+            added, verify_meta = _verify_added_proxies(added)
+        return {
+            "ok": True,
+            "added_count": len(added),
+            "errors": errors,
+            "added": [proxy_pool.public_entry(e, store.accounts) for e in added],
+            **verify_meta,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/admin/proxies/test-all")
+async def test_all_pool_proxies(auto_disable: bool = True, _=Depends(auth)):
+    def _run():
+        tested = proxy_pool.test_all(
+            only_enabled=True,
+            auto_disable_bad=auto_disable,
+            access_probe_cookies=_pick_access_probe_cookies(),
+        )
+        summary = _summarize_proxy_tests(tested, reconcile=True)
+        return {
+            "ok": True,
+            **summary,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.put("/admin/proxies/settings")
+def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
+    try:
+        proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
+    except ProxyPoolError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True, **_proxies_payload()}
+
+
+@app.post("/admin/proxies/auto-assign")
+def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_factory=ProxyPoolAutoAssignRequest), _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        res = proxy_pool.auto_assign(
+            store,
+            only_unassigned=req.only_unassigned,
+            allow_sharing=req.allow_sharing,
+            exclude_account_ids=ACCOUNT_POOL.busy_accounts,
+        )
+        for item in res["assigned"]:
+            engine._last_http_renew.pop(item["account_id"], None)
+            invalidate_token_cache(item["account_id"])
+        return {"ok": True, **res, **_proxies_payload()}
+
+
+@app.patch("/admin/proxies/{pid}")
+async def patch_pool_proxy(pid: str, req: ProxyPoolPatchRequest, _=Depends(auth)):
+    def _run():
+        prev = proxy_pool.get_entry(pid)
+        was_enabled = bool(prev.get("enabled", True)) if prev else False
+        try:
+            updated = proxy_pool.update_entry(pid, name=req.name, enabled=req.enabled)
+        except ProxyPoolError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not updated:
+            raise HTTPException(404, "Proxy not found")
+        extra: dict = {}
+        if req.enabled is True and not was_enabled:
+            updated = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=True,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+            if (updated.get("status") or {}).get("ok") is True:
+                _clear_proxy_region_strikes(updated.get("server"))
+            extra = _summarize_proxy_tests([updated], reconcile=True)
+        return {
+            "ok": True,
+            "proxy": proxy_pool.public_entry(updated, store.accounts),
+            **extra,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.delete("/admin/proxies/{pid}")
+async def delete_pool_proxy(pid: str, force: bool = False, _=Depends(auth)):
+    def _run():
+        entry = proxy_pool.get_entry(pid)
+        if not entry:
+            raise HTTPException(404, "Proxy not found")
+        with ACCOUNT_POOL.cond:
+            bound = [
+                a for a in store.accounts
+                if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == entry.get("server")
+            ]
+            if bound and not force:
+                raise HTTPException(409, f"{len(bound)} accounts are still bound to this proxy, unbind first or confirm force delete")
+            for a in bound:
+                if a["id"] in ACCOUNT_POOL.busy_accounts:
+                    raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
+            for a in bound:
+                store.update_account(
+                    a["id"],
+                    proxy={},
+                    synced_at=0,
+                    last_keepalive=0,
+                    checked_at=0,
+                    proxy_status={},
+                    ok=None,
+                    note="Proxy removed from pool",
+                )
+                engine._last_http_renew.pop(a["id"], None)
+                invalidate_token_cache(a["id"])
+        proxy_pool.delete_entry(pid)
+        _clear_proxy_region_strikes(entry.get("server"))
+        return {"ok": True, "unbound_count": len(bound), **_proxies_payload()}
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/admin/proxies/{pid}/test")
+async def test_pool_proxy(pid: str, auto_disable: bool = True, _=Depends(auth)):
+    def _run():
+        try:
+            entry = proxy_pool.test_entry(
+                pid,
+                auto_disable_bad=auto_disable,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+        except ProxyPoolError as exc:
+            code = 404 if ("not found" in str(exc).lower() or "不存在" in str(exc)) else 400
+            raise HTTPException(code, str(exc)) from None
+        summary = _summarize_proxy_tests([entry], reconcile=True)
+        return {
+            "ok": bool((entry.get("status") or {}).get("ok")),
+            "auto_disabled": summary["auto_disabled_count"] > 0,
+            "proxy": proxy_pool.public_entry(entry, store.accounts),
+            "migrated_accounts": summary["migrated_accounts"],
+            "disabled_accounts": summary["disabled_accounts"],
+            "skipped_busy": summary["skipped_busy"],
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+# ------------------------- 管理：邀请好友 (Invite) -------------------------
+INVITE_BATCH_JITTER = (1.0, 2.5)
+
+
+def _flatten_invite_item(acc: dict, ok: bool = True, error: str | None = None,
+                         cached: bool = False) -> dict:
+    inv = acc.get("invite") if isinstance(acc.get("invite"), dict) else {}
+    return {
+        "id": acc.get("id"),
+        "label": acc.get("label") or acc.get("id"),
+        "enabled": acc.get("enabled", True),
+        "ok": ok if error is None else False,
+        "cached": cached,
+        "invite_state": inv.get("invite_state"),
+        "code": inv.get("code"),
+        "uses_remaining": inv.get("uses_remaining"),
+        "use_count": inv.get("use_count"),
+        "max_uses": inv.get("max_uses"),
+        "has_redeemed_invite_code": inv.get("has_redeemed_invite_code"),
+        "invite_link": inv.get("invite_link") or ("https://muse.ai/join" if inv else None),
+        "share_text": inv.get("share_text"),
+        "reward": inv.get("reward"),
+        "checked_at": inv.get("checked_at"),
+        "error": error,
+    }
+
+
+def _has_cached_invite(acc: dict | None) -> bool:
+    inv = acc.get("invite") if isinstance(acc, dict) else None
+    return isinstance(inv, dict) and bool(inv.get("checked_at"))
+
+
+def _is_invite_available(item: dict) -> bool:
+    code = str(item.get("code") or "").strip()
+    if not code:
+        return False
+    if str(item.get("invite_state") or "").upper() == "EXHAUSTED":
+        return False
+    rem = item.get("uses_remaining")
+    if rem is not None and int(rem) <= 0:
+        return False
+    return True
+
+
+def _fetch_account_invite_sync(aid: str, force: bool = False) -> dict:
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    if not force and _has_cached_invite(acc):
+        return {
+            "ok": True,
+            "cached": True,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc["invite"],
+        }
+    if not acc.get("cookies"):
+        return {
+            "ok": False,
+            "cached": False,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": "Account has no valid cookies",
+        }
+    try:
+        with _account_operation(aid) as locked_acc:
+            res = engine.fetch_invite_http(
+                locked_acc["cookies"],
+                locked_acc.get("cookies_exp"),
+                proxy=_account_proxy(locked_acc),
+            )
+            updates: dict[str, Any] = {"invite": res["invite"]}
+            if res.get("rotated"):
+                updates["cookies"] = res["cookies"]
+                updates["cookies_exp"] = res["cookies_exp"]
+            updated = store.update_account(aid, **updates) or locked_acc
+            return {
+                "ok": True,
+                "cached": False,
+                "id": aid,
+                "label": updated.get("label") or aid,
+                "enabled": updated.get("enabled", True),
+                "invite": res["invite"],
+            }
+    except HTTPException as exc:
+        return {
+            "ok": False,
+            "cached": False,
+            "busy": exc.status_code == 409,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": str(exc.detail),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "cached": False,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc.get("invite"),
+            "error": str(exc),
+        }
+
+
+def _invite_export_items(
+    only_available: bool = False,
+    refresh: bool = False,
+    force: bool = False,
+    account_id: str = "",
+) -> list[dict]:
+    target_aid = str(account_id or "").strip()
+    if target_aid:
+        one = store.get_account(target_aid)
+        if not one:
+            raise HTTPException(404, "Account not found")
+        accounts_snapshot = [one]
+    else:
+        accounts_snapshot = list(store.accounts)
+
+    items: list[dict] = []
+    fetched_live = 0
+    for a in accounts_snapshot:
+        aid = a["id"]
+        err = None
+        row_ok = True
+        cached = False
+        if refresh:
+            needs_live = force or not _has_cached_invite(a)
+            if needs_live and fetched_live > 0:
+                lo, hi = INVITE_BATCH_JITTER
+                if hi > 0:
+                    time.sleep(random.uniform(lo, hi))
+            res = _fetch_account_invite_sync(aid, force=force)
+            row_ok = bool(res.get("ok"))
+            cached = bool(res.get("cached"))
+            err = res.get("error")
+            if not cached and not err:
+                fetched_live += 1
+        fresh_acc = store.get_account(aid) or a
+        row = _flatten_invite_item(fresh_acc, ok=row_ok, error=err, cached=cached or not refresh)
+        if only_available and not _is_invite_available(row):
+            continue
+        items.append(row)
+    return items
+
+
+@app.post("/admin/accounts/{aid}/invite")
+async def fetch_account_invite(aid: str, force: bool = False, _=Depends(auth)):
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    if not force and _has_cached_invite(acc):
+        return {
+            "ok": True,
+            "cached": True,
+            "id": aid,
+            "label": acc.get("label") or aid,
+            "enabled": acc.get("enabled", True),
+            "invite": acc["invite"],
+        }
+    if not acc.get("cookies"):
+        raise HTTPException(400, "Account has no cookies")
+    res = await asyncio.to_thread(_fetch_account_invite_sync, aid, force)
+    if not res.get("ok"):
+        status = 409 if res.get("busy") else 502
+        raise HTTPException(status, res.get("error") or "Failed to fetch invite code")
+    return res
+
+
+@app.post("/admin/invites/refresh")
+async def refresh_all_invites(force: bool = False, only_available: bool = False, _=Depends(auth)):
+    items = await asyncio.to_thread(
+        _invite_export_items, only_available=only_available, refresh=True, force=force
+    )
+    eligible_count = sum(1 for item in items if _is_invite_available(item))
+    return {"ok": True, "count": len(items), "eligible_count": eligible_count, "items": items}
+
+
+@app.get("/admin/invites/export")
+async def export_invites(
+    format: Literal["json", "csv", "txt", "codes"] = "txt",
+    only_available: bool = False,
+    refresh: bool = False,
+    force: bool = False,
+    account_id: str = "",
+    _=Depends(auth),
+):
+    items = await asyncio.to_thread(
+        _invite_export_items,
+        only_available=only_available,
+        refresh=refresh,
+        force=force,
+        account_id=account_id,
+    )
+    eligible_count = sum(1 for item in items if _is_invite_available(item))
+    if format == "json":
+        return {
+            "exported_at": int(time.time()),
+            "count": len(items),
+            "eligible_count": eligible_count,
+            "items": items,
+        }
+    if format == "codes":
+        lines = [str(item["code"]) for item in items if item.get("code")]
+        body = ("\n".join(lines) + "\n") if lines else ""
+        return Response(
+            content=body,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="muse2api-invite-codes.txt"'},
+        )
+    if format == "txt":
+        lines = []
+        for item in items:
+            code = item.get("code") or "-"
+            rem = item.get("uses_remaining")
+            mx = item.get("max_uses")
+            usage = f"{rem}/{mx}" if rem is not None and mx is not None else "-"
+            state = item.get("invite_state") or ("ERROR" if item.get("error") else "UNKNOWN")
+            link = item.get("invite_link") or "https://muse.ai/join"
+            lines.append(f"{item['label']} | {code} | {usage} | {state} | {link}")
+        body = ("\n".join(lines) + "\n") if lines else ""
+        return Response(
+            content=body,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="muse2api-invites.txt"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "label", "enabled", "invite_state", "code",
+        "uses_remaining", "use_count", "max_uses",
+        "has_redeemed_invite_code", "invite_link", "checked_at",
+    ])
+    for item in items:
+        writer.writerow([
+            item.get("id") or "",
+            item.get("label") or "",
+            item.get("enabled", True),
+            item.get("invite_state") or "",
+            item.get("code") or "",
+            "" if item.get("uses_remaining") is None else item.get("uses_remaining"),
+            "" if item.get("use_count") is None else item.get("use_count"),
+            "" if item.get("max_uses") is None else item.get("max_uses"),
+            "" if item.get("has_redeemed_invite_code") is None else item.get("has_redeemed_invite_code"),
+            item.get("invite_link") or "",
+            "" if item.get("checked_at") is None else item.get("checked_at"),
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="muse2api-invites.csv"'},
+    )
+
+
+# ------------------------- 管理：接入信息 / API Key -------------------------
+def _public_base() -> str:
+    if CFG.public_base:
+        return CFG.public_base.rstrip("/")
+    return tunnel_mgr.active_public_url()
+
+
+class TunnelConfigRequest(BaseModel):
+    mode: Literal["quick", "domain"] | None = None
+    hostname: str | None = None
+    allow_remote_admin: bool | None = None
+    auto_start: bool | None = None
+
+
+@app.get("/admin/tunnel")
+def admin_get_tunnel(_=Depends(auth)):
+    return tunnel_mgr.status()
+
+
+@app.put("/admin/tunnel/config")
+def admin_update_tunnel_config(req: TunnelConfigRequest, _=Depends(auth)):
+    try:
+        return tunnel_mgr.update_config(
+            mode=req.mode,
+            hostname=req.hostname,
+            allow_remote_admin=req.allow_remote_admin,
+            auto_start=req.auto_start,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/admin/tunnel/start")
+async def admin_start_tunnel(req: TunnelConfigRequest | None = Body(default=None), _=Depends(auth)):
+    payload = req or TunnelConfigRequest()
+    try:
+        return await asyncio.to_thread(
+            tunnel_mgr.start,
+            mode=payload.mode,
+            hostname=payload.hostname,
+            allow_remote_admin=payload.allow_remote_admin,
+            auto_start=payload.auto_start,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/admin/tunnel/stop")
+async def admin_stop_tunnel(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.stop)
+
+
+@app.post("/admin/tunnel/cf-login")
+async def admin_tunnel_cf_login(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.start_cf_login)
+
+
+@app.post("/admin/tunnel/cf-login/cancel")
+async def admin_tunnel_cf_login_cancel(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.cancel_cf_login)
+
+
+@app.post("/admin/tunnel/cf-logout")
+async def admin_tunnel_cf_logout(_=Depends(auth)):
+    return await asyncio.to_thread(tunnel_mgr.logout_cf)
+
+
+@app.get("/admin/apikey")
+def get_apikey(_=Depends(auth)):
+    base = _public_base()
+    base_url = f"{base}/v1" if base else ""
+    return {"api_key": CFG.api_key, "base_url": base_url,
+            "models_url": f"{base}/v1/models" if base else "",
+            "media_url": f"{base}/v1/media/{{name}}" if base else "/v1/media/{name}"}
+
+
+@app.post("/admin/apikey/rotate")
+def rotate_apikey(_=Depends(auth)):
+    """生成新的 API Key，写入 .env 并立即生效（不用重启）。"""
+    import secrets
+    new_key = "m2a_" + secrets.token_hex(24)
+    old = CFG.api_key
+    CFG.api_key = new_key
+    _persist_env("MUSE2API_KEY", new_key)
+    return {"ok": True, "api_key": new_key, "previous": old,
+            "message": "New API key active, previous key invalidated"}
+
+
+def _persist_env(key: str, value: str):
+    """把配置写回 .env（保留其它行，原子替换）。"""
+    os.makedirs(CFG.base_dir, exist_ok=True)
+    path = os.path.join(CFG.base_dir, ".env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    found = False
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith(key + "="):
+            lines[i] = f"{key}={value}"
+            found = True
+    if not found:
+        lines.append(f"{key}={value}")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).strip() + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+# ------------------------- 管理：任务 / 媒体 -------------------------
+@app.get("/admin/tasks")
+def admin_tasks(limit: int = 50, _=Depends(auth)):
+    return {"tasks": store.list_tasks(limit)}
+
+
+@app.delete("/admin/tasks/{tid}")
+def del_task(tid: str, _=Depends(auth)):
+    if not store.delete_task(tid):
+        raise HTTPException(404, "Task not found")
+    return {"deleted": True}
+
+
+@app.post("/admin/tasks/clear")
+def clear_tasks(payload: dict = Body(default={}), _=Depends(auth)):
+    return {"removed": store.clear_tasks(int(payload.get("keep") or 0))}
+
+
+@app.get("/admin/media")
+def admin_media(_=Depends(auth)):
+    d = CFG.media_dir
+    items = []
+    if os.path.isdir(d):
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if not os.path.isfile(p):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            stat = os.stat(p)
+            is_video = ext in VIDEO_FORMATS
+            item = {"name": name, "url": media_url(name), "bytes": stat.st_size,
+                    "mtime": int(stat.st_mtime), "kind": "video" if is_video else "image"}
+            if is_video:
+                from urllib.parse import quote
+                item["thumbnail_url"] = f"/v1/media/{quote(name, safe='')}/thumbnail?v={source_version(stat)}"
+            items.append(item)
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"media": items, "count": len(items)}
+
+
+@app.post("/admin/media/delete")
+def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
+    names = payload.get("names", [])
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list):
+        raise HTTPException(400, "names must be an array of filenames")
+    d = CFG.media_dir
+    removed = 0
+    errors = []
+    for name in names:
+        if not isinstance(name, str) or "/" in name or "\\" in name or ".." in name:
+            errors.append(f"Invalid filename: {name}")
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+                _clear_media_thumbnail(name)
+                removed += 1
+            except OSError as e:
+                errors.append(f"{name}: {str(e)}")
+    return {"removed": removed, "errors": errors}
+
+
+@app.delete("/admin/media/{name}")
+def delete_single_media(name: str, _=Depends(auth)):
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(400, "Invalid filename")
+    p = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(p):
+        raise HTTPException(404, "File not found")
+    try:
+        os.remove(p)
+        _clear_media_thumbnail(name)
+        return {"status": "ok", "deleted": name}
+    except OSError as e:
+        raise HTTPException(500, f"Delete failed: {e}")
+
+
+# ------------------------- 前端页面 -------------------------
+def _admin_html() -> str:
+    p = os.path.join(STATIC_DIR, "admin.html")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ("<!doctype html><meta charset=utf-8><body style='background:#0b0f19;"
+                "color:#e6e8ee;font-family:system-ui;padding:40px'>"
+                "<h2>muse2api</h2><p>Admin UI file admin.html is missing.</p>"
+                "<p>Available API endpoints: <code>/v1/images/generations</code>, "
+                "<code>/v1/videos</code></p></body>")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page():
+    return HTMLResponse(_admin_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
+
+
+# ------------------------- 在线引导登录 (Web-streamed Guided Login) -------------------------
+def _guided_login_html() -> str:
+    p = os.path.join(STATIC_DIR, "guided_login.html")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return "<!doctype html><meta charset=utf-8><body>guided_login.html missing</body>"
+
+
+@app.get("/admin/guided-login/capabilities")
+def guided_login_capabilities(_=Depends(auth)):
+    return guided_login_manager.get_capabilities(CFG.chromium)
+
+
+@app.post("/admin/guided-login/start")
+async def guided_login_start(
+    payload: GuidedLoginStartRequest = Body(default_factory=GuidedLoginStartRequest),
+    _=Depends(auth),
+):
+    label = str(payload.label or "").strip()
+    account_id = str(payload.account_id or "").strip()
+    existing = store.get_account(account_id) if account_id else None
+    if account_id and not existing:
+        raise HTTPException(400, f"Account not found: {account_id}")
+
+    mode = payload.proxy_mode
+    if mode is None:
+        if payload.proxy is not None:
+            mode = "proxy"
+        elif existing and existing.get("proxy"):
+            mode = "account"
+        else:
+            mode = "default"
+
+    effective_proxy: dict | None = None
+    should_save_proxy = False
+    if mode == "account":
+        if not (existing and existing.get("proxy")):
+            raise HTTPException(400, "Selected account has no saved proxy")
+        _assert_proxy_server_eligible(existing["proxy"].get("server"))
+        effective_proxy = dict(existing["proxy"])
+    elif mode == "proxy":
+        if payload.proxy_pool_id:
+            pool_entry = proxy_pool.get_entry(str(payload.proxy_pool_id))
+            if not pool_entry:
+                raise HTTPException(404, "Pool proxy not found")
+            if not is_proxy_quality_eligible(pool_entry):
+                raise HTTPException(400, "Selected pool proxy failed IP quality check or is disabled")
+            resolved = proxy_pool.resolve_proxy_config(str(payload.proxy_pool_id))
+            if not resolved:
+                raise HTTPException(404, "Pool proxy not found")
+            effective_proxy = resolved
+            should_save_proxy = bool(payload.save_proxy)
+        else:
+            if payload.proxy is None:
+                raise HTTPException(400, "Proxy URL is required")
+            effective_proxy = payload.proxy.configuration(existing.get("proxy") if existing else None)
+            _assert_proxy_server_eligible(effective_proxy.get("server"))
+            should_save_proxy = bool(payload.save_proxy)
+
+    max_per_proxy = proxy_pool.max_accounts_per_proxy
+    if should_save_proxy and effective_proxy:
+        with ACCOUNT_POOL.cond:
+            prev_server = (existing.get("proxy") or {}).get("server") if existing else None
+            if prev_server != effective_proxy.get("server"):
+                cap_err = proxy_capacity_error(
+                    store.accounts,
+                    effective_proxy,
+                    exclude_account_id=account_id or None,
+                    limit=max_per_proxy,
+                )
+                if cap_err:
+                    raise HTTPException(409, cap_err)
+
+    try:
+        return await guided_login_manager.start_session(
+            store=store,
+            label=label,
+            account_id=account_id,
+            timeout=payload.timeout,
+            headless=payload.headless,
+            configured_chromium=CFG.chromium,
+            proxy=effective_proxy,
+            save_proxy=should_save_proxy,
+            max_accounts_per_proxy=max_per_proxy,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/admin/guided-login/status/{session_id}")
+def guided_login_status(session_id: str, _=Depends(auth)):
+    session = guided_login_manager.get_status(session_id)
+    if session is None:
+        raise HTTPException(404, "Guided login session not found")
+    return session
+
+
+@app.post("/admin/accounts/{aid}/open-browser")
+async def open_account_browser(
+    aid: str,
+    payload: OpenAccountBrowserRequest = Body(default_factory=OpenAccountBrowserRequest),
+    _=Depends(auth),
+):
+    """Open an interactive remote Chromium session pre-loaded with this account's cookies and proxy."""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Account not found")
+    start_url = str(payload.start_url or "").strip()
+    if start_url and not start_url.startswith("https://"):
+        raise HTTPException(400, "start_url must use https://")
+    effective_proxy = dict(acc["proxy"]) if acc.get("proxy") else None
+    try:
+        return await guided_login_manager.start_session(
+            store=store,
+            label=str(acc.get("label") or "").strip() or aid,
+            account_id=aid,
+            timeout=payload.timeout,
+            headless=True,
+            configured_chromium=CFG.chromium,
+            proxy=effective_proxy,
+            save_proxy=False,
+            start_url=start_url or "https://muse.ai/",
+            mode="browse",
+            initial_cookies=dict(acc.get("cookies") or {}),
+            initial_cookies_exp=dict(acc.get("cookies_exp") or {}),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/admin/guided-login/sync/{session_id}")
+async def guided_login_sync(session_id: str, close: bool = False, _=Depends(auth)):
+    if guided_login_manager.get_status(session_id) is None:
+        raise HTTPException(404, "Guided login session not found")
+    return await guided_login_manager.sync_session_cookies(session_id, close_after=close)
+
+
+@app.post("/admin/guided-login/cancel/{session_id}")
+async def guided_login_cancel(session_id: str, _=Depends(auth)):
+    cancelled = await guided_login_manager.cancel_session(session_id)
+    if not cancelled:
+        raise HTTPException(404, "Guided login session not found")
+    return {"ok": True, "status": "cancelled"}
+
+
+@app.get("/guided-login/{session_id}", response_class=HTMLResponse)
+def guided_login_page(session_id: str, token: str = ""):
+    if not guided_login_manager.verify_session_token(session_id, token):
+        raise HTTPException(403, "Guided login link invalid or expired")
+    return HTMLResponse(
+        _guided_login_html(),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.websocket("/admin/guided-login/ws/{session_id}")
+async def guided_login_ws(websocket: WebSocket, session_id: str):
+    token = websocket.query_params.get("token", "")
+    if not guided_login_manager.verify_session_token(session_id, token):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    await guided_login_manager.attach_viewer(session_id, websocket)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            await guided_login_manager.handle_viewer_message(session_id, msg)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        guided_login_manager.detach_viewer(session_id, websocket)
+
+
+# ------------------------- 批量自动导入 (email|pass|2fa) -------------------------
+def _auto_import_http_test_sync(aid: str) -> dict[str, Any]:
+    acc = store.get_account(aid)
+    if not acc:
+        return {"ok": False, "message": "Account not found"}
+    if (acc.get("proxy") or {}).get("server"):
+        try:
+            res = test_account_proxy(aid, None, None)
+            return {
+                "ok": bool(res.get("ok")),
+                "proxy_reachable": res.get("proxy_reachable"),
+                "exit_ip": res.get("exit_ip"),
+                "session_ok": res.get("session_ok"),
+                "workspace_status": res.get("workspace_status"),
+                "message": str(res.get("message") or ""),
+            }
+        except HTTPException as exc:
+            return {"ok": False, "message": str(exc.detail)}
+    with _account_operation(aid) as current:
+        try:
+            checked = engine.renew_session_http(
+                current.get("cookies") or {},
+                current.get("cookies_exp"),
+                wake_vm=False,
+                proxy=None,
+            )
+            return {
+                "ok": True,
+                "proxy_reachable": None,
+                "session_ok": True,
+                "workspace_status": checked.get("status"),
+                "message": "Muse session valid (default network)",
+            }
+        except MuseAuthError:
+            return {"ok": False, "session_ok": False, "message": "Muse session authentication failed"}
+        except MuseSessionUnavailable as exc:
+            _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
+            return {"ok": False, "session_ok": False, "message": str(exc)[:200]}
+        except (MuseProxyError, MuseGenerationError) as exc:
+            return {"ok": False, "session_ok": False, "message": str(exc)[:200]}
+
+
+async def _auto_import_http_test(aid: str) -> dict[str, Any]:
+    return await asyncio.to_thread(_auto_import_http_test_sync, aid)
+
+
+async def _auto_import_browser_test(aid: str) -> dict[str, Any]:
+    try:
+        res = await test_account(aid, None)
+    except HTTPException as exc:
+        return {"ok": False, "message": str(exc.detail)}
+    if isinstance(res, JSONResponse):
+        try:
+            data = json.loads(bytes(res.body).decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            data = {"ok": False, "message": "Failed to parse test response"}
+    else:
+        data = res if isinstance(res, dict) else {"ok": False, "message": "Unexpected test response format"}
+    quota = data.get("quota") if isinstance(data.get("quota"), dict) else None
+    return {
+        "ok": bool(data.get("ok")),
+        "message": str(data.get("message") or ""),
+        "quota_found": bool(quota and quota.get("found")),
+        "weekly_used_pct": quota.get("weekly_used_pct") if quota else None,
+        "plan": quota.get("plan") if quota else None,
+        "quota_error": data.get("quota_error"),
+    }
+
+
+def _read_import_lines(secret: SecretStr) -> str:
+    raw = secret.get_secret_value()
+    if len(raw) > 200000:
+        raise HTTPException(413, "Payload too large, import in smaller batches")
+    return raw
+
+
+@app.post("/admin/auto-import/parse")
+def auto_import_parse(payload: AutoImportParseRequest, _=Depends(auth)):
+    raw = _read_import_lines(payload.lines)
+    creds, errors = parse_import_lines(raw)
+    existing_accounts = list(store.accounts)
+    preview = []
+    for c in creds:
+        matched = find_existing_account_by_label(existing_accounts, c.email)
+        preview.append({
+            "line": c.line,
+            "email": c.email,
+            "has_2fa": c.has_2fa,
+            "proxy": public_proxy(c.proxy),
+            "existing_id": matched["id"] if matched else None,
+        })
+        c.wipe()
+    return {"count": len(preview), "items": preview, "errors": errors}
+
+
+@app.post("/admin/auto-import/start")
+async def auto_import_start(payload: AutoImportStartRequest, _=Depends(auth)):
+    raw = _read_import_lines(payload.lines)
+    creds, errors = parse_import_lines(raw)
+    if errors:
+        for c in creds:
+            c.wipe()
+        first = errors[0]
+        raise HTTPException(400, f"Line {first['line']}: {first['error']}")
+    if not creds:
+        raise HTTPException(400, "No valid account lines found")
+    try:
+        return await auto_import_manager.start_job(
+            creds=creds,
+            store=store,
+            proxy_pool=proxy_pool,
+            guided_manager=guided_login_manager,
+            http_test_fn=_auto_import_http_test,
+            browser_test_fn=_auto_import_browser_test,
+            configured_chromium=CFG.chromium,
+            upsert_by_label=payload.upsert_by_label,
+            proxy_mode=payload.proxy_mode,
+            allow_proxy_sharing=payload.allow_proxy_sharing,
+            run_http_test=payload.run_http_test,
+            run_browser_test=payload.run_browser_test,
+            timeout=payload.timeout,
+        )
+    except RuntimeError as exc:
+        for c in creds:
+            c.wipe()
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        for c in creds:
+            c.wipe()
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/admin/auto-import/latest")
+def auto_import_latest(_=Depends(auth)):
+    return {"job": auto_import_manager.get_latest_job()}
+
+
+@app.get("/admin/auto-import/status/{job_id}")
+def auto_import_status(job_id: str, _=Depends(auth)):
+    job = auto_import_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Auto-import job not found")
+    return job
+
+
+@app.get("/admin/auto-import/screenshot/{job_id}/{index}")
+def auto_import_screenshot(job_id: str, index: int, _=Depends(auth)):
+    path = auto_import_manager.get_screenshot_path(job_id, index, CFG.data_dir)
+    if not path:
+        raise HTTPException(404, "Error screenshot not found")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/auto-import/resume/{job_id}")
+def auto_import_resume(job_id: str, _=Depends(auth)):
+    job = auto_import_manager.resume_current(job_id)
+    if job is None:
+        raise HTTPException(404, "No running job to resume")
+    return job
+
+
+@app.post("/admin/auto-import/skip/{job_id}")
+async def auto_import_skip(job_id: str, _=Depends(auth)):
+    job = await auto_import_manager.skip_current(job_id, guided_login_manager)
+    if job is None:
+        raise HTTPException(404, "No active account row to skip")
+    return job
+
+
+@app.post("/admin/auto-import/cancel/{job_id}")
+async def auto_import_cancel(job_id: str, _=Depends(auth)):
+    job = await auto_import_manager.cancel_job(job_id, guided_login_manager)
+    if job is None:
+        raise HTTPException(404, "Auto-import job not found")
+    return job
+
+
+
+# ------------------------- 账号自动保活与静默续期 -------------------------
+KEEPALIVE_LOCK = asyncio.Lock()
+KEEPALIVE_STATE = {
+    "running": False,
+    "last_run": None,
+    "last_result": None,
+    "next_run": None,
+}
+
+
+def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
+    """Verify the upstream session through this account's saved route."""
+    try:
+        with _account_operation(aid) as acc:
+            if not acc.get("cookies"):
+                return {"ok": False, "id": aid, "label": acc.get("label", aid), "error": "Account has no valid cookies"}
+            res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True,
+                                            **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
+            store.update_account(
+                aid,
+                cookies=res["cookies"],
+                cookies_exp=res["cookies_exp"],
+                ok=True if res.get("ok") else False,
+                synced_at=int(time.time()),
+            )
+            vm_state = res.get("vm_state") or "RUNNING"
+            store.touch_keepalive(
+                aid, True,
+                _format_keepalive_note(vm_state, bool(res.get("one_tap_renewed")), auto=True),
+            )
+            quota = acc.get("quota")
+            now_ts = int(time.time())
+            need_http_quota = bool(
+                check_quota
+                or (
+                    res.get("vm_id")
+                    and (
+                        not isinstance(quota, dict)
+                        or not quota.get("found")
+                        or not quota.get("weekly_reset_at")
+                        or (now_ts - int(quota.get("checked_at") or 0)) >= 1800
+                        or int(quota.get("weekly_reset_at") or 0) <= now_ts
+                    )
+                )
+            )
+            if need_http_quota:
+                try:
+                    quota = _fetch_account_quota_http(
+                        aid, res["cookies"], res["cookies_exp"],
+                        proxy=_account_proxy(acc), timeout=8.0,
+                    )
+                except Exception as qe:  # noqa: BLE001
+                    log.debug("HTTP 静默刷新账号 %s 额度跳过: %s", aid, qe)
+                    if check_quota and GEN_LOCK.acquire(blocking=False):
+                        try:
+                            engine.start()
+                            quota = engine.quota(res["cookies"], res["cookies_exp"],
+                                                 account_id=aid)
+                            if not quota.get("found"):
+                                raise MuseGenerationError("Could not read quota from Muse, kept previous cache")
+                            quota["checked_at"] = int(time.time())
+                            store.update_account(aid, quota=quota)
+                        except Exception as bqe:  # noqa: BLE001
+                            log.warning("读取账号 %s 额度失败: %s", aid, bqe)
+                        finally:
+                            GEN_LOCK.release()
+            updated = store.get_account(aid) or {}
+            updated_exp = updated.get("cookies_exp") or {}
+            return {
+                "ok": True,
+                "id": aid,
+                "label": acc.get("label", aid),
+                "vm_id": res.get("vm_id"),
+                "vm_state": vm_state,
+                "wake_ok": res.get("wake_ok"),
+                "one_tap_renewed": bool(res.get("one_tap_renewed")),
+                "expires_at": updated.get("expires_at"),
+                "sess_expires_at": updated_exp.get("hatch_sess"),
+                "onetap_expires_at": updated_exp.get("__Host-hatch_one_tap"),
+                "quota": quota,
+            }
+    except HTTPException as exc:
+        return {"ok": False, "id": aid, "busy": exc.status_code == 409, "error": str(exc.detail)}
+    except MuseAuthError as exc:
+        store.touch_keepalive(aid, False, f"Keep-alive auth failed: {str(exc)[:200]}")
+        return {"ok": False, "id": aid, "error": str(exc)}
+    except MuseSessionUnavailable as exc:
+        _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
+        store.touch_keepalive(aid, None, f"Keep-alive unconfirmed (status kept): {str(exc)[:200]}")
+        return {"ok": False, "id": aid, "error": str(exc), "cookies_rotated": exc.rotated}
+    except Exception as exc:
+        store.touch_keepalive(aid, None, f"Keep-alive unconfirmed (status kept): {str(exc)[:200]}")
+        return {"ok": False, "id": aid, "error": str(exc)}
+
+
+async def run_keepalive_all(force: bool = False) -> dict:
+    """执行账号保活：force=True 时强制刷新所有启用账号，否则刷新临期/未检账号并保持 VM 热备。"""
+    async with KEEPALIVE_LOCK:
+        now = int(time.time())
+        KEEPALIVE_STATE["running"] = True
+        KEEPALIVE_STATE["last_run"] = now
+        results = []
+        skipped = []
+
+        try:
+            include_disabled = getattr(CFG, "keepalive_disabled_accounts", False)
+            accounts = [a for a in store.list_accounts() if include_disabled or a.get("enabled", True)]
+            for a in accounts:
+                aid = a["id"]
+                label = a.get("label", aid)
+                exp_at = a.get("expires_at")
+                last_ka = a.get("last_keepalive") or 0
+
+                needs_run = (
+                    force
+                    or not last_ka
+                    or bool(a.get("one_tap_due"))
+                    or ((now - last_ka) > 6 * 3600 and
+                        (not exp_at or exp_at - now < 36 * 3600 or
+                         a.get("ok") is not True))
+                )
+                if not needs_run:
+                    skipped.append({"id": aid, "label": label, "reason": "会话充足且近期已保活"})
+                    continue
+
+                log.info("【自动保活】正在为账号 %s (%s) 执行静默续期与 VM 唤醒...", label, aid)
+                res = await asyncio.to_thread(_probe_account_sync, aid, False)
+                results.append(res)
+                log.info("【自动保活】账号 %s 执行结果: ok=%s expires_at=%s", label, res.get("ok"), res.get("expires_at"))
+                await asyncio.sleep(0.5)
+
+            summary = {
+                "checked_at": now,
+                "refreshed_count": len(results),
+                "refreshed": results,
+                "skipped_count": len(skipped),
+                "skipped": skipped,
+            }
+            KEEPALIVE_STATE["last_result"] = summary
+            KEEPALIVE_STATE["next_run"] = now + 900
+            return summary
+        finally:
+            KEEPALIVE_STATE["running"] = False
+
+
+def _warmup_browser_sync():
+    """后台静默预热浏览器与首个可用账号的 WebSocket 隧道，使重启后首条请求也秒回。"""
+    if getattr(CFG, "transport", "auto") != "browser":
+        return
+    if getattr(engine, "current_acc_id", None) and engine.page is not None:
+        return
+    if not GEN_LOCK.acquire(blocking=False):
+        return
+    acc = None
+    try:
+        acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False)
+        log.info("【浏览器预热】正在后台预热账号 %s (%s) 的热备标签页...", acc.get("label"), acc["id"])
+        _bind_account_proxy(acc)
+        refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False) or acc
+        engine.start()
+        engine.ensure_page(refreshed["cookies"], refreshed.get("cookies_exp"), account_id=acc["id"])
+        log.info("【浏览器预热】账号 %s (%s) 热备标签页与 WebSocket 已就绪", acc.get("label"), acc["id"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【浏览器预热】预热异常: %s", exc)
+    finally:
+        # Warmup runs in a worker thread; do not retain its account reservation or page.
+        engine.close_current_page()
+        _clear_account_proxy()
+        if acc:
+            ACCOUNT_POOL.release(acc["id"])
+        GEN_LOCK.release()
+
+
+def _cleanup_storage_sync() -> dict:
+    """定期回收残留临时下载目录，并按可选 MUSE2API_MEDIA_RETENTION_DAYS 清理超期媒体文件。"""
+    now = time.time()
+    removed_temp = 0
+    removed_media = 0
+    dl_ttl = getattr(CFG, "download_temp_ttl", 7200) or 7200
+    if os.path.isdir(CFG.download_dir):
+        for name in os.listdir(CFG.download_dir):
+            p = os.path.join(CFG.download_dir, name)
+            try:
+                if now - os.stat(p).st_mtime > dl_ttl:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                    removed_temp += 1
+            except OSError:
+                pass
+    retention_days = getattr(CFG, "media_retention_days", 0) or 0
+    if retention_days > 0 and os.path.isdir(CFG.media_dir):
+        cutoff = now - retention_days * 86400
+        for name in os.listdir(CFG.media_dir):
+            p = os.path.join(CFG.media_dir, name)
+            try:
+                if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
+                    os.remove(p)
+                    _clear_media_thumbnail(name)
+                    removed_media += 1
+            except OSError:
+                pass
+    if os.path.isdir(CFG.data_dir):
+        for name in os.listdir(CFG.data_dir):
+            if name.startswith("tmp") and len(name) >= 9:
+                p = os.path.join(CFG.data_dir, name)
+                try:
+                    if os.path.isfile(p) and (now - os.stat(p).st_mtime) > 3600:
+                        os.remove(p)
+                        removed_temp += 1
+                except OSError:
+                    pass
+    # Clean orphan thumbnails whose source media file was already deleted.
+    thumb_dir = os.path.join(CFG.data_dir, "thumbnails")
+    if os.path.isdir(thumb_dir) and os.path.isdir(CFG.media_dir):
+        live_hashes = {hashlib.sha256(n.encode("utf-8")).hexdigest() for n in os.listdir(CFG.media_dir)}
+        for tname in os.listdir(thumb_dir):
+            prefix = tname.split("-", 1)[0]
+            if len(prefix) == 64 and prefix not in live_hashes:
+                try:
+                    os.remove(os.path.join(thumb_dir, tname))
+                    removed_temp += 1
+                except OSError:
+                    pass
+    if removed_temp or removed_media:
+        log.info("【存储回收】已清理临时下载目录 %d 项，超期媒体 %d 项", removed_temp, removed_media)
+    store.flush(checkpoint=True)
+    warm_pool_count()
+    _trim_memory(force=True)
+    return {"removed_temp": removed_temp, "removed_media": removed_media}
+
+
+async def _keepalive_loop():
+    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态（48h VM 保活 + 30d One-Tap 免密续签）。"""
+    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟（已启用 One-Tap 30d/90d 自动免密续签）")
+    await asyncio.sleep(1)
+    try:
+        await asyncio.to_thread(_cleanup_storage_sync)
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(_check_update_sync, True)
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(_warmup_browser_sync)
+    except Exception as e:  # noqa: BLE001
+        log.warning("【浏览器预热】异常: %s", e)
+    tick = 0
+    while True:
+        tick += 1
+        if tick % 4 == 0:
+            try:
+                await asyncio.to_thread(_cleanup_storage_sync)
+            except Exception:
+                pass
+            try:
+                def _sweep_proxies():
+                    proxy_pool.test_all(
+                        only_enabled=True,
+                        auto_disable_bad=True,
+                        access_probe_cookies=_pick_access_probe_cookies(),
+                    )
+                    _reconcile_all_disabled_proxies()
+                await asyncio.to_thread(_sweep_proxies)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Periodic proxy IP quality sweep error: %s", e)
+        try:
+            await asyncio.to_thread(_check_update_sync, True)
+        except Exception:
+            pass
+        try:
+            await run_keepalive_all(force=False)
+        except Exception as e:  # noqa: BLE001
+            log.error("【自动保活守护进程】轮询异常: %s", e)
+        await asyncio.sleep(900)
+
+
+@app.post("/admin/accounts/keepalive")
+async def trigger_keepalive_all(force: bool = True, _=Depends(auth)):
+    """管理员手动触发一次全账号保活续期。"""
+    if KEEPALIVE_STATE["running"]:
+        return {"status": "busy", "message": "Keep-alive is already running"}
+    return await run_keepalive_all(force=force)
+
+
+@app.post("/admin/accounts/{aid}/keepalive")
+async def trigger_keepalive_single(aid: str, _=Depends(auth)):
+    """手动针对单个账号执行保活续期。"""
+    return await asyncio.to_thread(_probe_account_sync, aid, False)
+
+
+@app.get("/admin/keepalive/status")
+def get_keepalive_status(_=Depends(auth)):
+    """获取保活守护协程状态。"""
+    return KEEPALIVE_STATE
+
+
+# ------------------------- 仓库实时更新检测、通知与一键在线升级 -------------------------
+REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "HadesDev99/muse2api")
+if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO_SLUG):
+    raise ValueError("Invalid MUSE2API_REPOSITORY")
+REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
+REPO_URL = f"https://github.com/{REPO_SLUG}"
+MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
+TRACKED_REPO_PATHS = [
+    "app.py", "src", "docs", "skills", "web", "rust-worker", "desktop", "deploy", "tools",
+    "pyproject.toml", "README.md", "CONTRIBUTING.md", "SECURITY.md", "version.json",
+    "requirements.txt", "Dockerfile", "docker-compose.yml", ".env.example",
+    ".gitignore", "LICENSE",
+]
+_UPDATE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _read_env_key(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    path = os.path.join(CFG.base_dir, ".env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f.read().splitlines():
+                s = ln.strip()
+                if s.startswith(key + "="):
+                    return s.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _read_local_version() -> dict:
+    p = os.path.join(BASE_DIR, "version.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            obj = json.load(f)
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return {"version": "1.5.0", "highlights": []}
+
+
+def _installed_sha_file() -> str:
+    return os.path.join(CFG.data_dir, ".installed_sha")
+
+
+def _git(args: list[str], timeout: int = 30):
+    import subprocess
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={BASE_DIR}", *args],
+        cwd=BASE_DIR,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def _ensure_git_repo(token: str = ""):
+    """确保 BASE_DIR 已初始化为绑定 HadesDev99/muse2api 的 Git 仓库。"""
+    git_dir = os.path.join(BASE_DIR, ".git")
+    remote_url = f"https://x-access-token:{token}@github.com/{REPO_SLUG}.git" if token else f"{REPO_URL}.git"
+    if not os.path.isdir(git_dir):
+        _git(["init", "-b", "main"])
+        _git(["remote", "add", "origin", remote_url])
+    else:
+        _git(["remote", "set-url", "origin", remote_url])
+    _git(["config", "user.name", "HadesDev99"])
+    _git(["config", "user.email", "HadesDev99@users.noreply.github.com"])
+
+
+def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
+    """A check is read-only. Report installed files and remote state separately."""
+    now = time.time()
+    if not force and _UPDATE_CACHE["data"] and now - _UPDATE_CACHE["ts"] < 90:
+        return _UPDATE_CACHE["data"]
+    import requests
+    from urllib.parse import quote
+    local = _read_local_version()
+    local_version = str(local.get("version") or "unknown")
+    local_sha = os.environ.get("MUSE2API_BUILD_SHA", "").strip()
+    has_git = os.path.exists(os.path.join(BASE_DIR, ".git"))
+    if not local_sha and has_git:
+        result = _git(["rev-parse", "HEAD"])
+        if result.returncode == 0:
+            local_sha = result.stdout.strip()
+    if not local_sha and os.path.isfile(_installed_sha_file()):
+        with open(_installed_sha_file()) as f:
+            local_sha = f.read().strip()
+    local_sha = local_sha[:7]
+    local_dirty = False
+    if has_git:
+        changed = _git(["status", "--porcelain", "--", *TRACKED_REPO_PATHS])
+        local_dirty = changed.returncode == 0 and bool(changed.stdout.strip())
+    remote_version, remote_sha, remote_commit, remote_msg, remote_time = "", "", "", "", ""
+    commits, highlights, highlights_en, highlights_vi, errors = [], [], [], [], []
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "muse2api-updater"}
+    token = _read_env_key("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        response = requests.get(
+            f"https://api.github.com/repos/{REPO_SLUG}/commits",
+            params={"sha": REPO_REF, "per_page": 5}, headers=headers, timeout=6)
+        response.raise_for_status()
+        raw_commits = response.json()
+        remote_commit = raw_commits[0]["sha"] if raw_commits else ""
+        for commit in raw_commits:
+            info = commit.get("commit") or {}
+            commits.append({"sha": commit["sha"][:7], "message": info.get("message", "").split("\n")[0],
+                            "date": (info.get("committer") or {}).get("date", ""),
+                            "url": commit.get("html_url") or REPO_URL})
+        if commits:
+            remote_sha, remote_msg, remote_time = (commits[0][k] for k in ("sha", "message", "date"))
+    except Exception:
+        errors.append("Failed to fetch remote commits")
+    # Pin release notes and version to the same commit as the reported remote SHA.
+    try:
+        response = requests.get(
+            f"https://raw.githubusercontent.com/{REPO_SLUG}/{quote(remote_commit or REPO_REF, safe='')}/version.json",
+            timeout=6)
+        response.raise_for_status()
+        remote = response.json()
+        remote_version = str(remote.get("version") or "")
+        highlights = list(remote.get("highlights") or [])
+        highlights_en = list(remote.get("highlights_en") or [])
+        highlights_vi = list(remote.get("highlights_vi") or [])
+    except Exception:
+        errors.append("Failed to fetch remote version")
+    verified = bool(local_sha and remote_sha and remote_version)
+    local_ver_t = tuple(int(x) for x in re.findall(r"\d+", local_version))
+    remote_ver_t = tuple(int(x) for x in re.findall(r"\d+", remote_version))
+    if local_ver_t and remote_ver_t and local_ver_t != remote_ver_t:
+        has_update = remote_ver_t > local_ver_t
+    else:
+        has_update = bool((local_sha and remote_sha and local_sha != remote_sha) or
+                          (remote_version and local_version != remote_version))
+    data = {"repo_url": REPO_URL, "repo_ref": REPO_REF, "has_git": has_git,
+            "local_version": local_version, "local_sha": local_sha,
+            "remote_version": remote_version, "remote_sha": remote_sha, "remote_commit": remote_commit,
+            "remote_msg": remote_msg, "remote_time": remote_time,
+            "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,
+            "local_dirty": local_dirty,
+            "check_error": "; ".join(errors), "managed_deployment": MANAGED_DEPLOYMENT,
+            "highlights": highlights, "highlights_en": highlights_en, "highlights_vi": highlights_vi,
+            "recent_commits": commits, "checked_at": int(now)}
+    _UPDATE_CACHE.update(ts=now, data=data)
+    return data
+
+
+def _upgrade_from_github_sync() -> dict:
+    """Explicit upgrades pin one verified remote commit and preserve deployment data."""
+    if MANAGED_DEPLOYMENT:
+        raise HTTPException(409, "Managed image deployment, rebuild container to update")
+    if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.snapshot_tasks()):
+        raise HTTPException(409, "Tasks are still running, wait before updating")
+    import requests
+    import tarfile
+    target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", target):
+        raise HTTPException(502, "Could not verify remote commit, update aborted")
+    upgraded_via = ""
+    try:
+        _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
+        for command in (["fetch", "origin", REPO_REF],
+                        ["checkout", "-f", target, "--", "."],
+                        ["reset", "--mixed", target]):
+            result = _git(command, timeout=45)
+            result.check_returncode()
+        upgraded_via = "git"
+    except Exception as exc:
+        log.warning("Git 更新未完成，尝试固定提交归档 (%s)", type(exc).__name__)
+    if not upgraded_via:
+        response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
+        if response.status_code != 200:
+            raise HTTPException(502, f"Failed to download update package (HTTP {response.status_code})")
+        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
+            for member in archive.getmembers():
+                parts = member.name.split("/", 1)
+                if len(parts) < 2 or not parts[1]:
+                    continue
+                rel = parts[1].replace("\\", "/")
+                if rel.startswith("/") or ".." in rel.split("/") or rel == ".env" or rel.startswith("data/") or rel.startswith(".git/"):
+                    continue
+                path = os.path.join(BASE_DIR, rel)
+                if member.isdir():
+                    os.makedirs(path, exist_ok=True)
+                elif member.isfile():
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with archive.extractfile(member) as source, open(path, "wb") as out:
+                        out.write(source.read())
+        upgraded_via = "tarball"
+    # Record what was installed, never a newer remote HEAD observed after the download.
+    with open(_installed_sha_file(), "w") as f:
+        f.write(target)
+    _UPDATE_CACHE["ts"] = 0.0
+    status = _check_update_sync(force=True, _auto_upgrade=False)
+    status["local_sha"] = target[:7]
+    status["has_update"] = bool(status.get("remote_sha") and status["remote_sha"] != target[:7])
+    status["up_to_date"] = not status["has_update"] if status.get("remote_sha") else None
+    return {"ok": True, "via": upgraded_via, "installed_sha": target,
+            "message": f"Installed version {_read_local_version().get('version')} ({target[:7]})", "status": status}
+
+
+@app.get("/admin/update/check")
+@app.get("/admin/repo/status")
+async def admin_check_update(force: bool = False, _=Depends(auth)):
+    """供所有已部署节点实时检测 GitHub 官方仓库是否有新版本更新。"""
+    return await asyncio.to_thread(_check_update_sync, force)
+
+
+@app.post("/admin/update/upgrade")
+@app.post("/admin/repo/pull")
+async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
+    """一键从 GitHub 官方仓库拉取最新更新并自动平滑重启服务。"""
+    res = await asyncio.to_thread(_upgrade_from_github_sync)
+    restart = payload.get("restart", True) if isinstance(payload, dict) else True
+    if restart:
+        def _delayed_restart():
+            time.sleep(0.5)
+            try:
+                tunnel_mgr.stop_all()
+            except Exception:
+                pass
+            try:
+                engine.stop()
+            except Exception:
+                pass
+            os._exit(0)
+        threading.Thread(target=_delayed_restart, daemon=True).start()
+    return res
+
+
+@app.post("/admin/repo/push")
+async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
+    """维护者专用：将当前节点核心代码推送到 GitHub 仓库（自动过滤 .env 与 data 目录）。"""
+    msg = (payload.get("message") or "").strip() or f"chore: sync update ({time.strftime('%Y-%m-%d %H:%M:%S')})"
+    new_token = (payload.get("github_token") or "").strip()
+    if new_token:
+        _persist_env("GITHUB_TOKEN", new_token)
+        os.environ["GITHUB_TOKEN"] = new_token
+    token = new_token or _read_env_key("GITHUB_TOKEN")
+
+    def _do_push():
+        _ensure_git_repo(token)
+        existing_paths = [p for p in TRACKED_REPO_PATHS if os.path.exists(os.path.join(BASE_DIR, p))]
+        _git(["add", "--", *existing_paths])
+        st = _git(["status", "--porcelain", "--", *existing_paths])
+        committed = False
+        if st.stdout.strip():
+            c_res = _git(["commit", "-m", msg])
+            if c_res.returncode != 0:
+                err_c = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                               (c_res.stderr or c_res.stdout or "").strip())
+                raise HTTPException(500, f"Git commit failed: {err_c[:300]}")
+            committed = True
+        p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
+        if p_res.returncode != 0:
+            err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                         (p_res.stderr or p_res.stdout or "").strip())
+            raise HTTPException(500, f"Git push failed: {err[:300]}")
+        _UPDATE_CACHE["ts"] = 0.0
+        status = _check_update_sync(force=True)
+        return {
+            "ok": True,
+            "committed": committed,
+            "message": "Committed and pushed to GitHub",
+            "status": status,
+        }
+
+    return await asyncio.to_thread(_do_push)
+
+
+@app.on_event("startup")
+async def _startup():
+    from concurrent.futures import ThreadPoolExecutor
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=min(1024, max(32, CFG.max_concurrency + 16))))
+    try:
+        await asyncio.to_thread(rust_bridge.start, CFG)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【Rust 引擎】启动异常: %s", exc)
+    for task in list(store.tasks.values()):
+        if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
+            store.update_task(task["id"], status="failed", error="Interrupted by server restart, please resubmit")
+    try:
+        await asyncio.to_thread(proxy_pool.start_all)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("【代理池】启动初始化异常: %s", exc)
+    try:
+        await asyncio.to_thread(tunnel_mgr.start_if_configured)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[tunnel] Auto-start error: %s", exc)
+    if _seed_overload_from_tasks(store.list_tasks(200)):
+        log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
+    if not CFG.api_key:
+        import secrets
+        new_key = "m2a_" + secrets.token_hex(24)
+        CFG.api_key = new_key
+        _persist_env("MUSE2API_KEY", new_key)
+        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+    asyncio.create_task(_keepalive_loop())
+
+
+@app.on_event("shutdown")
+def _shutdown():
+    tunnel_mgr.stop_all()
+    rust_bridge.stop()
+    close_warm_connections()
+    store.flush(checkpoint=True)
+    proxy_pool.stop_all()
+    engine.stop()

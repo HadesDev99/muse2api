@@ -14,6 +14,7 @@ FROM python:3.11-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     MALLOC_ARENA_MAX=2 \
+    PYTHONPATH=/app/src \
     MUSE2API_HOME=/app \
     MUSE2API_HOST=0.0.0.0 \
     MUSE2API_PORT=18610 \
@@ -47,7 +48,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Sao chép mã nguồn và các thư mục cần thiết
-COPY admin.html guided_login.html app.py auto_import.py cdp.py config.py engine.py guided_login.py noise_client.py rust_bridge.py store.py proxy.py proxy_pool.py tunnel.py generation_timing.py thumbnails.py version.json chat_protocol.py mcp_server.py schema_validator.py thread_cache.py ./
+COPY pyproject.toml version.json ./
+COPY src/ ./src/
 COPY deploy/ ./deploy/
 COPY tools/ ./tools/
 
@@ -59,4 +61,4 @@ VOLUME ["/app/data"]
 EXPOSE 18610
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "2048"]
+CMD ["python", "-m", "uvicorn", "muse2api.app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "2048"]

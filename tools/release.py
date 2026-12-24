@@ -30,6 +30,7 @@ FORBIDDEN_PUNCT_RE = re.compile(r"[\u00b7\u2014\u2013]| - ")
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
 VERSION_JSON = ROOT / "version.json"
+PYPROJECT_TOML = ROOT / "pyproject.toml"
 WEB_PKG_JSON = ROOT / "web" / "package.json"
 RUST_CARGO_TOML = ROOT / "rust-worker" / "Cargo.toml"
 TAURI_CONF_JSON = ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
@@ -59,6 +60,7 @@ RELEASE_PYTHON_TESTS = (
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
+    "test_agent_compat.py",
     "test_runtime_settings.py",
     "test_release_tooling.py",
 )
@@ -81,47 +83,48 @@ def run(
     )
 
 
-def _read_cargo_version(path: Path) -> str:
-    in_pkg = False
+def _read_toml_version(path: Path, section: str = "[package]") -> str:
+    in_sec = False
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if stripped.startswith("["):
-            in_pkg = stripped == "[package]"
+            in_sec = stripped == section
             continue
-        if in_pkg:
+        if in_sec:
             m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
             if m:
                 return m.group(1)
-    raise ValueError(f"Could not find [package] version in {path}")
+    raise ValueError(f"Could not find {section} version in {path}")
 
 
-def _write_cargo_version(path: Path, version: str) -> None:
+def _write_toml_version(path: Path, version: str, section: str = "[package]") -> None:
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    in_pkg = False
+    in_sec = False
     replaced = False
     out: list[str] = []
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("["):
-            in_pkg = stripped == "[package]"
-        elif in_pkg and not replaced and re.match(r'^version\s*=\s*"[^"]+"', stripped):
+            in_sec = stripped == section
+        elif in_sec and not replaced and re.match(r'^version\s*=\s*"[^"]+"', stripped):
             line = re.sub(r'^(version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", line, count=1)
             replaced = True
         out.append(line)
     if not replaced:
-        raise ValueError(f"Could not update [package] version in {path}")
+        raise ValueError(f"Could not update {section} version in {path}")
     path.write_text("".join(out), encoding="utf-8")
 
 
 def read_versions(root: Path = ROOT) -> dict[str, str]:
     return {
         "version.json": json.loads((root / "version.json").read_text(encoding="utf-8"))["version"],
+        "pyproject.toml": _read_toml_version(root / "pyproject.toml", "[project]"),
         "web/package.json": json.loads((root / "web" / "package.json").read_text(encoding="utf-8"))["version"],
-        "rust-worker/Cargo.toml": _read_cargo_version(root / "rust-worker" / "Cargo.toml"),
+        "rust-worker/Cargo.toml": _read_toml_version(root / "rust-worker" / "Cargo.toml", "[package]"),
         "desktop/src-tauri/tauri.conf.json": json.loads(
             (root / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
         )["version"],
-        "desktop/src-tauri/Cargo.toml": _read_cargo_version(root / "desktop" / "src-tauri" / "Cargo.toml"),
+        "desktop/src-tauri/Cargo.toml": _read_toml_version(root / "desktop" / "src-tauri" / "Cargo.toml", "[package]"),
     }
 
 
@@ -177,8 +180,9 @@ def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -
     tc_data["version"] = version
     tc_path.write_text(json.dumps(tc_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    _write_cargo_version(root / "rust-worker" / "Cargo.toml", version)
-    _write_cargo_version(root / "desktop" / "src-tauri" / "Cargo.toml", version)
+    _write_toml_version(root / "pyproject.toml", version, "[project]")
+    _write_toml_version(root / "rust-worker" / "Cargo.toml", version, "[package]")
+    _write_toml_version(root / "desktop" / "src-tauri" / "Cargo.toml", version, "[package]")
 
     cargo = shutil.which("cargo")
     if cargo and rebuild_admin:
@@ -192,7 +196,7 @@ def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -
                     check=False,
                 )
 
-    print(f"[release] Synced all 5 version files to {version} (updated_at={today})", flush=True)
+    print(f"[release] Synced all 6 version files to {version} (updated_at={today})", flush=True)
     if rebuild_admin:
         run([sys.executable, str(root / "tools" / "build_admin.py")], cwd=root)
 
@@ -256,7 +260,7 @@ def run_checks(
 
     py_bin = Path(sys.executable) if use_current_python else ensure_build_python()
     base_env = os.environ.copy()
-    base_env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{ROOT / 'tests'}"
+    base_env["PYTHONPATH"] = f"{ROOT / 'src'}{os.pathsep}{ROOT}{os.pathsep}{ROOT / 'tests'}"
     for name in RELEASE_PYTHON_TESTS:
         run([str(py_bin), str(ROOT / "tests" / name)], env=base_env)
 
@@ -636,7 +640,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Standardized Muse2API release tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_bump = sub.add_parser("bump", help="Sync all 5 version files and rebuild admin.html")
+    p_bump = sub.add_parser("bump", help="Sync all 6 version files and rebuild admin.html")
     p_bump.add_argument("version", help="Target semver version (for example 2.0.3)")
     p_bump.add_argument("--no-admin", action="store_true", help="Skip rebuilding admin.html")
 

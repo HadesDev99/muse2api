@@ -12,8 +12,9 @@ from unittest.mock import patch
 
 def check(root, home, observe):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY='test-only')
+    sys.path.insert(0, str(root / "src"))
     sys.path.insert(0, str(root))
-    import app
+    from muse2api import app
     import requests
     checks = 0
 
@@ -120,8 +121,8 @@ def check(root, home, observe):
         print('page', body, error_name)
 
     # 验证 store 与 engine 的核心 cookie 定义严格一致，防止双处维护产生漂移
-    import store as store_module
-    import engine as engine_module
+    from muse2api import store as store_module
+    from muse2api import engine as engine_module
     expect(store_module.ESSENTIAL_COOKIES == engine_module.ESSENTIAL_COOKIES, 'store and engine ESSENTIAL_COOKIES must match exactly')
 
     # 验证缺少 hatch_gw 时，账号依然判定 essential_ok 并支持正常入库与预续签

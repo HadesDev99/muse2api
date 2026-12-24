@@ -9,12 +9,13 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 with tempfile.TemporaryDirectory() as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("video_rolling_cooldown_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("video_rolling_cooldown_candidate", ROOT / "src" / "muse2api" / "app.py")
     app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)
@@ -446,5 +447,39 @@ with tempfile.TemporaryDirectory() as home:
     assert int(app.store.get_account(pre_acc["id"]).get("use_count") or 0) == uses_before + 1
     mock_chat_q.assert_called_once()
     print("PASS: rolling 7d video cooldown, single-counted chat, and non-interfering async HTTP quota refresh")
+
+    # 13. Per-account video_enabled=False excludes account from Video while keeping Image & Chat active.
+    app.store.update_account(a1["id"], video_enabled=False)
+    app.store.update_account(a2["id"], video_enabled=False)
+    app.store.update_account(a3["id"], video_enabled=False)
+    app.store.update_account(a4["id"], video_enabled=False)
+    assert app.store.pick_account(kind="video", record_use=False) is None
+    assert not app.store.has_non_cooling_video_account()
+    assert app.store.pick_account(kind="image", record_use=False) is not None
+    assert app.store.pick_account(kind="chat", record_use=False) is not None
+    app.store.update_account(a2["id"], video_enabled=True)
+    app.store.clear_video_cooldown(a2["id"])
+    picked_vid = app.store.pick_account(kind="video", record_use=False)
+    assert picked_vid and picked_vid["id"] == a2["id"]
+    print("PASS: per-account video_enabled=False isolates Video without blocking Image/Chat")
+
+    # 14. Multilingual pending-media detection + fail-safe language-agnostic daemon active probe.
+    for ptxt in (
+        "5秒の動画を生成しています。",
+        "5초 영상을 생성 중입니다.",
+        "Estoy generando el video de 5 segundos.",
+        "กำลังสร้างวิดีโอ 5 วินาทีอยู่ครับ",
+        "Sedang membuat video 5 detik.",
+    ):
+        assert app.engine._media_status_pending(ptxt), f"missed pending: {ptxt}"
+    from muse2api.noise_client import NoiseClient
+    ns = NoiseClient.__new__(NoiseClient)
+    ns.request = lambda *_a, **_kw: (200, {}, b'{"active_turn_count":0,"runtime_work":{"active_count":1}}')
+    assert ns._is_daemon_actively_working() is True
+    ns.request = lambda *_a, **_kw: (200, {}, b'{"active_turn_count":0,"runtime_work":{"active_count":0}}')
+    assert ns._is_daemon_actively_working() is False
+    ns.request = lambda *_a, **_kw: (502, {}, b"bad gateway")
+    assert ns._is_daemon_actively_working() is False
+    print("PASS: multilingual pending-media and fail-safe daemon active probe")
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

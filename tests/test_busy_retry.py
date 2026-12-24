@@ -7,12 +7,13 @@ import tempfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 with tempfile.TemporaryDirectory() as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("busy_retry_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("busy_retry_candidate", ROOT / "src" / "muse2api" / "app.py")
     app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)

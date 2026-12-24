@@ -6,14 +6,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
+sys.path.insert(0, _REPO_ROOT)
 
 os.environ["MUSE2API_DATA_DIR"] = tempfile.mkdtemp(prefix="muse2api_tc_")
 os.environ["MUSE2API_KEY"] = "tc-test-key"
 
-import app
-import noise_client
-from thread_cache import ThreadCache
+from muse2api import app
+from muse2api import noise_client
+from muse2api.thread_cache import ThreadCache
 
 
 async def _asgi_post(path: str, payload: dict, headers: dict[str, str] | None = None):
@@ -116,7 +118,7 @@ class NoiseClientSessionTests(unittest.TestCase):
                 return 409, [], b'{"error":"busy"}'
             return 200, [], b'{"ok":true}'
 
-        with patch("rust_bridge.is_running", return_value=False), \
+        with patch("muse2api.rust_bridge.is_running", return_value=False), \
              patch.object(noise_client.time, "sleep", return_value=None), \
              patch.object(client, "connect", return_value=None), \
              patch.object(client, "request", side_effect=fake_req), \
@@ -128,9 +130,9 @@ class NoiseClientSessionTests(unittest.TestCase):
 
     def test_delete_session_returns_rust_false_without_python_retry(self):
         client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
-        with patch("rust_bridge.is_running", return_value=True), \
+        with patch("muse2api.rust_bridge.is_running", return_value=True), \
              patch.object(client, "_fetch_credentials", return_value={"vm_id": "v", "token": "t"}), \
-             patch("rust_bridge.delete_session_via_rust", return_value=False) as mock_rust, \
+             patch("muse2api.rust_bridge.delete_session_via_rust", return_value=False) as mock_rust, \
              patch.object(client, "connect") as mock_conn:
             self.assertFalse(client.delete_session("sess-false"))
         mock_rust.assert_called_once()
@@ -165,7 +167,7 @@ class NoiseClientSessionTests(unittest.TestCase):
     def test_generate_handles_seq_events_without_name_error(self):
         client = noise_client.NoiseClient(app.engine, {"hatch_sess": "x"})
         nd = json.dumps({"seq": 5, "event": "delta.presentation", "payload": {"data": {"images": [{"path": "workspace/out.png"}]}}}) + "\n"
-        with patch("rust_bridge.is_running", return_value=False), \
+        with patch("muse2api.rust_bridge.is_running", return_value=False), \
              patch.object(client, "connect", return_value=None), \
              patch.object(client, "_prepare_items", return_value=([{"type": "text", "text": "draw a cat"}], set(), [])), \
              patch.object(client, "_post_chat_stream", return_value="sess-img"), \
@@ -189,7 +191,7 @@ class NoiseClientSessionTests(unittest.TestCase):
         nd_body = "\n".join(nd_lines) + "\n"
         meta = {}
 
-        with patch("rust_bridge.is_running", return_value=False), \
+        with patch("muse2api.rust_bridge.is_running", return_value=False), \
              patch.object(client, "connect", return_value=None), \
              patch.object(client, "_prepare_items", return_value=([{"type": "text", "text": "new prompt"}], set(), [])), \
              patch.object(client, "_post_chat_stream", return_value="sess-existing"), \

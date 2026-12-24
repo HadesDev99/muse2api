@@ -50,6 +50,7 @@ class ThreadEntry:
     created_at: float = 0.0
     last_used: float = 0.0
     expires_at: float = 0.0
+    tool_nonce: str | None = None
 
 
 class ThreadCache:
@@ -142,6 +143,7 @@ class ThreadCache:
         baseline_seq: int = 0,
         session_key: str | None = None,
         ttl_seconds: int | None = None,
+        tool_nonce: str | None = None,
     ) -> list[ThreadEntry]:
         """Store or update a session entry; return any evicted/replaced entries."""
         now = self._now()
@@ -178,6 +180,7 @@ class ThreadCache:
                 created_at=now,
                 last_used=now,
                 expires_at=now + ttl,
+                tool_nonce=tool_nonce,
             )
 
             while len(self._entries) > self.max_entries:

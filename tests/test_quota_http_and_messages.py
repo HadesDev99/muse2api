@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 FLIGHT_OK = (
@@ -23,7 +24,7 @@ FLIGHT_OK = (
 
 with tempfile.TemporaryDirectory() as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("quota_http_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("quota_http_candidate", ROOT / "src" / "muse2api" / "app.py")
     app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)
@@ -59,7 +60,7 @@ with tempfile.TemporaryDirectory() as home:
 
     app.MuseEngine._SUBSCRIPTION_ACTION_ID = "deadbeef"
     app.MuseEngine._SUBSCRIPTION_ACTION_DISCOVERED_AT = None
-    with patch.object(app.engine_mod if hasattr(app, "engine_mod") else sys.modules["engine"],
+    with patch.object(app.engine_mod if hasattr(app, "engine_mod") else sys.modules["muse2api.engine"],
                       "_muse_http_request", side_effect=fake_http):
         res = app.MuseEngine.fetch_quota_http({"hatch_sess": "fixture"})
     assert res["ok"] is True and res["quota"]["weekly_reset_at"] == 1798566242

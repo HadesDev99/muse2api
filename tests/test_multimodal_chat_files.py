@@ -7,14 +7,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
+sys.path.insert(0, _REPO_ROOT)
 
 os.environ["MUSE2API_DATA_DIR"] = tempfile.mkdtemp(prefix="muse2api_mm_")
 os.environ["MUSE2API_KEY"] = "mm-test-key"
 
-import app
-import engine
-import noise_client
+from muse2api import app
+from muse2api import engine
+from muse2api import noise_client
 
 
 async def _asgi_post(path: str, payload: dict):

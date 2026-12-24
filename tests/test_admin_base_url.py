@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 
-SOURCE = Path(__file__).resolve().parent.parent / "app.py"
+SOURCE = Path(__file__).resolve().parent.parent / "src" / "muse2api" / "app.py"
 
 
 class Response:
@@ -67,8 +67,10 @@ def normalize_root(base_url):
 async def check(source, home, public_base):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only", MUSE2API_PUBLIC_BASE=public_base)
-    sys.path.insert(0, str(source.parent))
-    for name in ("config", "store", "engine", "cdp"):
+    src_dir = source.parents[1]
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    for name in ("muse2api.config", "muse2api.store", "muse2api.engine", "muse2api.cdp"):
         sys.modules.pop(name, None)          # config reads MUSE2API_* at import
     spec = importlib.util.spec_from_file_location("admin_base_url_test_target", source)
     module = importlib.util.module_from_spec(spec)

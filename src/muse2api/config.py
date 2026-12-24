@@ -3,9 +3,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
-_DEFAULT_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _detect_default_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    pkg_dir = Path(__file__).resolve().parent
+    if pkg_dir.parent.name == "src" and (pkg_dir.parents[1] / "version.json").is_file():
+        return str(pkg_dir.parents[1])
+    return os.getcwd()
+
+
+_DEFAULT_BASE_DIR = _detect_default_base_dir()
 
 
 def _load_dotenv():
@@ -153,6 +165,10 @@ class Config:
     # Built-in zero-dependency MCP server (POST /mcp + mcp_server.py stdio CLI)
     mcp_enabled: bool = field(
         default_factory=lambda: _env("MUSE2API_MCP_ENABLED", "1").strip() != "0")
+
+    # Deterministic RTK tool-output compression for coding agents (saves 20 to 40% tokens)
+    rtk_compress_enabled: bool = field(
+        default_factory=lambda: _env("MUSE2API_RTK_COMPRESS", "1").strip() != "0")
 
     # 用量估算（默认关闭）。muse.ai 网页不返回 token 数，所以 usage 默认全是 0。
     # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses、/v1/messages）

@@ -5,11 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-from cdp import CDP, CDPError
+from muse2api.cdp import CDP, CDPError
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--html", default=str(ROOT / "admin.html"))
+parser.add_argument("--html", default=str(ROOT / "src" / "muse2api" / "static" / "admin.html"))
 parser.add_argument("--screenshots", type=Path)
 parser.add_argument("--probe-only", action="store_true")
 args = parser.parse_args()
@@ -573,6 +574,28 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     time.sleep(0.05)
                 aa_hits = [e for e in events if e["path"] == "/admin/proxies/auto-assign"]
                 check(len(aa_hits) == 1 and aa_hits[0]["body"] == {"only_unassigned": True, "allow_sharing": True}, f"Auto Assign POST payload mismatch: {aa_hits}")
+
+            # Docs tab: verify Full Docs / Agent Skill card, GitHub curl commands, preview toggle, and responsive width
+            page.js("document.querySelector('[data-nav=\"docs\"]').click()")
+            wait("!!document.querySelector('[data-testid=\"docs-skill-card\"]')")
+            docs_text = page.js("document.querySelector('[data-tab-panel=\"docs\"]').innerText")
+            check("raw.githubusercontent.com/HadesDev99/muse2api/main/skills/muse2api/SKILL.md" in docs_text, f"{lang}: GitHub skill curl URL missing in Docs tab")
+            check("\u00b7" not in docs_text and "\u2014" not in docs_text and "\u2013" not in docs_text, f"{lang}: forbidden dash/middot in Docs tab")
+            check(not re.search(r"[\u3400-\u9fff]", docs_text), f"{lang}: CJK leaked into Docs tab")
+            if lang == "vi":
+                page.js("document.querySelector('[data-testid=\"docs-preview-toggle\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"docs-full-preview\"]')")
+                preview_text = page.js("document.querySelector('[data-testid=\"docs-full-preview\"]').innerText")
+                for marker in ("/v1/chat/completions", "/v1/images/tasks", "/v1/videos", "/mcp", "X-Muse2api-Tool-Protocol"):
+                    check(marker in preview_text, f"Docs full skill preview missing {marker}")
+                for sw in [1440, 390]:
+                    page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                    time.sleep(0.1)
+                    d_overflow = page.js("document.documentElement.scrollWidth")
+                    check(d_overflow <= sw + 1, f"Docs tab overflows viewport {sw}: {d_overflow}")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                page.js("document.querySelector('[data-testid=\"docs-preview-toggle\"]').click()")
+                wait("!document.querySelector('[data-testid=\"docs-full-preview\"]')")
 
             # Settings tab: verify smart collapse, Chat/Tool Call toggle, Tunnel setup UI, zero dashes/CJK, and responsive width
             page.js("document.querySelector('[data-nav=\"settings\"]').click()")

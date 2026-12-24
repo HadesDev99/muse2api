@@ -79,7 +79,8 @@ class Client:
 async def check(source, home):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only", MUSE2API_PUBLIC_BASE="")
-    sys.path.insert(0, str(source.parent))
+    src_dir = source.parents[1] if source.parent.name == "muse2api" else source.parent
+    sys.path.insert(0, str(src_dir))
     spec = importlib.util.spec_from_file_location("image_api_test_target", source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -281,6 +282,6 @@ async def check(source, home):
 
 
 if __name__ == "__main__":
-    source = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "app.py"
+    source = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "src" / "muse2api" / "app.py"
     with tempfile.TemporaryDirectory(prefix="muse-image-api-test-") as home:
         asyncio.run(check(source, home))

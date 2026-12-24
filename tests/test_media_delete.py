@@ -9,8 +9,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-SOURCE = ROOT / "app.py"
+SOURCE = ROOT / "src" / "muse2api" / "app.py"
 
 
 class Response:

@@ -8,10 +8,11 @@ parser=argparse.ArgumentParser()
 parser.add_argument('--source',type=Path,default=Path(__file__).resolve().parents[1])
 parser.add_argument('--probe-only',action='store_true')
 args=parser.parse_args()
+sys.path.insert(0,str(args.source / 'src'))
 sys.path.insert(0,str(args.source))
 with tempfile.TemporaryDirectory(prefix='muse-proxy-status-') as home:
  os.environ.update(MUSE2API_HOME=home,MUSE2API_PROFILE_ROOT=home,MUSE2API_KEY='fixture-only')
- import app
+ from muse2api import app
  original={'server':'socks5://127.0.0.1:1080','username':'fixture','password':'fixture-secret'}
  candidate={'server':'socks5://127.0.0.1:1081','username':'draft','password':'draft-secret'}
  @contextmanager

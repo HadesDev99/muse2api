@@ -574,6 +574,107 @@ fn open_data_dir(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Resu
         .map_err(|e| e.to_string())
 }
 
+fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut s = line.to_string();
+        for prefix in [
+            "MUSE2API_KEY=",
+            "MUSE2API_ADMIN_PASSWORD=",
+            "GITHUB_TOKEN=",
+            "PrivateKey =",
+            "PrivateKey=",
+            "Authorization: Bearer ",
+            "x-api-key: ",
+        ] {
+            if let Some(idx) = s.find(prefix) {
+                let mut end = idx + prefix.len();
+                while end < s.len() && s.as_bytes()[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let tail = &s[end..];
+                let stop = tail
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'')
+                    .unwrap_or(tail.len());
+                s.replace_range(end..end + stop, "[REDACTED]");
+            }
+        }
+        for key in ["hatch_sess=", "hatch_vml=", "m2a_"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(key) {
+                let idx = search_from + rel;
+                let end = idx + key.len();
+                let tail = &s[end..];
+                let stop = tail
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'' || c == ',')
+                    .unwrap_or(tail.len());
+                s.replace_range(end..end + stop, "[REDACTED]");
+                search_from = end + "[REDACTED]".len();
+            }
+        }
+        // Mask proxy credentials like http://user:pass@host or socks5://user:pass@host
+        for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(scheme) {
+                let start = search_from + rel + scheme.len();
+                let tail = &s[start..];
+                let end_url = tail
+                    .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+                    .unwrap_or(tail.len());
+                let authority = &tail[..end_url];
+                let host_part = authority.split('/').next().unwrap_or(authority);
+                if let Some(at_pos) = host_part.find('@') {
+                    if host_part[..at_pos].contains(':') {
+                        s.replace_range(start..start + at_pos, "[REDACTED]");
+                        search_from = start + "[REDACTED]".len();
+                        continue;
+                    }
+                }
+                search_from = start;
+            }
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out
+}
+
+#[tauri::command]
+fn copy_diagnostic_report(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+    let status = state
+        .status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| BootStatus {
+            phase: "unknown".to_string(),
+            message: String::new(),
+            port: DEFAULT_API_PORT,
+            error: None,
+        });
+    let log_tail = fs::read_to_string(&state.log_path)
+        .map(|txt| {
+            let lines: Vec<&str> = txt.lines().collect();
+            let start = lines.len().saturating_sub(60);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_else(|_| "(desktop.log not found)".to_string());
+
+    let raw = format!(
+        "Muse2API Desktop Diagnostic Report\nVersion: {}\nOS: {} ({})\nPort: {}\nPhase: {}\nMessage: {}\nError: {}\n\nRecent desktop.log (last 60 lines):\n{}",
+        app.package_info().version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        status.port,
+        status.phase,
+        status.message,
+        status.error.as_deref().unwrap_or("(none)"),
+        log_tail,
+    );
+    let safe = redact_sensitive_text(&raw);
+    let _ = app.clipboard().write_text(safe.clone());
+    Ok(safe)
+}
+
 #[tauri::command]
 async fn desktop_check_update(app: AppHandle) -> Result<DesktopUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
@@ -683,6 +784,7 @@ pub fn run() {
             get_boot_status,
             restart_backend,
             open_data_dir,
+            copy_diagnostic_report,
             desktop_check_update,
             desktop_install_update
         ])
@@ -912,4 +1014,28 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_sensitive_text;
+
+    #[test]
+    fn redact_strips_secrets_and_preserves_plain_urls() {
+        let sample = concat!(
+            "MUSE2API_KEY=m2a_supersecret12345\n",
+            "Cookie: hatch_sess=sess_abc; hatch_vml=vml_xyz\n",
+            "PrivateKey = AABBCCDDEEFF=\n",
+            "proxy=socks5://alice:pw123@203.0.113.5:1080\n",
+            "safe=https://example.com:8080/users/alice@example.com\n"
+        );
+        let clean = redact_sensitive_text(sample);
+        assert!(!clean.contains("supersecret12345"));
+        assert!(!clean.contains("sess_abc"));
+        assert!(!clean.contains("vml_xyz"));
+        assert!(!clean.contains("AABBCCDDEEFF"));
+        assert!(!clean.contains("alice:pw123"));
+        assert!(clean.contains("203.0.113.5:1080"));
+        assert!(clean.contains("https://example.com:8080/users/alice@example.com"));
+    }
 }

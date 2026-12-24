@@ -150,6 +150,7 @@
     <pre id="errorBox" class="error-box"></pre>
     <div id="actions" class="actions">
       <button id="btnRetry" class="primary" type="button">Thử khởi động lại</button>
+      <button id="btnCopyError" type="button">Copy báo cáo lỗi</button>
       <button id="btnDataDir" type="button">Mở thư mục dữ liệu</button>
     </div>
     <div id="meta" class="meta">Đang kiểm tra cổng cục bộ...</div>
@@ -203,6 +204,26 @@
         await invoke("restart_backend");
       } catch (err) {
         render({ phase: "error", message: "Khởi động lại thất bại", error: String(err) });
+      }
+    });
+
+    document.getElementById("btnCopyError").addEventListener("click", async () => {
+      const btn = document.getElementById("btnCopyError");
+      const orig = btn.textContent;
+      try {
+        const text = await invoke("copy_diagnostic_report");
+        if (text && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        btn.textContent = "Đã copy báo cáo lỗi";
+        setTimeout(() => { btn.textContent = orig; }, 2200);
+      } catch (_) {
+        const fallback = errorBox.textContent || statusText.textContent || "";
+        if (fallback && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(fallback).catch(() => {});
+          btn.textContent = "Đã copy lỗi";
+          setTimeout(() => { btn.textContent = orig; }, 2200);
+        }
       }
     });
 

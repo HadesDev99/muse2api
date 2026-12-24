@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-import guided_login
-import proxy_pool
-import rust_bridge
+from muse2api import guided_login
+from muse2api import proxy_pool
+from muse2api import rust_bridge
 
 
 class _FakeProc:

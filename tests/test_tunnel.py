@@ -18,9 +18,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-import tunnel  # noqa: E402
+from muse2api import tunnel  # noqa: E402
 
 
 def _make_fake_cert_pem(zone_id: str = "z1234567890", account_id: str = "a1234567890") -> str:
@@ -503,9 +504,9 @@ class TunnelAsgiGuardTests(unittest.TestCase):
                 MUSE2API_PUBLIC_BASE="",
             )
             try:
-                for name in ("config", "store", "engine", "cdp", "tunnel"):
+                for name in ("muse2api.config", "muse2api.store", "muse2api.engine", "muse2api.cdp", "muse2api.tunnel"):
                     sys.modules.pop(name, None)
-                spec = importlib.util.spec_from_file_location("tunnel_asgi_target", ROOT / "app.py")
+                spec = importlib.util.spec_from_file_location("tunnel_asgi_target", ROOT / "src" / "muse2api" / "app.py")
                 mod = importlib.util.module_from_spec(spec)
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="m2a-invite-test-")
 os.environ.update(
@@ -20,10 +21,10 @@ os.environ.update(
     MUSE2API_KEY="invite-test-key",
 )
 
-import app  # noqa: E402
-import engine as engine_mod  # noqa: E402
-from engine import MuseAuthError, MuseEngine, MuseProxyError  # noqa: E402
-import store as store_mod  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api import engine as engine_mod  # noqa: E402
+from muse2api.engine import MuseAuthError, MuseEngine, MuseProxyError  # noqa: E402
+from muse2api import store as store_mod  # noqa: E402
 from test_media_delete import Client, Response  # noqa: E402
 
 

@@ -3,10 +3,12 @@ import os,sys,tempfile,asyncio,json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 home=tempfile.TemporaryDirectory()
 os.environ.update(MUSE2API_HOME=home.name,MUSE2API_PROFILE_ROOT=home.name,MUSE2API_KEY='test-only')
-import app,requests
+import requests
+from muse2api import app
 req=app.AccountRequest(cookies={'hatch_sess':'fixture'})
 result=app.add_account(req)
 assert result['essential_missing']==[] and result['warning']==''

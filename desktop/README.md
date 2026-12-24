@@ -11,10 +11,10 @@ Bên trong gồm `.env` (chứa `MUSE2API_KEY` tự sinh lần đầu), `data/mu
 
 ## Quy trình release chuẩn qua PR
 
-Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 5 file phiên bản, build lại `admin.html`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
+Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 6 file phiên bản (`version.json`, `pyproject.toml`, `web/package.json`, `rust-worker/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`), build lại `src/muse2api/static/admin.html`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
 
 ```bash
-# 1. Tạo nhánh release và đồng bộ phiên bản mới (5 file version + build admin.html)
+# 1. Tạo nhánh release và đồng bộ phiên bản mới (6 file version + build admin.html)
 git checkout -b release/v2.0.7
 python3 tools/release.py bump 2.0.7
 

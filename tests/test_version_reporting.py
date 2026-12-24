@@ -12,11 +12,12 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix='muse-scheduler-test-')
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY='scheduler-test', MUSE2API_AUTO_UPDATE='0')
-import app
+from muse2api import app
 
 
 class VersionReportingTests(unittest.TestCase):

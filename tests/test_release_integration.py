@@ -11,12 +11,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT / "src"))
 sys.path.insert(0,str(ROOT))
 HOME=tempfile.TemporaryDirectory(prefix='m2a-release-integration-')
 os.environ.update(MUSE2API_HOME=HOME.name,MUSE2API_PROFILE_ROOT=HOME.name,MUSE2API_KEY='fixture-only')
-import app
+from muse2api import app
 import requests
-from store import Store
+from muse2api.store import Store
 from test_media_delete import Client
 
 COMMIT='b'*40
@@ -49,10 +50,11 @@ class ReleaseIntegrationTests(unittest.TestCase):
 
     def test_new_modules_are_in_docker_and_maintainer_copy_lists(self):
         docker=(ROOT/'Dockerfile').read_text()
-        for name in ['generation_timing.py','thumbnails.py']:
-            self.assertIn(name,docker);self.assertIn(name,app.TRACKED_REPO_PATHS)
-        for name in ['GENERATION_QUEUE.md','VERSION_REPORTING.md']:
-            self.assertIn(name,app.TRACKED_REPO_PATHS)
+        self.assertIn('COPY src/ ./src/',docker)
+        self.assertIn('src',app.TRACKED_REPO_PATHS)
+        self.assertIn('docs',app.TRACKED_REPO_PATHS)
+        for rel in ['src/muse2api/generation_timing.py','src/muse2api/thumbnails.py','docs/GENERATION_QUEUE.md','docs/VERSION_REPORTING.md']:
+            self.assertTrue((ROOT/rel).is_file(),rel)
 
     def test_queue_put_preflight_is_allowed(self):
         async def check():

@@ -1,0 +1,49 @@
+# Contributing to Muse2API
+
+## Repository Layout
+
+- `src/muse2api/`: FastAPI backend, scheduler, SQLite store, proxy pool, Noise client, and built-in MCP server.
+- `src/muse2api/static/`: Packaged `admin.html` (compiled from `web/`) and `guided_login.html`.
+- `rust-worker/`: Tokio Rust Noise WebSocket sidecar (`muse-noise-worker`).
+- `web/`: Admin UI source (React, Vite, Tailwind CSS, shadcn/ui).
+- `desktop/`: Tauri v2 desktop wrapper for macOS and Windows.
+- `skills/muse2api/`: Public AI Agent Skill (`SKILL.md`).
+- `docs/`: Architecture and runtime design notes.
+- `tools/`: Build, packaging, and PR-first release scripts.
+- `tests/`: Offline Python, Node.js, and Chromium layout verification suites.
+
+## Local Development
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e . --no-build-isolation --no-deps
+
+# Start backend locally
+uvicorn muse2api.app:app --reload --host 127.0.0.1 --port 18610
+
+# Rebuild single-file admin UI after editing web/ or skills/muse2api/SKILL.md
+python3 tools/build_admin.py
+```
+
+## Running Tests
+
+```bash
+python3 tools/build_admin.py --check
+node tests/test_vi_localization.mjs
+node tests/test_admin_api_error_messages.mjs
+(cd rust-worker && cargo test)
+python3 tools/release.py check --skip-layout --use-current-python
+```
+
+## Pull Request & Release Workflow
+
+1. Create a feature or release branch from `main` (never push directly to `main`).
+2. Keep all user-facing Admin UI strings, docs, and `version.json` highlights clean in Vietnamese and English (zero CJK leaks, zero middle dots or em/en dashes).
+3. For releases, follow the PR-first flow in [desktop/README.md](desktop/README.md):
+   - `git checkout -b release/vX.Y.Z`
+   - `python3 tools/release.py bump X.Y.Z`
+   - Update `version.json` highlights (`highlights`, `highlights_en`, `highlights_vi`)
+   - Commit, push, and open the PR via `python3 tools/release.py pr X.Y.Z`
+   - Merge once CI is green, pull `main`, and run `python3 tools/release.py publish X.Y.Z`
