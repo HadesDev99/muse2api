@@ -3025,7 +3025,9 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    session_id: str | None = None, baseline_seq: int = 0,
+                    turn_meta: dict | None = None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -3043,8 +3045,16 @@ class MuseEngine:
                     self, cookies, expires=expires, account_id=account_id,
                     proxy=self._resolve_proxy(account_id),
                 )
+                extra = {}
+                if session_id:
+                    extra["session_id"] = session_id
+                if baseline_seq:
+                    extra["baseline_seq"] = baseline_seq
+                if turn_meta is not None:
+                    extra["turn_meta"] = turn_meta
                 for chunk in client.chat_stream(
-                    prompt, timeout=timeout, stop_event=stop_event, reference_images=refs,
+                    prompt, timeout=timeout, stop_event=stop_event,
+                    reference_images=refs, **extra,
                 ):
                     yielded = True
                     yield chunk
@@ -3068,6 +3078,21 @@ class MuseEngine:
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def delete_chat_session(self, cookies: dict, session_id: str,
+                            expires: dict | None = None,
+                            account_id: str | None = None) -> bool:
+        """Best-effort delete of a Muse side-chat session via Noise."""
+        if not session_id or not self._should_use_noise(cookies):
+            return False
+        try:
+            client = NoiseClient(
+                self, cookies, expires=expires, account_id=account_id,
+                proxy=self._resolve_proxy(account_id),
+            )
+            return bool(client.delete_session(session_id))
+        except Exception:
+            return False
 
     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
         base_agent, base_text, _ = self._poll_chat()

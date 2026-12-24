@@ -1158,6 +1158,69 @@ class NoiseClient:
         except Exception:
             pass
 
+    def delete_session(self, session_id: str, timeout: float = 15.0) -> bool:
+        """Delete a Muse side-chat session via Noise POST /api/session/delete."""
+        if not session_id:
+            return False
+        try:
+            import rust_bridge
+            if rust_bridge.is_running(self.engine.cfg):
+                creds = self._fetch_credentials(force_refresh=False)
+                if rust_bridge.delete_session_via_rust(self, creds, session_id, timeout=timeout):
+                    return True
+        except Exception:
+            pass
+
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            for attempt in range(3):
+                code, _, _ = self.request(
+                    "POST",
+                    "/api/session/delete",
+                    {"method": "/api/session/delete", "session_id": session_id},
+                    timeout=timeout,
+                )
+                if 200 <= code < 300:
+                    can_reuse = True
+                    return True
+                if code == 409 and attempt < 2:
+                    time.sleep(0.5)
+                    continue
+                can_reuse = code < 500
+                return False
+            return False
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
+    def rename_session(self, session_id: str, title: str, timeout: float = 15.0) -> bool:
+        """Rename a Muse side-chat session via Noise POST /api/session/rename."""
+        if not session_id or not title:
+            return False
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            code, _, _ = self.request(
+                "POST",
+                "/api/session/rename",
+                {"method": "/api/session/rename", "session_id": session_id, "title": title[:240]},
+                timeout=timeout,
+            )
+            can_reuse = code < 500
+            return 200 <= code < 300
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
     def _prepare_items(self, prompt: str, refs: list[str]) -> tuple[list[dict], set[str], list[str]]:
         from engine import (
             MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, REFERENCE_MIME_EXT,
@@ -1423,6 +1486,16 @@ class NoiseClient:
                         except Exception:
                             continue
                         evn = obj.get("event") or ""
+                        try:
+                            ev_seq = int(obj.get("seq") or 0)
+                            if ev_seq > max_seq:
+                                max_seq = ev_seq
+                                if turn_meta is not None:
+                                    turn_meta["seq"] = max_seq
+                            if baseline_seq > 0 and 0 < ev_seq <= baseline_seq:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
@@ -1675,7 +1748,20 @@ class NoiseClient:
                         can_reuse = True
                         return out
 
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
+                asst_msgs = [
+                    e for e in events
+                    if e.get("event_name") == "message.assistant"
+                    and (not baseline_seq or int(e.get("seq") or 0) > baseline_seq)
+                ]
+                for e in events:
+                    try:
+                        ev_seq = int(e.get("seq") or 0)
+                        if ev_seq > max_seq:
+                            max_seq = ev_seq
+                            if turn_meta is not None:
+                                turn_meta["seq"] = max_seq
+                    except (TypeError, ValueError):
+                        pass
                 if not asst_msgs:
                     continue
                 if not progress_40 and on_progress:
@@ -1750,7 +1836,9 @@ class NoiseClient:
                 self.close()
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    session_id: str | None = None, baseline_seq: int = 0,
+                    turn_meta: dict | None = None):
         from engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
@@ -1761,10 +1849,17 @@ class NoiseClient:
             if rust_bridge.is_running(self.engine.cfg):
                 creds = self._fetch_credentials(force_refresh=False)
                 yielded = False
+                rust_kwargs = {}
+                if session_id:
+                    rust_kwargs["session_id"] = session_id
+                if baseline_seq:
+                    rust_kwargs["baseline_seq"] = baseline_seq
+                if turn_meta is not None:
+                    rust_kwargs["turn_meta"] = turn_meta
                 try:
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yielded = True
                         yield piece
@@ -1776,7 +1871,7 @@ class NoiseClient:
                     creds = self._fetch_credentials(force_refresh=True)
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yield piece
                     return
@@ -1791,12 +1886,16 @@ class NoiseClient:
         self.connect(reuse_pool=True)
 
         uploaded_paths: list[str] = []
-        session_id = str(uuid.uuid4())
+        session_id = (session_id or "").strip() or str(uuid.uuid4())
+        max_seq = int(baseline_seq or 0)
         sub_sid: int | None = None
         can_reuse = False
         try:
             items, _, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id
+                turn_meta["seq"] = max_seq
 
             sent = ""
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
@@ -1821,6 +1920,16 @@ class NoiseClient:
                         except Exception:
                             continue
                         evn = obj.get("event") or ""
+                        try:
+                            ev_seq = int(obj.get("seq") or 0)
+                            if ev_seq > max_seq:
+                                max_seq = ev_seq
+                                if turn_meta is not None:
+                                    turn_meta["seq"] = max_seq
+                            if baseline_seq > 0 and 0 < ev_seq <= baseline_seq:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
@@ -1925,7 +2034,20 @@ class NoiseClient:
                     events = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
                 except Exception:
                     continue
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
+                asst_msgs = [
+                    e for e in events
+                    if e.get("event_name") == "message.assistant"
+                    and (not baseline_seq or int(e.get("seq") or 0) > baseline_seq)
+                ]
+                for e in events:
+                    try:
+                        ev_seq = int(e.get("seq") or 0)
+                        if ev_seq > max_seq:
+                            max_seq = ev_seq
+                            if turn_meta is not None:
+                                turn_meta["seq"] = max_seq
+                    except (TypeError, ValueError):
+                        pass
                 if not asst_msgs:
                     continue
                 cur = "\n\n".join(

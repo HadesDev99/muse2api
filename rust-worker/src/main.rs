@@ -105,6 +105,24 @@ struct ChatReq {
     timeout: f64,
     #[serde(default)]
     refs: Vec<RefInput>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    baseline_seq: i64,
+}
+
+#[derive(Deserialize)]
+struct DeleteSessionReq {
+    account_id: String,
+    creds: NoiseCreds,
+    proxy: Option<ProxyConfig>,
+    session_id: String,
+    #[serde(default = "default_delete_timeout")]
+    timeout: f64,
+}
+
+fn default_delete_timeout() -> f64 {
+    15.0
 }
 
 #[derive(Deserialize)]
@@ -1093,7 +1111,14 @@ async fn run_chat_stream(
         }
     };
 
-    let init_sid = Uuid::new_v4().to_string();
+    let init_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut max_seq = req.baseline_seq;
     let session_id = match post_chat_stream(
         &st,
         &mut conn,
@@ -1144,6 +1169,14 @@ async fn run_chat_stream(
                     continue;
                 };
                 let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(s) = obj.get("seq").and_then(|v| v.as_i64()) {
+                    if s > max_seq {
+                        max_seq = s;
+                    }
+                    if req.baseline_seq > 0 && s > 0 && s <= req.baseline_seq {
+                        continue;
+                    }
+                }
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
                 if evn == "delta.text_append" {
                     let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1282,7 +1315,7 @@ async fn run_chat_stream(
         )
         .await;
     } else if !tx.is_closed() {
-        let _ = send_ndjson(&tx, json!({"type": "done"})).await;
+        let _ = send_ndjson(&tx, json!({"type": "done", "session_id": session_id, "seq": max_seq})).await;
     }
 
     if let Some(s) = sub_sid {
@@ -1295,6 +1328,47 @@ async fn run_chat_stream(
     } else {
         conn.close().await;
     }
+}
+
+async fn handle_delete_session(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<DeleteSessionReq>,
+) -> Json<Value> {
+    let mut conn = match st
+        .pool
+        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return Json(json!({"ok": false, "message": e})),
+    };
+    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
+    let body = json!({"method": "/api/session/delete", "session_id": req.session_id}).to_string();
+    let mut deleted = false;
+    let mut can_reuse = false;
+    for attempt in 0..3 {
+        match conn.request("POST", "/api/session/delete", body.as_bytes(), timeout).await {
+            Ok((code, _, _)) if (200..300).contains(&code) => {
+                deleted = true;
+                can_reuse = true;
+                break;
+            }
+            Ok((409, _, _)) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok((code, _, _)) => {
+                can_reuse = code < 500;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if can_reuse {
+        st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
+    } else {
+        conn.close().await;
+    }
+    Json(json!({"ok": deleted}))
 }
 
 #[tokio::main]
@@ -1311,6 +1385,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/v1/generate", post(handle_generate))
         .route("/v1/chat/stream", post(handle_chat_stream))
+        .route("/v1/session/delete", post(handle_delete_session))
         .route("/v1/evict", post(evict_account))
         .layer(DefaultBodyLimit::max(150 * 1024 * 1024))
         .with_state(state);

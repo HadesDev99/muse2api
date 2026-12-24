@@ -59,6 +59,7 @@ from pydantic import ValidationError, model_validator, BaseModel, Field, SecretS
 from config import CFG
 from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
+from thread_cache import ThreadCache, ThreadEntry
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
@@ -389,6 +390,10 @@ GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
+THREAD_CACHE = ThreadCache(
+    max_entries=CFG.thread_cache_max_entries,
+    ttl_seconds=CFG.thread_cache_ttl,
+)
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -1031,7 +1036,10 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
+                     reference_images: list[str] | None = None,
+                     session_id: str | None = None,
+                     baseline_seq: int = 0,
+                     turn_meta: dict | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -1050,6 +1058,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         cur_id = account_id
         cur_cookies = cookies
         cur_exp = expires
+        cur_session_id = session_id
+        cur_baseline_seq = int(baseline_seq or 0)
         last_exc = None
         leased_id = None
         tried_ids: set[str] = set()
@@ -1063,6 +1073,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 if stop_event.is_set():
                     return
                 if attempt > 0:
+                    cur_session_id = None
+                    cur_baseline_seq = 0
                     if leased_id:
                         tried_ids.add(leased_id)
                         ACCOUNT_POOL.release(leased_id)
@@ -1091,6 +1103,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         cur_id = leased_id
                         cur_cookies = alt["cookies"]
                         cur_exp = alt.get("cookies_exp")
+                        cur_session_id = None
+                        cur_baseline_seq = 0
 
                 yielded = False
                 try:
@@ -1104,10 +1118,19 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
                     if getattr(CFG, "transport", "auto") == "browser":
                         engine.start()
+                    chat_kw: dict[str, Any] = {
+                        "account_id": cur_id,
+                        "stop_event": stop_event,
+                        "reference_images": reference_images,
+                    }
+                    if cur_session_id:
+                        chat_kw["session_id"] = cur_session_id
+                    if cur_baseline_seq:
+                        chat_kw["baseline_seq"] = cur_baseline_seq
+                    if turn_meta is not None:
+                        chat_kw["turn_meta"] = turn_meta
                     for chunk in engine.chat_stream(
-                        cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event,
-                        reference_images=reference_images
+                        cur_cookies, prompt, cur_exp, timeout, **chat_kw
                     ):
                         yielded = True
                         if not _put(("data", chunk)):
@@ -1592,7 +1615,8 @@ def chat_images(messages: list[ChatMessage]) -> list[str]:
     return unique
 
 
-def build_chat_prompt(messages: list[ChatMessage]) -> str:
+def build_chat_prompt(messages: list[ChatMessage], *,
+                      update: bool = False, resync: bool = False) -> str:
     """把 messages 拼成发给 muse.ai 的一段提示词。
 
     muse.ai 网页本身是个带上下文的会话，但本 API 是无状态的（每次可能落到
@@ -1620,7 +1644,7 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
             turns.append((role, text))
 
     # 单轮且无系统指令 → 直接发原文，最贴近自然对话
-    if len(turns) == 1 and not system and turns[0][0] == "user":
+    if len(turns) == 1 and not system and turns[0][0] == "user" and not update and not resync:
         return turns[0][1]
 
     parts = []
@@ -1631,7 +1655,14 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
     for role, text in turns:
         label = "助手" if role == "assistant" else "用户"
         parts.append(f"{label}：\n{text}")
-    return "\n\n".join(parts)
+    body = "\n\n".join(parts)
+    if not body:
+        return ""
+    if resync:
+        return f"[CONVERSATION RESYNC]\n{body}"
+    if update:
+        return f"[CONVERSATION UPDATE]\n{body}"
+    return body
 
 
 # ------------------------- 工具调用（function calling）适配 -------------------------
@@ -2897,9 +2928,15 @@ _SSE_HEADERS = {
 }
 
 
-def _pick_chat_account() -> dict | None:
+def _pick_chat_account(preferred_id: str | None = None) -> dict | None:
     """Pick an idle account for chat endpoints so chat never queues behind a busy video account."""
     busy = ACCOUNT_POOL.busy_snapshot()
+    if preferred_id and preferred_id not in busy:
+        acc = store.pick_account(
+            preferred_id=preferred_id, rotate=False, exclude_ids=busy or None, record_use=False
+        )
+        if acc and acc.get("id") == preferred_id:
+            return acc
     if busy:
         acc = store.pick_account(rotate=True, exclude_ids=busy, record_use=False)
         if acc:
@@ -2907,8 +2944,174 @@ def _pick_chat_account() -> dict | None:
     return store.pick_account(rotate=True, record_use=False)
 
 
+def _extract_session_key(request: Request | None, req: Any = None) -> str | None:
+    if request is not None:
+        for hdr in ("x-session-id", "x-conversation-id", "x-thread-id"):
+            val = (request.headers.get(hdr) or "").strip()
+            if val:
+                return val[:128]
+    meta = getattr(req, "metadata", None)
+    if isinstance(meta, dict):
+        for key in ("session_id", "conversation_id", "thread_id"):
+            val = str(meta.get(key) or "").strip()
+            if val:
+                return val[:128]
+    return None
+
+
+def _schedule_session_delete(account_id: str | None, session_id: str | None) -> None:
+    if not account_id or not session_id:
+        return
+    if not getattr(CFG, "auto_delete_threads", True) or getattr(CFG, "keep_threads", False):
+        return
+    acc = store.get_account(account_id)
+    if not acc or not acc.get("cookies"):
+        return
+    cookies = dict(acc["cookies"])
+    expires = dict(acc.get("cookies_exp") or {})
+
+    def _run():
+        try:
+            engine.delete_chat_session(cookies, session_id, expires=expires, account_id=account_id)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _schedule_deleted_entries(entries: list[ThreadEntry]) -> None:
+    for entry in entries:
+        _schedule_session_delete(entry.account_id, entry.session_id)
+
+
+def _open_chat_stream(
+    cookies: dict,
+    prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    *,
+    reference_images: list[str] | None = None,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+):
+    kw: dict[str, Any] = {"account_id": account_id}
+    if has_ref_arg:
+        kw["reference_images"] = reference_images
+    extra: dict[str, Any] = {}
+    if session_id:
+        extra["session_id"] = session_id
+    if baseline_seq:
+        extra["baseline_seq"] = baseline_seq
+    if turn_meta is not None:
+        extra["turn_meta"] = turn_meta
+    if extra:
+        try:
+            return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **extra)
+        except TypeError:
+            pass
+    return safe_chat_stream(cookies, prompt, expires, timeout, **kw)
+
+
+def _prepare_thread_context(
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+) -> tuple[ThreadEntry | None, bool, dict | None]:
+    if not getattr(CFG, "thread_cache_enabled", True) or not messages:
+        return None, False, None
+    hit, is_resync, expired = THREAD_CACHE.find(messages, header_key, session_key=session_key)
+    if expired:
+        _schedule_deleted_entries(expired)
+    return hit, is_resync, {"session_id": None, "seq": 0}
+
+
+def _finalize_thread_session(
+    acc_id: str,
+    turn_meta: dict | None,
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+) -> None:
+    if not turn_meta:
+        return
+    used_sid = turn_meta.get("session_id")
+    if not used_sid:
+        return
+    used_seq = int(turn_meta.get("seq") or 0)
+    if getattr(CFG, "thread_cache_enabled", True) and messages:
+        evicted = THREAD_CACHE.remember(
+            used_sid,
+            acc_id,
+            messages,
+            header_key,
+            baseline_seq=used_seq,
+            session_key=session_key,
+        )
+        if evicted:
+            _schedule_deleted_entries([e for e in evicted if e.session_id != used_sid])
+    else:
+        _schedule_session_delete(acc_id, used_sid)
+
+
+def _stream_with_session_retry(
+    cookies: dict,
+    send_prompt: str,
+    full_prompt: str,
+    expires: dict | None,
+    timeout: int,
+    acc_id: str,
+    *,
+    reference_images: list[str] | None = None,
+    cached_session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+):
+    yielded = False
+    try:
+        for chunk in _open_chat_stream(
+            cookies,
+            send_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            session_id=cached_session_id,
+            baseline_seq=baseline_seq,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+        ):
+            yielded = True
+            yield chunk
+        return
+    except MuseAuthError:
+        raise
+    except Exception:
+        if yielded or not cached_session_id:
+            raise
+        THREAD_CACHE.remove(cached_session_id)
+        if turn_meta is not None:
+            turn_meta["session_id"] = None
+            turn_meta["seq"] = 0
+        for chunk in _open_chat_stream(
+            cookies,
+            full_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+        ):
+            yield chunk
+
+
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
+async def chat_completions(req: ChatRequest, response: Response = None,
+                           request: Request = None, _=Depends(auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
 
     说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
@@ -2938,7 +3141,12 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account()
+    session_key = _extract_session_key(request, req)
+    header_key = f"chat:{model}:tp={int(bool(tool_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(req.messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
@@ -2947,6 +3155,20 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     acc_id = acc["id"]
     cookies = acc["cookies"]
     expires = acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(req.messages, resync=True)
+            if is_resync
+            else build_chat_prompt(req.messages[hit.messages_count:], update=True)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            send_prompt = delta_prompt + ("\n\n" + tool_note if tool_note else "")
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -2970,9 +3192,13 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                         raw_out.append(piece)
                         yield piece
 
-                stream_gen = _tee(safe_chat_stream(
-                    cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
+                stream_gen = _tee(_stream_with_session_retry(
+                    cookies, send_prompt, prompt, expires, timeout, acc_id,
+                    reference_images=images,
+                    cached_session_id=cached_sid,
+                    baseline_seq=cached_seq,
+                    turn_meta=turn_meta,
+                ))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -3017,6 +3243,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                 "created": created, "model": model,
                                 "choices": [],
                                 "usage": _chat_usage(prompt, "".join(raw_out))})
+                _finalize_thread_session(acc_id, turn_meta, req.messages, header_key, session_key)
                 yield "data: [DONE]\n\n"
             except MuseAuthError as exc:
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
@@ -3032,9 +3259,13 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+        return "".join(_stream_with_session_retry(
+            cookies, send_prompt, prompt, expires, timeout, acc_id,
+            reference_images=images,
+            cached_session_id=cached_sid,
+            baseline_seq=cached_seq,
+            turn_meta=turn_meta,
+        ))
 
     try:
         text = await asyncio.to_thread(run)
@@ -3043,6 +3274,7 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    _finalize_thread_session(acc_id, turn_meta, req.messages, header_key, session_key)
     usage = _chat_usage(prompt, text)
     if response is not None:
         response.headers.update(_usage_headers())
@@ -3101,7 +3333,8 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, response: Response = None, _=Depends(auth)):
+async def responses_api(req: ResponsesRequest, response: Response = None,
+                        request: Request = None, _=Depends(auth)):
     """OpenAI Responses API —— 新版 Codex 默认走这个端点。
 
     只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
@@ -3118,7 +3351,12 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account()
+    session_key = _extract_session_key(request, req)
+    header_key = f"responses:{model}"
+    hit, is_resync, turn_meta = _prepare_thread_context(messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
@@ -3126,6 +3364,20 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(messages, resync=True)
+            if is_resync
+            else build_chat_prompt(messages[hit.messages_count:], update=True)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            send_prompt = delta_prompt
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
@@ -3156,9 +3408,12 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(
-                        cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images):
+                for chunk in _stream_with_session_retry(
+                        cookies, send_prompt, prompt, expires, timeout, acc_id,
+                        reference_images=images,
+                        cached_session_id=cached_sid,
+                        baseline_seq=cached_seq,
+                        turn_meta=turn_meta):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -3172,6 +3427,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                              "status": "completed",
                              "content": [{"type": "output_text", "text": full,
                                           "annotations": []}]}})
+                _finalize_thread_session(acc_id, turn_meta, messages, header_key, session_key)
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", full)})
@@ -3184,9 +3440,13 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+        return "".join(_stream_with_session_retry(
+            cookies, send_prompt, prompt, expires, timeout, acc_id,
+            reference_images=images,
+            cached_session_id=cached_sid,
+            baseline_seq=cached_seq,
+            turn_meta=turn_meta,
+        ))
 
     try:
         text = await asyncio.to_thread(run)
@@ -3195,6 +3455,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    _finalize_thread_session(acc_id, turn_meta, messages, header_key, session_key)
     if response is not None:
         response.headers.update(_usage_headers())
     return envelope("completed", text)
@@ -3211,7 +3472,8 @@ class AnthropicMessagesRequest(BaseModel):
 
 
 @app.post("/v1/messages")
-async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None, _=Depends(auth)):
+async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None,
+                             request: Request = None, _=Depends(auth)):
     """Anthropic Messages API 兼容端点 —— 仅支持纯文本对话（含流式事件）。
 
     只实现纯文本子集：文本进 → 文本出（历史 tool_use / tool_result 块仅
@@ -3270,13 +3532,40 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         raise HTTPException(400, "messages is empty")
 
     model = resolve_model(req.model, default="muse-spark")
-    acc = _pick_chat_account()
+    cache_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
+        {"role": r, "content": t} for r, t in turns
+    ]
+    session_key = _extract_session_key(request, req)
+    header_key = f"anthropic:{model}"
+    hit, is_resync, turn_meta = _prepare_thread_context(cache_messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
         raise HTTPException(400, "No available accounts, import cookies first")
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
     timeout = int(CFG.chat_timeout)
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        if is_resync:
+            send_prompt = f"[CONVERSATION RESYNC]\n{prompt}"
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+        else:
+            delta_turns = cache_messages[hit.messages_count:]
+            delta_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                for m in delta_turns if m.get("role") in ("user", "assistant")
+            ]
+            if delta_lines:
+                send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines)
+                cached_sid = hit.session_id
+                cached_seq = hit.baseline_seq
 
     if req.stream:
         def sync_stream():
@@ -3304,7 +3593,13 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                     "content_block": {"type": "text", "text": ""},
                 })
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for chunk in _stream_with_session_retry(
+                    cookies, send_prompt, prompt, expires, timeout, acc_id,
+                    cached_session_id=cached_sid,
+                    baseline_seq=cached_seq,
+                    turn_meta=turn_meta,
+                    has_ref_arg=False,
+                ):
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
@@ -3313,6 +3608,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                             "delta": {"type": "text_delta", "text": piece},
                         })
                 yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
                 final_usage = _chat_usage(prompt, "".join(raw_out))
                 yield _sse_event("message_delta", {
                     "type": "message_delta",
@@ -3335,7 +3631,13 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
         )
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+        return "".join(_stream_with_session_retry(
+            cookies, send_prompt, prompt, expires, timeout, acc_id,
+            cached_session_id=cached_sid,
+            baseline_seq=cached_seq,
+            turn_meta=turn_meta,
+            has_ref_arg=False,
+        ))
 
     try:
         text = await asyncio.to_thread(run)
@@ -3344,6 +3646,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    _finalize_thread_session(acc_id, turn_meta, cache_messages, header_key, session_key)
     usage = _chat_usage(prompt, text)
     if response is not None:
         response.headers.update(_usage_headers())

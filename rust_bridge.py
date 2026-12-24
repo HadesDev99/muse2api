@@ -295,6 +295,9 @@ def chat_stream_via_rust(
     timeout: float,
     reference_images: list[str],
     stop_event=None,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
 ):
     """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text."""
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
@@ -310,6 +313,10 @@ def chat_stream_via_rust(
         "timeout": max(5.0, float(timeout)),
         "refs": refs_payload,
     }
+    if session_id:
+        payload["session_id"] = session_id
+    if baseline_seq:
+        payload["baseline_seq"] = int(baseline_seq)
     with _get_session().post(
         f"{worker_url(client.engine.cfg)}/v1/chat/stream",
         json=payload,
@@ -332,9 +339,44 @@ def chat_stream_via_rust(
                 if txt:
                     yield txt
             elif etype == "done":
+                if turn_meta is not None:
+                    if ev.get("session_id"):
+                        turn_meta["session_id"] = str(ev["session_id"])
+                    if ev.get("seq") is not None:
+                        try:
+                            turn_meta["seq"] = int(ev["seq"])
+                        except (TypeError, ValueError):
+                            pass
                 return
             elif etype == "error":
                 _raise_worker_error(
                     str(ev.get("error_kind") or "generation"),
                     str(ev.get("message") or "Rust chat error"),
                 )
+
+
+def delete_session_via_rust(
+    client,
+    creds: dict,
+    session_id: str,
+    timeout: float = 15.0,
+) -> bool:
+    """Best-effort delete of a Muse side-chat session via Rust worker."""
+    payload = {
+        "account_id": client.account_id or client._cache_key()[0],
+        "creds": {
+            "vm_id": creds["vm_id"],
+            "token": creds["token"],
+            "notary_token": creds.get("notary_token") or "",
+        },
+        "proxy": client.proxy,
+        "session_id": session_id,
+        "timeout": max(3.0, float(timeout)),
+    }
+    resp = _get_session().post(
+        f"{worker_url(client.engine.cfg)}/v1/session/delete",
+        json=payload,
+        timeout=max(5.0, float(timeout) + 5.0),
+    )
+    resp.raise_for_status()
+    return bool(resp.json().get("ok"))
