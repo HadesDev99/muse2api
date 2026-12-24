@@ -30,9 +30,10 @@ use tokio_util_stream::ReceiverStream;
 use uuid::Uuid;
 
 use crate::media::{
-    builtin_prompt_re, extract_candidates, extract_done_text, is_media_status_pending,
-    is_quota_exhausted, is_service_busy, is_streaming_quota_ready, media_refusal_text, pick_ext,
-    summarize_model_error, Candidate, VIDEO_EXTS,
+    builtin_prompt_re, classify_failure, extract_candidates, extract_done_text,
+    is_media_status_pending, is_quota_exhausted, is_region_blocked, is_service_busy,
+    is_streaming_quota_ready, media_refusal_text, pick_ext, summarize_model_error, Candidate,
+    VIDEO_EXTS,
 };
 use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
@@ -681,6 +682,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             && builtin_sent < 2
                             && builtin_prompt_re().is_match(&full_txt)
                             && !is_quota_exhausted(&full_txt)
+                            && !is_region_blocked(&full_txt)
+                            && !is_service_busy(&full_txt)
                         {
                             builtin_sent += 1;
                             let reply = json!({
@@ -718,9 +721,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         "/chat/history?limit=25&session_id={}",
                         utf8_percent_encode(&session_id, PATH_ENCODE_SET)
                     );
+                    let mut hist_evs: Vec<Value> = Vec::new();
                     if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
                         if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
                             if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                                hist_evs = evs.clone();
                                 for cand in extract_candidates(evs, &req.expect) {
                                     if seen_paths.insert(cand.path.clone()) {
                                         if let Ok(Some(v)) = download_candidate(
@@ -747,16 +752,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if is_daemon_idle(&mut conn).await {
-                        if is_quota_exhausted(&last_asst_txt) {
-                            result = Some(Err(("quota", summarize_model_error(&last_asst_txt, "quota"))));
-                        } else if is_service_busy(&last_asst_txt) {
-                            result = Some(Err(("busy", summarize_model_error(&last_asst_txt, "busy"))));
-                        } else if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
-                            result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
-                        } else {
-                            // Assistant went idle with non-refusal text (no file delivered): allow account retry.
-                            result = Some(Err(("generation", summarize_model_error(&last_asst_txt, "text_only"))));
-                        }
+                        result = Some(Err(classify_failure(&last_asst_txt, &hist_evs, &req.expect)));
                         break 'push;
                     }
                     break 'push;
@@ -1005,6 +1001,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 && txt_stable >= 2
                 && builtin_prompt_re().is_match(&cur_txt)
                 && !is_quota_exhausted(&cur_txt)
+                && !is_region_blocked(&cur_txt)
+                && !is_service_busy(&cur_txt)
             {
                 builtin_sent += 1;
                 let reply = json!({
@@ -1038,15 +1036,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             }
             let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
-                if is_quota_exhausted(&cur_txt) {
-                    result = Some(Err(("quota", summarize_model_error(&cur_txt, "quota"))));
-                } else if is_service_busy(&cur_txt) {
-                    result = Some(Err(("busy", summarize_model_error(&cur_txt, "busy"))));
-                } else if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
-                    result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
-                } else {
-                    result = Some(Err(("generation", summarize_model_error(&cur_txt, "text_only"))));
-                }
+                result = Some(Err(classify_failure(&cur_txt, evs, &req.expect)));
                 break;
             }
         }

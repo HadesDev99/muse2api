@@ -308,6 +308,14 @@ const VI = {
 
   // Tasks
   dur_queue: "Chờ",
+  btn_copy_error: "Sao chép lỗi",
+  btn_copy_note: "Sao chép ghi chú",
+  btn_copy_diagnostics: "Sao chép báo cáo lỗi",
+  toast_error_copied: "Đã sao chép chi tiết lỗi",
+  toast_note_copied: "Đã sao chép ghi chú tài khoản",
+  toast_diagnostics_copied: "Đã sao chép báo cáo chẩn đoán (đã ẩn API Key và mật khẩu)",
+  settings_diag_title: "Báo cáo chẩn đoán nhanh",
+  settings_diag_desc: "Gom phiên bản, trạng thái worker và danh sách lỗi gần nhất (tự động ẩn API Key, cookie, mật khẩu proxy) để gửi hỗ trợ kỹ thuật.",
   dur_gen: "Tạo",
   dur_total: "Tổng",
   view_result: "Mở",
@@ -385,6 +393,14 @@ const VI = {
   play_waiting: "Đang xử lý ({s}s)...",
 
   // Docs
+  docs_skill_title: "Full Docs & Bộ Skill cho AI Agent",
+  docs_skill_desc: "Sao chép trọn bộ tài liệu API (đã điền sẵn địa chỉ máy chủ hiện tại) trong 1 lần bấm, hoặc dùng lệnh curl từ GitHub để cài thẳng làm Skill cho Claude Code, Codex, Cursor, Antigravity.",
+  docs_btn_copy_full: "Sao chép Full Docs (Skill)",
+  docs_btn_preview: "Xem toàn bộ",
+  docs_btn_hide_preview: "Ẩn xem trước",
+  docs_btn_open_github: "GitHub",
+  docs_curl_install_label: "Cài Skill từ GitHub (curl)",
+  docs_curl_raw_label: "Lấy nhanh Full Docs từ GitHub (curl)",
   docs_quick: "Kết nối nhanh",
   docs_models: "Model hỗ trợ",
   docs_examples: "Ví dụ gọi API",
@@ -823,6 +839,14 @@ const EN: Record<TextKey, string> = {
   wg_missing: "wireproxy missing",
 
   dur_queue: "Queue",
+  btn_copy_error: "Copy error",
+  btn_copy_note: "Copy note",
+  btn_copy_diagnostics: "Copy diagnostic report",
+  toast_error_copied: "Error details copied",
+  toast_note_copied: "Account note copied",
+  toast_diagnostics_copied: "Diagnostic report copied (API keys and secrets redacted)",
+  settings_diag_title: "Quick diagnostic report",
+  settings_diag_desc: "Bundles app version, worker status, and recent errors (automatically strips API keys, cookies, and proxy passwords) for support.",
   dur_gen: "Generate",
   dur_total: "Total",
   view_result: "Open",
@@ -898,6 +922,14 @@ const EN: Record<TextKey, string> = {
   play_fail: "Failed",
   play_waiting: "Processing ({s}s)...",
 
+  docs_skill_title: "Full Docs & AI Agent Skill",
+  docs_skill_desc: "Copy the complete API guide (pre-filled with your active server URL) in one click, or run the GitHub curl command to install it directly as a Skill for Claude Code, Codex, Cursor, or Antigravity.",
+  docs_btn_copy_full: "Copy Full Docs (Skill)",
+  docs_btn_preview: "Preview Full",
+  docs_btn_hide_preview: "Hide Preview",
+  docs_btn_open_github: "GitHub",
+  docs_curl_install_label: "Install Agent Skill from GitHub (curl)",
+  docs_curl_raw_label: "Fetch Raw Full Docs from GitHub (curl)",
   docs_quick: "Quick Start",
   docs_models: "Models",
   docs_examples: "Examples",
@@ -1081,6 +1113,7 @@ function stripWidgetMarkup(raw: string): string {
   return raw
     .replace(/\[\[hatch_widget:[^\]]*\]\]/g, "")
     .replace(/\[\[hatch_widge.*$/g, "")
+    .replace(/\[MUSE_ERR:(?:QUOTA_7D|QUOTA_24H|QUOTA|REGION|BUSY|POLICY)\]/gi, "")
     .replace(/\s+/g, " ")
     .trim()
 }
@@ -1105,29 +1138,55 @@ function formatVmTag(stateRaw: string | undefined, lang: Lang): string {
   return ` (VM: ${st})`
 }
 
+const QUOTA_7D_RE =
+  /近\s*7\s*天|7\s*天|7\s*日|本周|每周|本週|每週|last\s*7\s*days?|past\s*7\s*days?|7[\s-]*days?|weekly|this\s*week|7\s*ngày|7\s*ngay|hàng\s*tuần|tuần\s*này|tuan\s*nay|theo\s*tuần|7日間|週間|7일|주간|7\s*días?|semanal|7\s*jours?|hebdomadaire|7\s*tage|wöchentlich|7\s*дн|недел|7\s*วัน|7\s*hari/i
+const QUOTA_24H_RE =
+  /滚动\s*24\s*小时|24\s*小时|24\s*小時|今日|今天|每日|每天|24[\s-]*h(?:ours?|rs?)?|rolling\s*24|daily|today|24\s*giờ|24\s*gio|24g|hôm\s*nay|hom\s*nay|hàng\s*ngày|theo\s*ngày|24時間|本日|24시간|오늘|24\s*horas?|diario|24\s*heures?|quotidien|24\s*stunden|täglich|24\s*час|ежеднев|24\s*ชั่วโมง|24\s*jam/i
+const QUOTA_NOUN_RE =
+  /额度|配额|限额|积分|額度|配額|限額|積分|\b(?:quota|usage|limit|allowance|credits?|cap)\b|hạn\s*mức|han\s*muc|giới\s*hạn|gioi\s*han|hạn\s*ngạch|định\s*mức|mức\s*dùng|tín\s*dụng|lượt\s*(?:tạo|dùng|video|ảnh|miễn\s*phí)|上限|クォータ|クレジット|利用枠|生成枠|한도|할당량|크레딧|사용량|cuota|límite|créditos|limite|crédits|kontingent|лимит|квота|โควต้า|ขีดจำกัด|kuota|batas/i
+const QUOTA_STATE_RE =
+  /已?耗尽|已?用完|用尽|已?达到?上限|已满|仍在耗尽周期|已耗盡|已用完|達到上限|已滿|\b(?:exhausted|exceeded|depleted|used\s*up|out\s*of|ran\s*out|reached|capped|no\s+(?:remaining|more|left))\b|(?:http|status|error|code)\s*429\b|too\s+many\s+requests|đã\s*hết|da\s*het|hết\s*(?:hạn\s*mức|giới\s*hạn|lượt|quota|usage|credit|tín\s*dụng|rồi)|het\s*(?:han\s*muc|gioi\s*han|luot|quota|usage)|cạn(?:\s*kiệt)?|chạm\s*(?:trần|ngưỡng|giới\s*hạn|hạn\s*mức|mốc)|đạt\s*(?:tới\s*)?(?:giới\s*hạn|hạn\s*mức|mức\s*tối\s*đa)|vượt\s*(?:quá\s*)?(?:giới\s*hạn|hạn\s*mức)|dùng\s*hết|sử\s*dụng\s*hết|không\s*còn\s*(?:lượt|hạn\s*mức|quota|credit|tín\s*dụng)|(?:đợi|chờ|khi)\s*(?:hạn\s*mức|giới\s*hạn|quota|usage)\s*(?:hồi|mở|reset|làm\s*mới|khôi\s*phục)|達し|使い切|枯渇|超過|소진|도달|초과|agotad|alcanzad|excedid|esgotad|atteint|épuisé|erreicht|erschöpft|исчерпан|достигнут|превышен|habis|tercapai|หมด|เต็ม/i
+const REGION_NOUN_RE =
+  /国家|地区|國家|地區|\b(?:country|region|location|geo[\s-]*block(?:ed)?)\b|quốc\s*gia|quoc\s*gia|khu\s*vực|khu\s*vuc|vùng(?:\s*lãnh\s*thổ)?|địa\s*lý|vị\s*trí|地域|国|국가|지역|país|región|região|pays|région|land|страна|регион|ประเทศ|ภูมิภาค|negara|wilayah/i
+const REGION_UNSUP_RE =
+  /不支持|不可用|无法|受限|不支援|無法|\b(?:not\s*available|unavailable|not\s*supported|unsupported|restricted|blocked|geo[\s-]*block(?:ed)?)\b|không\s*(?:được\s*)?hỗ\s*trợ|khong\s*(?:duoc\s*)?ho\s*tro|chưa\s*(?:được\s*)?hỗ\s*trợ|không\s*khả\s*dụng|bị\s*chặn|bị\s*hạn\s*chế|非対応|利用できません|サポートされてい|利用不可|지원하지\s*않|이용할\s*수\s*없|no\s*(?:está\s*|esta\s*|se\s*)?(?:disponible|admitid|soportad)|não\s*(?:está\s*|esta\s*)?(?:disponível|suportad)|(?:non|n['’]est\s*pas)\s*(?:disponible|prise?\s*en\s*charge)|nicht\s*(?:verfügbar|unterstützt)|не\s*поддерживается|недоступ|ไม่รองรับ|tidak\s*(?:didukung|tersedia)/i
+
 function summarizeModelText(raw: string, lang: Lang): string {
   const txt = stripWidgetMarkup(raw)
   if (!txt) return ""
   const low = txt.toLowerCase()
-  if (/近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly/i.test(txt) && /额度|限额|上限|耗尽|用完|用尽|quota|limit/i.test(txt)) {
-    return lang === "vi" ? "Hết hạn mức video 7 ngày" : "7-day video limit reached"
-  }
-  if (/滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily/i.test(txt) && /额度|限额|上限|耗尽|用完|用尽|quota|limit/i.test(txt)) {
-    return lang === "vi" ? "Hết hạn mức video 24h" : "24h video limit reached"
-  }
-  if (/视频额度已达上限|视频额度已耗尽|额度已用完|额度已耗尽|已达上限|quota\s*(?:is\s*)?(?:exhausted|reached)|limit\s*reached|video\s*quota\s*reached/i.test(txt)) {
+  const isQuota =
+    (QUOTA_NOUN_RE.test(txt) && QUOTA_STATE_RE.test(txt)) ||
+    /视频额度已达上限|视频额度已耗尽|额度已用完|额度已耗尽|已达上限|quota\s*(?:is\s*)?(?:exhausted|reached)|limit\s*reached|video\s*quota\s*reached/i.test(
+      txt
+    )
+  if (isQuota) {
+    if (QUOTA_7D_RE.test(txt)) {
+      return lang === "vi" ? "Hết hạn mức video 7 ngày" : "7-day video limit reached"
+    }
+    if (QUOTA_24H_RE.test(txt)) {
+      return lang === "vi" ? "Hết hạn mức video 24h" : "24h video limit reached"
+    }
     return lang === "vi" ? "Hết hạn mức video" : "Video quota reached"
   }
   if (/等待生成超时|生成超时|timed\s*out|timeout/i.test(low) || /等待生成超时|生成超时/.test(txt)) {
     return lang === "vi" ? "Quá thời gian tạo" : "Generation timed out"
   }
-  if (/地区不可用|国家.*不支持|地区.*不支持|region.*(?:unavailable|not\s*supported)|country.*not\s*available/i.test(txt)) {
+  if (REGION_NOUN_RE.test(txt) && REGION_UNSUP_RE.test(txt)) {
     return lang === "vi" ? "IP/khu vực không được hỗ trợ" : "Region or IP not supported by Muse"
   }
-  if (/违规|政策|policy|safety|不允许|not\s*allowed|content\s*policy/i.test(txt)) {
+  if (
+    /违规|政策|安全策略|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|不允许|not\s*allowed|vi\s*phạm|chính\s*sách(?:\s*nội\s*dung)?|không\s*được\s*phép|ポリシー違反|정책\s*위반/i.test(
+      txt
+    )
+  ) {
     return lang === "vi" ? "Nội dung bị Muse từ chối theo chính sách" : "Prompt rejected by Muse content policy"
   }
-  if (/过载|503|暂时不可用|service\s*unavailable|overloaded/i.test(txt)) {
+  if (
+    /过载|503|暂时不可用|service\s*unavailable|overloaded|quá\s*tải|tạm\s*(?:thời\s*)?(?:không\s*khả\s*dụng|bận|gián\s*đoạn)|過負荷|과부하|sobrecargad|surchargé|überlastet|перегруж/i.test(
+      txt
+    )
+  ) {
     return lang === "vi" ? "Máy chủ Muse quá tải (503)" : "Muse media service overloaded (503)"
   }
   if (/(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)|acknowledged\s+without\s+returning\s+media/i.test(txt)) {
@@ -1141,7 +1200,7 @@ function summarizeModelText(raw: string, lang: Lang): string {
   if (HAN_RE.test(txt)) {
     return lang === "vi" ? "Muse chỉ trả về chữ, không có file" : "Muse returned text only without media"
   }
-  return txt.length > 120 ? `${txt.slice(0, 120)}...` : txt
+  return txt.length > 420 ? `${txt.slice(0, 420)}...` : txt
 }
 
 function translateQuotaField(trimmed: string, lang: Lang): string | null {

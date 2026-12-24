@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="m2a-reset-vm-test-")
 os.environ.update(
@@ -18,8 +19,8 @@ os.environ.update(
     MUSE2API_KEY="reset-vm-test-key",
 )
 
-import app  # noqa: E402
-from engine import MuseEngine, MuseVmResetBlockedError  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api.engine import MuseEngine, MuseVmResetBlockedError  # noqa: E402
 from test_invites import QueryClient  # noqa: E402
 
 
@@ -47,7 +48,7 @@ class ResetVmHttpTests(unittest.TestCase):
                 return _fake_resp(200, {"state": "REQUIRED", "methods": ["ID"]})
             raise AssertionError(f"Unexpected call after age-verification gate: {method} {url}")
 
-        with patch("engine._muse_http_request", side_effect=_fake_http):
+        with patch("muse2api.engine._muse_http_request", side_effect=_fake_http):
             with self.assertRaises(MuseVmResetBlockedError) as ctx:
                 MuseEngine.reset_vm_http({"hatch_sess": "s1", "hatch_vml": "old-vml"})
         self.assertIn("age verification", str(ctx.exception))
@@ -62,7 +63,7 @@ class ResetVmHttpTests(unittest.TestCase):
                 return _fake_resp(503, text="Service Unavailable")
             raise AssertionError(f"Should not call {url} when age check fails")
 
-        with patch("engine._muse_http_request", side_effect=_fake_http):
+        with patch("muse2api.engine._muse_http_request", side_effect=_fake_http):
             with self.assertRaises(app.MuseGenerationError) as ctx:
                 MuseEngine.reset_vm_http({"hatch_sess": "s1", "hatch_vml": "old-vml"})
         self.assertIn("HTTP 503", str(ctx.exception))
@@ -89,8 +90,8 @@ class ResetVmHttpTests(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         with (
-            patch("engine._muse_http_request", side_effect=_fake_http),
-            patch("engine.time.sleep"),
+            patch("muse2api.engine._muse_http_request", side_effect=_fake_http),
+            patch("muse2api.engine.time.sleep"),
         ):
             with self.assertRaises(MuseVmResetBlockedError) as ctx:
                 MuseEngine.reset_vm_http({"hatch_sess": "s1", "hatch_vml": "stale-vml"})
@@ -119,8 +120,8 @@ class ResetVmHttpTests(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         with (
-            patch("engine._muse_http_request", side_effect=_fake_http),
-            patch("engine.time.sleep"),
+            patch("muse2api.engine._muse_http_request", side_effect=_fake_http),
+            patch("muse2api.engine.time.sleep"),
         ):
             with self.assertRaises(app.MuseProxyError) as ctx:
                 MuseEngine.reset_vm_http(
@@ -160,8 +161,8 @@ class ResetVmHttpTests(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         with (
-            patch("engine._muse_http_request", side_effect=_fake_http),
-            patch("engine.time.sleep"),
+            patch("muse2api.engine._muse_http_request", side_effect=_fake_http),
+            patch("muse2api.engine.time.sleep"),
         ):
             res = MuseEngine.reset_vm_http({"hatch_sess": "s1"})
         self.assertEqual(res["cookies"].get("hatch_vml"), "harvested-after-retry")
@@ -183,7 +184,7 @@ class ResetVmHttpTests(unittest.TestCase):
                 })
             raise AssertionError(f"Unexpected call for CVM: {method} {url}")
 
-        with patch("engine._muse_http_request", side_effect=_fake_http):
+        with patch("muse2api.engine._muse_http_request", side_effect=_fake_http):
             with self.assertRaises(MuseVmResetBlockedError) as ctx:
                 MuseEngine.reset_vm_http({"hatch_sess": "s1"})
         self.assertIn("Confidential VM", str(ctx.exception))
@@ -235,8 +236,8 @@ class ResetVmHttpTests(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         with (
-            patch("engine._muse_http_request", side_effect=_fake_http),
-            patch("engine.time.sleep"),
+            patch("muse2api.engine._muse_http_request", side_effect=_fake_http),
+            patch("muse2api.engine.time.sleep"),
         ):
             res = MuseEngine.reset_vm_http(
                 {"hatch_sess": "s1", "hatch_vml": "stale-vml", "hatch_gw": "stale-gw"},
@@ -501,7 +502,7 @@ class ResetVmRouteAndRegionRotationTests(unittest.TestCase):
         us_ip.json.return_value = {"ip": "72.14.148.28", "country": "US"}
         us_cf = MagicMock(status_code=200, text="loc=US\n")
         muse_200 = MagicMock(status_code=200, text="ok")
-        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]):
+        with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]):
             r_reen = asyncio.run(
                 self.client.request(
                     "PATCH",

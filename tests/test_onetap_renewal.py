@@ -13,14 +13,15 @@ import requests
 from urllib3.response import HTTPHeaderDict
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 os.environ["MUSE2API_HOME"] = tempfile.mkdtemp(prefix="m2a-onetap-")
 os.environ.setdefault("MUSE2API_KEY", "test-only")
 
-from config import Config
-from store import ONE_TAP_COOKIE, DEVICE_COOKIE, Store, account_expiry, needs_one_tap_renewal
-import engine as engine_mod
-import app
+from muse2api.config import Config
+from muse2api.store import ONE_TAP_COOKIE, DEVICE_COOKIE, Store, account_expiry, needs_one_tap_renewal
+from muse2api import engine as engine_mod
+from muse2api import app
 
 
 def make_raw_response(status_code: int, payload: dict, set_cookie_headers: list[str]) -> requests.Response:

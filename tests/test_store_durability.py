@@ -7,10 +7,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from config import Config
-from store import Store
+from muse2api.config import Config
+from muse2api.store import Store
 
 
 def main() -> None:

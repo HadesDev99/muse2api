@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-runtime-settings-")
 os.environ.update(
@@ -19,7 +20,7 @@ os.environ.update(
     MUSE2API_KEY="runtime-test-key",
     MUSE2API_AUTO_UPDATE="0",
 )
-import app  # noqa: E402
+from muse2api import app  # noqa: E402
 
 
 async def _asgi_req(method: str, path: str, payload: dict | None = None, key: str = "runtime-test-key"):

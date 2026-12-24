@@ -6,8 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-source = next((a for a in sys.argv[1:] if not a.startswith('--')), str(ROOT / 'engine.py'))
+source = next((a for a in sys.argv[1:] if not a.startswith('--')), str(ROOT / "src" / "muse2api" / 'engine.py'))
 spec = importlib.util.spec_from_file_location('candidate', source)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

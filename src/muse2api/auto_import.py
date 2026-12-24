@@ -23,9 +23,9 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from guided_login import CDPPageBridge, GuidedLoginManager, MUSE_LOGIN_URL
-from proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, split_proxy_url
-from proxy_pool import is_proxy_quality_eligible
+from muse2api.guided_login import CDPPageBridge, GuidedLoginManager, MUSE_LOGIN_URL
+from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, split_proxy_url
+from muse2api.proxy_pool import is_proxy_quality_eligible
 
 log = logging.getLogger("muse2api.auto_import")
 

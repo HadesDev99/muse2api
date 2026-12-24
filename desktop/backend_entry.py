@@ -11,9 +11,9 @@ from pathlib import Path
 def _ensure_backend_on_path() -> None:
     if getattr(sys, "frozen", False):
         return
-    root = str(Path(__file__).resolve().parents[1])
-    if root not in sys.path:
-        sys.path.insert(0, root)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
 
 
 def _start_parent_stdin_watchdog(server) -> None:
@@ -42,7 +42,7 @@ def main() -> int:
     _ensure_backend_on_path()
 
     import uvicorn
-    import app as backend_app
+    from muse2api import app as backend_app
 
     host = os.environ.get("MUSE2API_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.environ.get("MUSE2API_PORT", "18610"))

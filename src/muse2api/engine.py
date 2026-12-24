@@ -35,9 +35,9 @@ import time
 import uuid
 import unicodedata
 
-from cdp import CDP, http_json
-from noise_client import NOISE_AVAILABLE, NoiseClient, NoiseFallbackError
-from proxy import HTTPProxyRelay, request_proxy_context
+from muse2api.cdp import CDP, http_json
+from muse2api.noise_client import NOISE_AVAILABLE, NoiseClient, NoiseFallbackError
+from muse2api.proxy import HTTPProxyRelay, request_proxy_context
 
 log = logging.getLogger("muse2api")
 
@@ -536,8 +536,38 @@ class MuseEngine:
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
         self._last_http_renew: dict[str, float] = {}
+        self._browser_fallback_lock = threading.Lock()
+        self._browser_fallback_counts: dict[str, int] = {"chat": 0, "image": 0, "video": 0}
+        self._browser_fallback_last: dict[str, Any] | None = None
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
+
+    def _record_browser_fallback(self, kind: str, reason: str, account_id: str = "") -> None:
+        bucket = kind if kind in ("chat", "image", "video") else "image"
+        clean_reason = str(reason or "unknown").strip()[:240]
+        with self._browser_fallback_lock:
+            self._browser_fallback_counts[bucket] = self._browser_fallback_counts.get(bucket, 0) + 1
+            total = sum(self._browser_fallback_counts.values())
+            self._browser_fallback_last = {
+                "kind": bucket,
+                "reason": clean_reason,
+                "account_id": account_id,
+                "at": int(time.time()),
+            }
+        log.warning(
+            "[telemetry] browser_fallback kind=%s total=%d account=%s reason=%s",
+            bucket, total, account_id or "-", clean_reason,
+        )
+
+    def browser_fallback_stats(self) -> dict[str, Any]:
+        with self._browser_fallback_lock:
+            counts = dict(self._browser_fallback_counts)
+            last = dict(self._browser_fallback_last) if self._browser_fallback_last else None
+        return {
+            "total": sum(counts.values()),
+            "counts": counts,
+            "last": last,
+        }
 
     def _ensure_local(self):
         local = getattr(self, "_local", None)
@@ -816,7 +846,7 @@ class MuseEngine:
         """按原始 Set-Cookie 顺序提取轮换 Cookie（兼容 curl_cffi、同响应先 Max-Age=0 清旧域再下发新值及测试桩 CookieJar）。"""
         from email.utils import parsedate_to_datetime
         from http.cookies import SimpleCookie
-        from store import EPHEMERAL_AUTH_COOKIES
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES
 
         rotated = False
         raw_list: list[str] = []
@@ -885,14 +915,14 @@ class MuseEngine:
     def needs_one_tap_renewal(cookies: dict | None,
                               expires: dict | None = None,
                               now: float | None = None) -> bool:
-        from store import needs_one_tap_renewal as _needs
+        from muse2api.store import needs_one_tap_renewal as _needs
         return _needs(cookies, expires, now)
 
     @staticmethod
     def _renew_one_tap_with_proxy(cookies: dict, expires: dict | None,
                                   proxy: dict | None, proxy_options: dict) -> dict:
         """通过 muse.ai 原生 One-Tap 协议静默续签 hatch_sess (+30d) / __Host-hatch_one_tap (+90d) / device (+30d)。"""
-        from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
         base_cookies, base_exp = clean_auth_cookies(cookies, expires)
         if not base_cookies.get(ONE_TAP_COOKIE):
@@ -1028,7 +1058,7 @@ class MuseEngine:
         1. 当 hatch_sess(<15d) / device(<15d) / one_tap(<30d) 进入续签窗口，或 /api/session 返回 401 时，
            自动调用原生 One-Tap 免密协议续签 hatch_sess (+30d) 与 __Host-hatch_one_tap (+90d)；
         2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM。"""
-        from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
         with request_proxy_context(proxy) as proxy_options:
             proxies = proxy_options.get("proxies")
@@ -1213,7 +1243,7 @@ class MuseEngine:
         Aborts safely before deleting the existing VM if Meta requires age verification
         (which would otherwise trap the account behind /access/verification) or if the VM is CVM.
         """
-        from store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
 
         tz = str(timezone or "America/Los_Angeles").strip() or "America/Los_Angeles"
         deadline = time.monotonic() + max(15.0, float(timeout))
@@ -1691,7 +1721,7 @@ class MuseEngine:
     def fetch_quota_http(cls, cookies: dict, expires: dict | None = None,
                          proxy: dict | None = None, timeout: float = 12.0) -> dict:
         """Fetch account quota and exact weekly resetsAt timestamp over HTTP without Chromium."""
-        from store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
         with request_proxy_context(proxy) as proxy_options:
             proxies = proxy_options.get("proxies")
             cur_cookies, cur_exp = clean_auth_cookies(dict(cookies or {}), dict(expires or {}))
@@ -1772,7 +1802,7 @@ class MuseEngine:
 
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
         """注入 cookie。彻底清空旧账号 cookie 保证隔离；__Host- 前缀按 RFC 注入无 domain 主机级凭据；未知 expires 不伪造 7 天有效期。"""
-        from store import EPHEMERAL_AUTH_COOKIES
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES
         try:
             page.send("Network.clearBrowserCookies")
         except Exception:
@@ -2772,11 +2802,27 @@ class MuseEngine:
             time.sleep(1.0)
         return label or "内置通道"
 
-    @staticmethod
-    def _clean_model_text(text: str, limit: int = 240) -> str:
-        # Strip Muse internal widget markup before persisting errors or account notes.
+    _ERR_TAG_RE = re.compile(
+        r"\[MUSE_ERR:(QUOTA_7D|QUOTA_24H|QUOTA|REGION|BUSY|POLICY)\]", re.I
+    )
+
+    @classmethod
+    def _parse_err_tag(cls, text: str) -> str:
+        """Return explicit [MUSE_ERR:...] code only when exactly one distinct code appears."""
+        found = ""
+        for m in cls._ERR_TAG_RE.finditer(text or ""):
+            code = m.group(1).upper()
+            if found and found != code:
+                return ""
+            found = code
+        return found
+
+    @classmethod
+    def _clean_model_text(cls, text: str, limit: int = 480) -> str:
+        # Strip Muse internal widget markup and error tags before persisting errors or account notes.
         clean = re.sub(r"\[\[hatch_widget:[^\]]*\]\]", "", text or "")
         clean = re.sub(r"\[\[hatch_widge.*$", "", clean)
+        clean = cls._ERR_TAG_RE.sub(" ", clean)
         clean = re.sub(r"\s+", " ", clean).strip()
         return clean[:limit]
 
@@ -2786,31 +2832,112 @@ class MuseEngine:
         r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
         r"(?:今日|今天|24\s*小时|每日|每天|近\s*7\s*天|7\s*天|本周|每周)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|已?达到?上限|上限|已满|不足)|"
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
-        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"(?:video\s*)?(?:quota|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"quota\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"out\s*of\s*(?:credits?|quota)|\blimit\s*(?:has\s*been\s*)?reached\b)",
+        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|usage|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:video\s*)?(?:quota|usage|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:quota|usage\s*limit)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"out\s*of\s*(?:credits?|quota|usage)|\blimit\s*(?:has\s*been\s*)?reached\b|"
+        r"\brate[\s-]*limit(?:ed|s)?\b|(?:http|status|error|code)\s*429\b|too\s+many\s+requests)",
+        re.I,
+    )
+    _QUOTA_EXHAUSTED_NOUN_RE = re.compile(
+        r"(?:额度|配额|限额|积分|額度|配額|限額|積分|"
+        r"\b(?:quota|usage|limit|allowance|credits?|cap)\b|"
+        r"hạn\s*mức|han\s*muc|giới\s*hạn|gioi\s*han|hạn\s*ngạch|định\s*mức|mức\s*dùng|tín\s*dụng|"
+        r"lượt\s*(?:tạo|dùng|video|ảnh|miễn\s*phí)|luot\s*(?:tao|dung|video)|"
+        r"上限|クォータ|クレジット|利用枠|生成枠|回数制限|"
+        r"한도|할당량|크레딧|사용량|"
+        r"cuota|límite|créditos|limite|crédits|kontingent|лимит|квота|โควต้า|ขีดจำกัด|kuota|batas)",
+        re.I,
+    )
+    _QUOTA_EXHAUSTED_STATE_RE = re.compile(
+        r"(?:已?耗尽|已?用完|用尽|已?达到?上限|已满|仍在耗尽周期|已耗盡|已用完|達到上限|已滿|"
+        r"\b(?:exhausted|exceeded|depleted|used\s*up|out\s*of|ran\s*out|reached|capped|no\s+(?:remaining|more|left))\b|"
+        r"(?:http|status|error|code)\s*429\b|too\s+many\s+requests|"
+        r"đã\s*hết|da\s*het|hết\s*(?:hạn\s*mức|giới\s*hạn|lượt|quota|usage|credit|tín\s*dụng|rồi)|"
+        r"het\s*(?:han\s*muc|gioi\s*han|luot|quota|usage)|cạn(?:\s*kiệt)?|"
+        r"chạm\s*(?:trần|ngưỡng|giới\s*hạn|hạn\s*mức|mốc)|cham\s*(?:tran|nguong|gioi\s*han|han\s*muc)|"
+        r"đạt\s*(?:tới\s*)?(?:giới\s*hạn|hạn\s*mức|mức\s*tối\s*đa)|vượt\s*(?:quá\s*)?(?:giới\s*hạn|hạn\s*mức)|"
+        r"dùng\s*hết|sử\s*dụng\s*hết|không\s*còn\s*(?:lượt|hạn\s*mức|quota|credit|tín\s*dụng)|"
+        r"(?:đợi|chờ|khi)\s*(?:hạn\s*mức|giới\s*hạn|quota|usage)\s*(?:hồi|mở|reset|làm\s*mới|khôi\s*phục)|"
+        r"(?:chờ|đợi)\s*(?:reset|hồi\s*lại|khôi\s*phục|mở\s*lại)\s*(?:hạn\s*mức|quota|lượt)|"
+        r"達し|使い切|枯渇|超過|残高不足|소진|도달|초과|다\s*사용|"
+        r"agotad|alcanzad|excedid|esgotad|atteint|épuisé|erreicht|erschöpft|aufgebraucht|"
+        r"исчерпан|достигнут|превышен|habis|tercapai|หมด|เต็ม)",
+        re.I,
+    )
+    _QUOTA_EXHAUSTED_7D_RE = re.compile(
+        r"近\s*7\s*天|7\s*天|7\s*日|本周|每周|本週|每週|last\s*7\s*days?|past\s*7\s*days?|7[\s-]*days?|weekly|this\s*week|"
+        r"7\s*ngày|7\s*ngay|hàng\s*tuần|tuần\s*này|tuan\s*nay|theo\s*tuần|"
+        r"7日間|週間|7일|주간|7\s*días?|semanal|7\s*jours?|hebdomadaire|7\s*tage|wöchentlich|7\s*дн|недел|7\s*วัน|7\s*hari",
+        re.I,
+    )
+    _QUOTA_EXHAUSTED_24H_RE = re.compile(
+        r"滚动\s*24\s*小时|24\s*小时|24\s*小時|今日|今天|每日|每天|24[\s-]*h(?:ours?|rs?)?|rolling\s*24|daily|today|"
+        r"24\s*giờ|24\s*gio|24g|hôm\s*nay|hom\s*nay|hàng\s*ngày|theo\s*ngày|"
+        r"24時間|本日|24시간|오늘|24\s*horas?|diario|24\s*heures?|quotidien|24\s*stunden|täglich|24\s*час|ежеднев|24\s*ชั่วโมง|24\s*jam",
+        re.I,
+    )
+    _REGION_WORD_RE = re.compile(
+        r"国家|地区|國家|地區|\b(?:country|region|location|geo[\s-]*block(?:ed)?)\b|"
+        r"quốc\s*gia|quoc\s*gia|khu\s*vực|khu\s*vuc|vùng(?:\s*lãnh\s*thổ)?|địa\s*lý|vị\s*trí|"
+        r"地域|国|국가|지역|país|región|região|pays|région|land|страна|регион|ประเทศ|ภูมิภาค|negara|wilayah",
+        re.I,
+    )
+    _REGION_UNSUPPORTED_RE = re.compile(
+        r"不支持|不可用|无法|受限|不支援|無法|\b(?:not\s*available|unavailable|not\s*supported|unsupported|restricted|blocked|geo[\s-]*block(?:ed)?)\b|"
+        r"không\s*(?:được\s*)?hỗ\s*trợ|khong\s*(?:duoc\s*)?ho\s*tro|chưa\s*(?:được\s*)?hỗ\s*trợ|không\s*khả\s*dụng|bị\s*chặn|bị\s*hạn\s*chế|"
+        r"非対応|利用できません|サポートされてい|利用不可|지원하지\s*않|이용할\s*수\s*없|"
+        r"no\s*(?:está\s*|esta\s*|se\s*)?(?:disponible|admitid|soportad)|não\s*(?:está\s*|esta\s*)?(?:disponível|suportad)|(?:non|n['’]est\s*pas)\s*(?:disponible|prise?\s*en\s*charge)|"
+        r"nicht\s*(?:verfügbar|unterstützt)|не\s*поддерживается|недоступ|ไม่รองรับ|tidak\s*(?:didukung|tersedia)",
+        re.I,
+    )
+    _POLICY_WORD_RE = re.compile(
+        r"违规|政策|安全策略|不允许|違規|不允許|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|"
+        r"vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|"
+        r"ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности",
         re.I,
     )
 
     @classmethod
     def _media_quota_exhausted(cls, text: str) -> bool:
+        if cls._parse_err_tag(text) in ("QUOTA_7D", "QUOTA_24H", "QUOTA"):
+            return True
         clean = cls._clean_model_text(text, limit=2000)
-        return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
+        if not clean:
+            return False
+        if cls._QUOTA_EXHAUSTED_RE.search(clean):
+            return True
+        return bool(cls._QUOTA_EXHAUSTED_NOUN_RE.search(clean) and cls._QUOTA_EXHAUSTED_STATE_RE.search(clean))
+
+    @classmethod
+    def _media_region_blocked(cls, text: str) -> bool:
+        if cls._parse_err_tag(text) == "REGION":
+            return True
+        clean = cls._clean_model_text(text, limit=2000)
+        return bool(clean and cls._REGION_WORD_RE.search(clean) and cls._REGION_UNSUPPORTED_RE.search(clean))
+
+    @classmethod
+    def _media_policy_rejected(cls, text: str) -> bool:
+        if cls._parse_err_tag(text) == "POLICY":
+            return True
+        clean = cls._clean_model_text(text, limit=2000)
+        return bool(clean and cls._POLICY_WORD_RE.search(clean))
 
     @classmethod
     def _streaming_quota_ready(cls, text: str) -> bool:
-        clean = cls._clean_model_text(text, limit=2000)
-        if not clean or not cls._QUOTA_EXHAUSTED_RE.search(clean):
+        if cls._parse_err_tag(text) in ("QUOTA_7D", "QUOTA_24H", "QUOTA"):
+            return True
+        if not cls._media_quota_exhausted(text):
             return False
-        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly|滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+        clean = cls._clean_model_text(text, limit=2000)
+        if cls._QUOTA_EXHAUSTED_7D_RE.search(clean) or cls._QUOTA_EXHAUSTED_24H_RE.search(clean):
             return True
         return len(clean) >= 60 or any(ch in clean for ch in ("。", "！", "\n")) or ". " in clean
 
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
-        if cls._media_quota_exhausted(text):
+        if cls._media_quota_exhausted(text) or cls._media_region_blocked(text) or cls._media_service_busy(text):
             return False
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
@@ -2821,7 +2948,10 @@ class MuseEngine:
                 r"[^.\n]{0,60}\b(?:generated|created|ready)|"
                 r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
                 r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
-                r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
+                r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|"
+                r"(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|"
+                r"(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|"
+                r"đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)",
                 text, re.I):
             return False
         return bool(re.search(
@@ -2842,7 +2972,10 @@ class MuseEngine:
             r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
             r"\b(?:generated|created|rendered|completed|ready)\b|"
             r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
-            r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
+            r"\b(?:video|clip|image|picture|animation)\b|"
+            r"(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|"
+            r"(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|"
+            r"(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi", text, re.I))
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
@@ -2851,19 +2984,29 @@ class MuseEngine:
         r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
         r"暂时不可用|暂不可用|"
         r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
-        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b|"
+        r"quá\s*tải|qua\s*tai|tạm\s*(?:thời\s*)?(?:không\s*khả\s*dụng|bận|gián\s*đoạn|lỗi)|"
+        r"(?:máy\s*chủ|dịch\s*vụ|hệ\s*thống|kênh\s*(?:tạo\s*)?(?:video|ảnh|tích\s*hợp|nội\s*bộ))[^.!?\n]{0,36}"
+        r"(?:đang\s*)?(?:quá\s*tải|bận|tạm\s*(?:thời\s*)?(?:không\s*khả\s*dụng|lỗi|gián\s*đoạn)|gặp\s*(?:lỗi|sự\s*cố))|"
+        r"過負荷|混雑|一時的に利用でき|과부하|일시적으로\s*사용할\s*수\s*없|"
+        r"sobrecargad|temporalmente\s*no\s*disponible|surchargé|überlastet|перегруж|временно\s*недоступ|kelebihan\s*beban)",
         re.I)
     # Content/policy/region problems are not transient even if the reply also says "try again".
     _SERVICE_BUSY_EXCLUDE_RE = re.compile(
-        r"国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|"
-        r"额度|积分|credits?\b|quota|上限|limit reached",
+        r"国家|地区|國家|地區|country|region|quốc\s*gia|khu\s*vực|vùng|"
+        r"违规|政策|policy|安全|safety|不允许|not allowed|vi\s*phạm|chính\s*sách|"
+        r"额度|积分|credits?\b|quota|上限|limit reached|hạn\s*mức|giới\s*hạn|cuota|한도|クォータ|квота|kuota",
         re.I)
 
     @classmethod
     def _media_service_busy(cls, text: str) -> bool:
         """True only when the reply blames a temporary outage of Muse's media service."""
+        if cls._parse_err_tag(text) == "BUSY":
+            return True
         clean = cls._clean_model_text(text, limit=2000)
-        if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
+        if not clean or cls._media_quota_exhausted(clean) or cls._media_region_blocked(clean):
+            return False
+        if cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
             return False
         return bool(cls._SERVICE_BUSY_RE.search(clean))
 
@@ -2872,6 +3015,8 @@ class MuseEngine:
         """Return only an explicit media refusal line, never an arbitrary page tail."""
         if not text:
             return ""
+        if cls._parse_err_tag(text) in ("REGION", "POLICY"):
+            return cls._clean_model_text(text, limit=240) or text.strip()
         patterns = [
             r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}"
             r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
@@ -2882,31 +3027,38 @@ class MuseEngine:
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image",
         ]
         for line in reversed((text or "").splitlines()):
-            clean = cls._clean_model_text(line)
-            if clean and any(re.search(pattern, clean, re.I) for pattern in patterns):
+            clean = cls._clean_model_text(line, limit=240)
+            if not clean:
+                continue
+            if any(re.search(pattern, clean, re.I) for pattern in patterns) or (
+                cls._REGION_WORD_RE.search(clean) and cls._REGION_UNSUPPORTED_RE.search(clean)
+            ):
                 return clean
         return ""
 
     @classmethod
     def _summarize_model_error(cls, text: str, kind: str = "text_only") -> str:
         """Convert raw Muse prose (including Chinese) into concise English for errors/notes."""
-        clean = cls._clean_model_text(text, limit=300)
-        if kind == "busy":
+        tag = cls._parse_err_tag(text)
+        clean = cls._clean_model_text(text, limit=600)
+        if kind == "busy" or tag == "BUSY":
             return "Muse media service overloaded (503)"
-        if kind == "quota" or cls._media_quota_exhausted(clean):
-            if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", clean, re.I):
+        if tag == "QUOTA_7D":
+            return "7-day video limit reached"
+        if tag == "QUOTA_24H":
+            return "24h video limit reached"
+        if kind == "quota" or tag == "QUOTA" or cls._media_quota_exhausted(clean):
+            if cls._QUOTA_EXHAUSTED_7D_RE.search(clean):
                 return "7-day video limit reached"
-            if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+            if cls._QUOTA_EXHAUSTED_24H_RE.search(clean):
                 return "24h video limit reached"
             return "Video quota reached"
+        if tag == "REGION" or cls._media_region_blocked(clean):
+            return "Region or IP not supported by Muse"
+        if tag == "POLICY" or cls._media_policy_rejected(clean):
+            return "Prompt rejected by Muse content policy"
         if cls._media_service_busy(clean):
             return "Muse media service overloaded (503)"
-        if re.search(r"国家|地区|country|region", clean, re.I) and re.search(
-            r"不支持|不可用|无法|not available|unavailable|not supported", clean, re.I
-        ):
-            return "Region or IP not supported by Muse"
-        if re.search(r"违规|政策|policy|safety|安全|不允许|not allowed", clean, re.I):
-            return "Prompt rejected by Muse content policy"
         if re.search(
             r"(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)",
             clean,
@@ -2914,7 +3066,7 @@ class MuseEngine:
         ):
             return "Muse acknowledged without returning media"
         if clean and not re.search(r"[\u3400-\u9fff]", clean):
-            return f"Muse returned text only: {clean[:140]}"
+            return f"Muse returned text only: {clean[:420]}"
         return "Muse returned text only without media"
 
     # ---------------- 取字节 ----------------
@@ -3021,11 +3173,17 @@ class MuseEngine:
             else resolver(account_id) if resolver and account_id else None
         )
 
+    def _noise_runtime_ready(self) -> bool:
+        if NOISE_AVAILABLE:
+            return True
+        from muse2api import rust_bridge
+        return rust_bridge.is_running(self.cfg)
+
     def _should_use_noise(self, cookies: dict | None) -> bool:
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
         if mode == "browser":
             return False
-        if not NOISE_AVAILABLE:
+        if not self._noise_runtime_ready():
             return False
         if not isinstance(cookies, dict) or not cookies.get("hatch_sess"):
             return False
@@ -3051,7 +3209,7 @@ class MuseEngine:
         refs = list(reference_images or [])
         atts = list(attachments or [])
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
-        if mode == "noise" and not NOISE_AVAILABLE:
+        if mode == "noise" and not self._noise_runtime_ready():
             raise MuseGenerationError("Noise mode requires OpenSSL X25519/AES-GCM support")
         if self._should_use_noise(cookies):
             yielded = False
@@ -3089,6 +3247,7 @@ class MuseEngine:
                     or (stop_event is not None and stop_event.is_set())
                 ):
                     raise MuseGenerationError(str(exc)) from None
+                self._record_browser_fallback("chat", str(exc), account_id=account_id)
                 log.warning("【Noise 对话回退浏览器】%s", exc)
                 if not self.browser:
                     self.start()
@@ -3704,7 +3863,7 @@ class MuseEngine:
         deadline = time.monotonic() + timeout
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
-        if mode == "noise" and not NOISE_AVAILABLE:
+        if mode == "noise" and not self._noise_runtime_ready():
             raise MuseGenerationError("Noise mode requires OpenSSL X25519/AES-GCM support")
         if self._should_use_noise(cookies):
             try:
@@ -3723,6 +3882,7 @@ class MuseEngine:
                 rem = deadline - time.monotonic()
                 if mode == "noise" or rem <= 15.0 or (stop_event is not None and stop_event.is_set()):
                     raise MuseGenerationError(str(exc)) from None
+                self._record_browser_fallback(expect, str(exc), account_id=account_id)
                 log.warning("【Noise 生成回退浏览器】%s", exc)
                 if not self.browser:
                     self.start()

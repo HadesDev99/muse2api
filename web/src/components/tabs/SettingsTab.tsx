@@ -50,6 +50,7 @@ interface SettingsTabProps {
   onQueueSaved: () => Promise<void> | void
   onTunnelChange: (next: TunnelStatus) => void
   onConfirm: (cfg: ConfirmState) => void
+  onCopyDiagnostics?: () => Promise<void> | void
 }
 
 type SectionId = "tunnel" | "chat" | "conn" | "auth" | "runtime"
@@ -145,6 +146,7 @@ export function SettingsTab({
   onQueueSaved,
   onTunnelChange,
   onConfirm,
+  onCopyDiagnostics,
 }: SettingsTabProps) {
   const [collapseMap, setCollapseMap] = usePersistedState<Record<string, boolean>>(
     "muse2api_settings_collapse",
@@ -588,10 +590,25 @@ export function SettingsTab({
             </div>
           </form>
 
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            <Badge variant="secondary" className="font-mono font-normal">muse-spark</Badge>
-            <Badge variant="secondary" className="font-mono font-normal">muse-image</Badge>
-            <Badge variant="secondary" className="font-mono font-normal">muse-video</Badge>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="secondary" className="font-mono font-normal">muse-spark</Badge>
+              <Badge variant="secondary" className="font-mono font-normal">muse-image</Badge>
+              <Badge variant="secondary" className="font-mono font-normal">muse-video</Badge>
+            </div>
+            {onCopyDiagnostics && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="btn-copy-diagnostics"
+                onClick={() => void onCopyDiagnostics()}
+                title={tr("settings_diag_desc")}
+              >
+                <Copy className="size-3.5" />
+                {tr("btn_copy_diagnostics")}
+              </Button>
+            )}
           </div>
         </div>
       </CollapsibleCard>

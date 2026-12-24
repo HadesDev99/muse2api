@@ -16,12 +16,13 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
-    names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy", "_media_quota_exhausted", "_summarize_model_error",
+    names = {"_wait_attachment", "_parse_err_tag", "_clean_model_text", "_media_refusal_text",
+             "_media_status_pending", "_media_service_busy", "_media_quota_exhausted",
+             "_media_region_blocked", "_media_policy_rejected", "_summarize_model_error",
              "_click_builtin_option", "_open_video_viewer"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
         isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and (
-            t.id.startswith("_SERVICE_BUSY") or t.id.startswith("_QUOTA_EXHAUSTED"))
+            t.id.startswith(("_SERVICE_BUSY", "_QUOTA_EXHAUSTED", "_ERR_TAG", "_REGION_", "_POLICY_")))
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],
@@ -140,7 +141,7 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--probe":
         print(json.dumps(cases(sys.argv[2]), ensure_ascii=False, sort_keys=True))
         return
-    source = ROOT / "engine.py"
+    source = ROOT / "src" / "muse2api" / "engine.py"
     result = cases(source)
     for name, item in result.items():
         if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):

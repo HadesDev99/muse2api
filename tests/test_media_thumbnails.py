@@ -10,6 +10,7 @@ import tempfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 from test_media_delete import Client
 
@@ -19,8 +20,8 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="muse-thumbnails-") as tmp:
         os.environ["MUSE2API_HOME"] = tmp
         os.environ["MUSE2API_KEY"] = "fixture-only"
-        module = importlib.import_module("app")
-        import thumbnails
+        module = importlib.import_module("muse2api.app")
+        from muse2api import thumbnails
         media = Path(module.CFG.media_dir)
         cache = Path(tmp) / "data" / "thumbnails"
         name = "preview #1.mp4"

@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
+import { formatProxyErrorReport } from "@/lib/diagnostics"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Lang, ProxyPoolEntry, ProxyPoolResponse } from "@/lib/types"
 import { copyToClipboard } from "@/lib/utils"
@@ -345,8 +346,31 @@ export function ProxiesTab({
                       {st.exit_ip && <div className="font-mono">{st.exit_ip}</div>}
                       {metaLine && <div className="text-[11px] text-muted-foreground">{metaLine}</div>}
                       {!st.ok && st.error && (
-                        <div className="text-[11px] text-red-500 max-w-[200px] break-words">
-                          {translateServerMessage(st.error, lang)}
+                        <div className="flex items-start gap-1 max-w-[220px]">
+                          <span className="text-[11px] text-red-500 break-words flex-1 min-w-0">
+                            {translateServerMessage(st.error, lang)}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="shrink-0 text-muted-foreground hover:text-foreground"
+                            data-testid="btn-copy-proxy-error"
+                            onClick={async () => {
+                              try {
+                                await copyToClipboard(
+                                  formatProxyErrorReport(p, translateServerMessage(st.error, lang))
+                                )
+                                toast.success(tr("toast_error_copied"))
+                              } catch {
+                                toast.error(tr("toast_copy_fail"))
+                              }
+                            }}
+                            title={tr("btn_copy_error")}
+                            aria-label={tr("btn_copy_error")}
+                          >
+                            <Copy className="size-3" />
+                          </Button>
                         </div>
                       )}
                     </TableCell>

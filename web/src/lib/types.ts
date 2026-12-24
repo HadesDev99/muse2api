@@ -151,6 +151,7 @@ export interface AdminStatusResponse {
   runtime_settings?: RuntimeSettings
   media_count?: number
   browser_running: boolean
+  browser_fallback_count?: number
   transport?: string
   noise_available?: boolean
   rust_worker?: boolean

@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException
 from fastapi.responses import FileResponse
 
 ROOT = Path(__file__).resolve().parents[1]
-tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+tree = ast.parse((ROOT / "src" / "muse2api" / "app.py").read_text(encoding="utf-8"))
 route_fn = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "get_video_content")
 route_fn.decorator_list = []

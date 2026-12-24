@@ -13,6 +13,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="m2a-auto-import-test-")
 os.environ.update(
@@ -21,18 +22,18 @@ os.environ.update(
     MUSE2API_KEY="auto-import-test-key",
 )
 
-import app  # noqa: E402
-from auto_import import (  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api.auto_import import (  # noqa: E402
     AutoImportManager,
     DEFAULT_DEMO_LINE,
     generate_totp,
     normalize_totp_secret,
     parse_import_lines,
 )
-from guided_login import GuidedLoginManager, detect_chromium  # noqa: E402
-from proxy_pool import ProxyPoolManager  # noqa: E402
-import store as store_mod  # noqa: E402
-from store import Store  # noqa: E402
+from muse2api.guided_login import GuidedLoginManager, detect_chromium  # noqa: E402
+from muse2api.proxy_pool import ProxyPoolManager  # noqa: E402
+from muse2api import store as store_mod  # noqa: E402
+from muse2api.store import Store  # noqa: E402
 from test_media_delete import Client  # noqa: E402
 
 RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # ASCII "12345678901234567890"
@@ -124,7 +125,7 @@ class ProxyPickTests(unittest.TestCase):
         self.assertEqual(shared["id"], "p2")
 
     def test_hard_cap_five_accounts_per_proxy_every_path(self):
-        from proxy import MAX_ACCOUNTS_PER_PROXY
+        from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY
         self.assertEqual(MAX_ACCOUNTS_PER_PROXY, 5)
 
         pool = ProxyPoolManager(app.CFG)
@@ -630,7 +631,7 @@ class LocalMockChromiumTests(unittest.TestCase):
             server.server_close()
 
     def test_error_screenshot_validation_and_pruning(self):
-        from auto_import import save_error_screenshot
+        from muse2api.auto_import import save_error_screenshot
         with tempfile.TemporaryDirectory(prefix="m2a-shot-") as tmp:
             self.assertIsNone(save_error_screenshot(tmp, "abc", 0, "err", b"not-a-jpeg"))
             s1 = save_error_screenshot(tmp, "abc", 0, "err", b"\xff\xd8\xff\xe0one", max_files=2)
@@ -644,7 +645,7 @@ class LocalMockChromiumTests(unittest.TestCase):
             self.assertIn(s3[0], remaining)
 
     def test_four_column_email_pass_2fa_cookies_compatibility(self):
-        from auto_import import parse_import_lines
+        from muse2api.auto_import import parse_import_lines
 
         batch_text = "\n".join([
             "alice@gmail.com|Pass=WithEq!1|JBSWY3DPEHPK3PXP|hatch_sess=s1|extra; hatch_vml=v1",

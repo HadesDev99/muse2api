@@ -10,10 +10,11 @@ from unittest.mock import patch
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["MUSE2API_HOME"] = tempfile.mkdtemp(prefix="m2a-rotation-")
-import app  # noqa: E402
-import engine as engine_mod  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api import engine as engine_mod  # noqa: E402
 
 OLD, NEW = "sess-old", "sess-new"
 

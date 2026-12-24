@@ -52,7 +52,7 @@ data/downloads/*
 data/thumbnails/
 data/auto_import_errors/
 !data/downloads/.gitkeep
-# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai) — tuyệt đối không commit
+# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai), tuyệt đối không commit
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/

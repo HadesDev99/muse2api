@@ -132,9 +132,15 @@ def build_wireproxy(target: str) -> Path:
 
 
 def build_python_server(python_bin: str) -> Path:
-    for asset in ("admin.html", "guided_login.html", "version.json"):
-        if not (ROOT / asset).is_file():
-            raise FileNotFoundError(f"Required backend asset missing: {ROOT / asset}")
+    static_dir = ROOT / "src" / "muse2api" / "static"
+    required_assets = (
+        static_dir / "admin.html",
+        static_dir / "guided_login.html",
+        ROOT / "version.json",
+    )
+    for asset in required_assets:
+        if not asset.is_file():
+            raise FileNotFoundError(f"Required backend asset missing: {asset}")
 
     work_dir = BUILD_TMP_DIR / "pyinstaller-work"
     dist_dir = BUILD_TMP_DIR / "pyinstaller-dist"
@@ -161,11 +167,11 @@ def build_python_server(python_bin: str) -> Path:
         "--specpath",
         str(spec_dir),
         "--paths",
-        str(ROOT),
+        str(ROOT / "src"),
         "--add-data",
-        f"{ROOT / 'admin.html'}{sep}.",
+        f"{static_dir / 'admin.html'}{sep}muse2api/static",
         "--add-data",
-        f"{ROOT / 'guided_login.html'}{sep}.",
+        f"{static_dir / 'guided_login.html'}{sep}muse2api/static",
         "--add-data",
         f"{ROOT / 'version.json'}{sep}.",
         "--collect-all",

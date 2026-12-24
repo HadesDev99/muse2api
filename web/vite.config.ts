@@ -9,6 +9,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "@skills": path.resolve(__dirname, "../skills"),
     },
   },
   build: {

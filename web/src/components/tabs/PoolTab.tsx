@@ -4,6 +4,7 @@ import {
   BarChart3,
   CheckCircle2,
   Cookie,
+  Copy,
   Gift,
   Globe,
   Image as ImageIcon,
@@ -46,7 +47,27 @@ import type { ApiFn } from "@/lib/api"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, PoolStats } from "@/lib/types"
-import { fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
+import { copyToClipboard, fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
+
+function formatAccountNoteReport(
+  a: Account,
+  noteText: string,
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+): string {
+  const netLabel = a.proxy?.server ? a.proxy.server.replace(/\/\/[^/@]+@/, "//***@") : tr("proxy_default")
+  const quotaPct = a.quota?.found && a.quota.weekly_used_pct != null ? `, Quota: ${a.quota.weekly_used_pct}%` : ""
+  const v24 = a.video_24h_count != null ? `, Video 24h: ${a.video_24h_count}` : ""
+  const rawNote = (a.note || "").trim()
+  const lines = [
+    `Account: ${a.label} (${a.id})`,
+    `Network: ${netLabel}${quotaPct}${v24}`,
+    `Note: ${noteText}`,
+  ]
+  if (rawNote && rawNote !== noteText) {
+    lines.push(`Raw: ${rawNote}`)
+  }
+  return lines.join("\n")
+}
 
 interface PoolTabProps {
   accounts: Account[]
@@ -649,10 +670,33 @@ export function PoolTab({
 
                     <TableCell
                       data-col="note"
-                      className="max-w-[220px] whitespace-normal break-words text-[11px] text-muted-foreground"
+                      className="max-w-[240px] whitespace-normal break-words text-[11px] text-muted-foreground"
                       title={noteText}
                     >
-                      {noteText}
+                      {noteText ? (
+                        <div className="flex items-start gap-1">
+                          <span className="line-clamp-3 flex-1 min-w-0">{noteText}</span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="shrink-0 text-muted-foreground hover:text-foreground"
+                            data-testid="btn-copy-account-note"
+                            onClick={async () => {
+                              try {
+                                await copyToClipboard(formatAccountNoteReport(a, noteText, tr))
+                                toast.success(tr("toast_note_copied"))
+                              } catch {
+                                toast.error("Copy failed")
+                              }
+                            }}
+                            title={tr("btn_copy_note")}
+                            aria-label={tr("btn_copy_note")}
+                          >
+                            <Copy className="size-3" />
+                          </Button>
+                        </div>
+                      ) : null}
                     </TableCell>
 
                     <TableCell className="text-right">

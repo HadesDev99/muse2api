@@ -3,11 +3,12 @@ import asyncio,copy,hashlib,json,os,sys,tempfile
 from pathlib import Path
 from unittest.mock import patch,Mock
 from contextlib import contextmanager
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
  os.environ.update(MUSE2API_HOME=home,MUSE2API_PROFILE_ROOT=home,MUSE2API_KEY='fixture-only')
- import app
+ from muse2api import app
  from test_async_images import Client
  examples=[
  ('socks5://fixture:example-password@127.0.0.1:1080','socks5://127.0.0.1:1080','fixture','example-password'),

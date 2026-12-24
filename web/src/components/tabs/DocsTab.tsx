@@ -1,5 +1,7 @@
-import { Copy } from "lucide-react"
+import { useMemo } from "react"
+import { BookOpenText, ChevronDown, ChevronRight, Copy, ExternalLink, Terminal } from "lucide-react"
 import { toast } from "sonner"
+import rawSkillMd from "@skills/muse2api/SKILL.md?raw"
 import { InfoHint } from "@/components/InfoHint"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -13,16 +15,46 @@ import { copyToClipboard } from "@/lib/utils"
 interface DocsTabProps {
   baseUrl: string
   toolProtocolEnabled?: boolean
+  repoUrl?: string
+  repoRef?: string
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
 }
 
-export function DocsTab({ baseUrl, toolProtocolEnabled = false, tr }: DocsTabProps) {
+function extractGithubSlug(repoUrl?: string): string {
+  const m = (repoUrl || "").match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git|\/|$)/i)
+  return m ? m[1] : "HadesDev99/muse2api"
+}
+
+export function DocsTab({
+  baseUrl,
+  toolProtocolEnabled = false,
+  repoUrl,
+  repoRef,
+  tr,
+}: DocsTabProps) {
   const [exampleTab, setExampleTab] = usePersistedState<string>(
     "muse2api_docs_tab",
     "chat",
     (v): v is string => typeof v === "string" && ["chat", "tools", "image", "video", "python"].includes(v)
   )
+  const [previewOpen, setPreviewOpen] = usePersistedState<boolean>(
+    "muse2api_docs_preview_open",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
   const effectiveBase = (baseUrl || `${window.location.origin}/v1`).replace(/\/v1\/?$/, "")
+
+  const slug = extractGithubSlug(repoUrl)
+  const ref = (repoRef || "main").trim() || "main"
+  const rawSkillUrl = `https://raw.githubusercontent.com/${slug}/${ref}/skills/muse2api/SKILL.md`
+  const githubSkillUrl = `https://github.com/${slug}/blob/${ref}/skills/muse2api/SKILL.md`
+  const curlInstallCmd = `mkdir -p ~/.claude/skills/muse2api && curl -fsSL ${rawSkillUrl} -o ~/.claude/skills/muse2api/SKILL.md`
+  const curlRawCmd = `curl -fsSL ${rawSkillUrl}`
+
+  const fullDocsMd = useMemo(
+    () => rawSkillMd.replaceAll("http://127.0.0.1:18610", effectiveBase),
+    [effectiveBase]
+  )
 
   const snippets: Record<string, string> = {
     chat: `curl -X POST "${effectiveBase}/v1/chat/completions" \\
@@ -76,6 +108,107 @@ print(img.data[0].url)`,
 
   return (
     <div className="flex flex-col gap-4">
+      <Card data-testid="docs-skill-card">
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <CardTitle className="flex items-center gap-2">
+              <BookOpenText className="size-4 text-muted-foreground shrink-0" />
+              <span>{tr("docs_skill_title")}</span>
+            </CardTitle>
+            <Badge variant="secondary" className="font-mono font-normal">
+              SKILL.md
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => copy(fullDocsMd)}
+              data-testid="docs-copy-full"
+            >
+              <Copy className="size-3.5" />
+              {tr("docs_btn_copy_full")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setPreviewOpen((v) => !v)}
+              data-testid="docs-preview-toggle"
+            >
+              {previewOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              {previewOpen ? tr("docs_btn_hide_preview") : tr("docs_btn_preview")}
+            </Button>
+            <Button variant="outline" size="sm" asChild>
+              <a href={githubSkillUrl} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="size-3.5" />
+                {tr("docs_btn_open_github")}
+              </a>
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            {tr("docs_skill_desc")}
+          </p>
+
+          <div className="grid grid-cols-1 gap-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground mb-0.5">
+                  <Terminal className="size-3 shrink-0" />
+                  <span>{tr("docs_curl_install_label")}</span>
+                </div>
+                <div className="font-mono text-xs truncate" title={curlInstallCmd}>
+                  {curlInstallCmd}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => copy(curlInstallCmd)}
+                data-testid="docs-copy-curl-install"
+              >
+                <Copy className="size-3" />
+                {tr("btn_copy")}
+              </Button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground mb-0.5">
+                  <Terminal className="size-3 shrink-0" />
+                  <span>{tr("docs_curl_raw_label")}</span>
+                </div>
+                <div className="font-mono text-xs truncate" title={curlRawCmd}>
+                  {curlRawCmd}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => copy(curlRawCmd)}
+                data-testid="docs-copy-curl-raw"
+              >
+                <Copy className="size-3" />
+                {tr("btn_copy")}
+              </Button>
+            </div>
+          </div>
+
+          {previewOpen && (
+            <pre
+              data-testid="docs-full-preview"
+              className="max-h-[460px] overflow-auto rounded-lg border bg-muted/35 p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words"
+            >
+              {fullDocsMd}
+            </pre>
+          )}
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>

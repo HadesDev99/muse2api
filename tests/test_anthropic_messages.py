@@ -12,11 +12,12 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-anthropic-test-")
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY="anthropic-test-key", MUSE2API_AUTO_UPDATE="0")
-import app  # noqa: E402
+from muse2api import app  # noqa: E402
 
 PROMPT = "Say hello"
 REPLY = ["Hello ", "world, ", "你好"]

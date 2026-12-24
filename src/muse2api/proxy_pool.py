@@ -21,7 +21,7 @@ import uuid
 
 import requests
 
-from proxy import (
+from muse2api.proxy import (
     MAX_ACCOUNTS_PER_PROXY,
     count_proxy_accounts,
     normalize_server,
@@ -407,9 +407,12 @@ class ProxyPoolManager:
             except OSError:
                 pass
             port = int(entry["local_port"])
+            bind_host = (os.environ.get("MUSE2API_WG_BIND_HOST") or "").strip()
+            if not bind_host:
+                bind_host = "0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"
             wg_conf_ref = dst_wg.replace("\\", "/") if os.name == "nt" else dst_wg
             with open(dst_proxy, "w", encoding="utf-8") as pf:
-                pf.write(f"WGConfig = {wg_conf_ref}\n\n[http]\nBindAddress = 0.0.0.0:{port}\n")
+                pf.write(f"WGConfig = {wg_conf_ref}\n\n[http]\nBindAddress = {bind_host}:{port}\n")
             log_path = self._runtime_log_file(pid)
             fh = open(log_path, "wb")
             try:

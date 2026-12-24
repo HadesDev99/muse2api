@@ -9,7 +9,7 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
 
 // 1. Verify rebuilt shadcn admin.html exists, defaults to vi, removes zh language completely, and has zero CJK leaks
 {
-  const html = fs.readFileSync(path.join(ROOT, 'admin.html'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT, 'src', 'muse2api', 'static', 'admin.html'), 'utf8');
   assert.match(html, /<html lang="vi"/, 'admin.html must default to lang="vi"');
   assert.match(html, /HadesDev99\/muse2api/, 'admin.html must reference repo');
 
@@ -20,7 +20,7 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     'web/src/App.tsx',
     'web/src/components/AdminAuthScreen.tsx',
     'web/src/components/dialogs/UpdateDialog.tsx',
-    'guided_login.html',
+    'src/muse2api/static/guided_login.html',
   ];
   for (const rel of noZhFiles) {
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -167,30 +167,72 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     i18nMod.translateServerMessage('ProxyError: upstream dropped', 'vi'),
     'ProxyError: upstream dropped',
   );
+  // Multilingual Muse text-only replies stored in existing DB rows
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: Mình đã thử tạo ngay bằng kênh tích hợp nhưng tài khoản đã hết hạn mức video trong 7 ngày qua.',
+      'vi',
+    ),
+    'Hết hạn mức video 7 ngày',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: Mình đã thử tạo ngay bằng kênh tích hợp nhưng khu vực của bạn hiện không hỗ trợ tạo video.',
+      'vi',
+    ),
+    'IP/khu vực không được hỗ trợ',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: Kuota pembuatan video 24 jam Anda sudah habis.',
+      'en',
+    ),
+    '24h video limit reached',
+  );
+  const longTextOnly = `Muse returned text only: ${'a'.repeat(300)}`;
+  assert.ok(
+    i18nMod.translateServerMessage(longTextOnly, 'vi').length > 250,
+    'text_only errors must keep up to 420 chars for copy/diagnostics',
+  );
 }
 
 // 2. Check docs, config, and tools have zero CJK characters
 const zeroCjkFiles = [
   '.env.example',
   '.gitignore',
+  'CONTRIBUTING.md',
   'Dockerfile',
-  'GENERATION_QUEUE.md',
   'README.md',
-  'VERSION_REPORTING.md',
+  'SECURITY.md',
   'data/accounts.example.json',
   'deploy/nginx.example.conf',
+  'desktop/frontend/index.html',
   'docker-compose.yml',
+  'docs/GENERATION_QUEUE.md',
+  'docs/VERSION_REPORTING.md',
+  'pyproject.toml',
+  'skills/muse2api/SKILL.md',
   'tools/mailtm_otp.py',
 ];
+
+const zeroPunctDocs = new Set([
+  'CONTRIBUTING.md',
+  'SECURITY.md',
+  'desktop/frontend/index.html',
+  'skills/muse2api/SKILL.md',
+]);
 
 for (const rel of zeroCjkFiles) {
   const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
   assert.ok(!CJK_RE.test(txt), `CJK character found in ${rel}`);
+  if (zeroPunctDocs.has(rel)) {
+    assert.ok(!FORBIDDEN_PUNCT_RE.test(txt), `Forbidden dash/middot found in ${rel}`);
+  }
 }
 
 // 3. Check guided_login.html inline script syntax, default vi, zero CJK, and zero middots/dashes
 {
-  const gHtml = fs.readFileSync(path.join(ROOT, 'guided_login.html'), 'utf8');
+  const gHtml = fs.readFileSync(path.join(ROOT, 'src', 'muse2api', 'static', 'guided_login.html'), 'utf8');
   const sStart = gHtml.lastIndexOf('<script>') + 8;
   const sEnd = gHtml.lastIndexOf('</script>');
   const gScript = gHtml.slice(sStart, sEnd);

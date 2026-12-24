@@ -6,7 +6,7 @@ import re
 import uuid
 from typing import Any
 
-from schema_validator import validate_json_schema
+from muse2api.schema_validator import validate_json_schema
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
 

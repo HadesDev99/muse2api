@@ -14,12 +14,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-chat-vision-test-")
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY="vision-test-key", MUSE2API_AUTO_UPDATE="0")
-import app  # noqa: E402
-import engine as engine_module  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api import engine as engine_module  # noqa: E402
 
 PNG = base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode()
 DATA_URL = "data:image/png;base64," + PNG

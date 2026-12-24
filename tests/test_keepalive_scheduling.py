@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault("MUSE2API_KEY", "test-only")
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from config import Config
-from store import Store
-import app
+from muse2api.config import Config
+from muse2api.store import Store
+from muse2api import app
 
 
 def test_maintenance_selection_does_not_count_as_use():

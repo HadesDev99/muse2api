@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.0.0-brightgreen" alt="Version 2.0.0" />
+  <img src="https://img.shields.io/badge/Version-2.0.8-brightgreen" alt="Version 2.0.8" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -14,7 +14,7 @@ Chuyển đổi toàn bộ năng lực đa phương thức của **[muse.ai](htt
 
 Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium nặng nề trên đường nóng bằng **Rust Tokio Noise Worker (`muse-noise-worker`)** nói chuyện trực tiếp với máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256`, kết hợp **SQLite WAL + bộ lập lịch chỉ mục `O(1)/O(log N)`** và **kho Proxy WireGuard (`wireproxy`) / HTTP / SOCKS5 tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt **100.000+ tài khoản**.
 
-> **Bản Việt hóa đầy đủ** (mặc định Tiếng Việt, hỗ trợ chuyển đổi `Tiếng Việt / English / Tiếng Trung` ngay trên giao diện Web), phát triển và mở rộng từ kho gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
+> **Bản Việt hóa & English sạch 100%** (mặc định Tiếng Việt, hỗ trợ chuyển đổi `Tiếng Việt / English` ngay trên giao diện Web), phát triển độc lập từ nền tảng ban đầu của [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
 
 ---
 
@@ -25,12 +25,12 @@ Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium n
 - **Kho Proxy tích hợp (WireGuard + HTTP/SOCKS5)**: Nhập tệp WireGuard `.conf` (tự chuẩn hóa về IPv4 + DNS `1.1.1.1`, chặn trùng `PrivateKey`, chạy qua `wireproxy` gọn nhẹ) hoặc danh sách HTTP/SOCKS5, đo độ trễ IP đầu ra và gán tự động 1:1 vào từng tài khoản ngay trên giao diện quản trị.
 - **Muse Video 2 và Muse Image 2**: Hỗ trợ `muse-video-2.0` và `muse-image-2.0` (cùng bí danh `-2`), tạo clip đơn dài **4 đến 30 giây** (720p, 24fps, có âm thanh gốc đồng bộ), đủ **6 tỉ lệ khung hình** (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`), thẻ tham chiếu `@Image1` / `@Video1` / `@Audio1`, chế độ `video_mode` (`edit` / `extend`), cơ chế tạm nghỉ 24 giờ cho tài khoản hết lượt video và đổi tài khoản tức thì ngay trong cùng tác vụ.
 - **Tương thích cả OpenAI lẫn Anthropic**: Hỗ trợ `/v1/chat/completions`, `/v1/responses`, `/v1/messages` (Anthropic, chấp nhận cả `Authorization: Bearer` và `x-api-key`), `/v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` (+ `/content`) và `/v1/videos` (+ `/content`).
-- **Giao diện quản trị mô đun hóa & Công cụ nhập tài khoản đa dạng**: Bảng quản trị thanh bên mới hỗ trợ Tiếng Việt / Anh / Trung, hiển thị trực tiếp trạng thái Rust Engine, tích hợp Đăng nhập có hướng dẫn qua luồng màn hình web, Tự động nhập tài khoản hàng loạt, Xuất mã mời và Thư viện media tự dọn tệp cũ theo ngày.
+- **Giao diện quản trị mô đun hóa & Công cụ nhập tài khoản đa dạng**: Bảng quản trị thanh bên mới (React + shadcn/ui) hỗ trợ Tiếng Việt / English, hiển thị trực tiếp trạng thái Rust Engine, tích hợp Đăng nhập có hướng dẫn qua luồng màn hình web, Tự động nhập tài khoản hàng loạt, Xuất mã mời, Cài đặt runtime lưu bền vững, Tài liệu Skill 1 chạm và Thư viện media tự dọn tệp cũ theo ngày.
 - **Gia cố bảo mật mặc định**: So khớp API Key thời gian hằng số (`hmac.compare_digest`), header `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` trên `/v1/media/*` (chặn XSS từ SVG/HTML), giới hạn `timeout` an toàn (`10` đến `600` giây), yêu cầu xác thực cho `/admin/update/check`, khóa quyền `chmod 600` khi ghi `.env`, và mặc định Docker chỉ mở trên `127.0.0.1`.
 
 ---
 
-## Kiến trúc hệ thống
+## Kiến trúc hệ thống & Cấu trúc thư mục
 
 ```text
 Client (OpenAI SDK / Anthropic SDK / curl / Web UI)
@@ -40,6 +40,20 @@ FastAPI Gateway (:18610) + SQLite WAL (data/muse2api.db)
         ├──► Rust Tokio Noise Worker (127.0.0.1:18619) ──► Noise WS Pool ──► muse.ai
         ├──► WireGuard / HTTP / SOCKS5 Proxy Pool (wireproxy :18801..18820)
         └──► Chromium CDP (chỉ dùng khi Guided Login / Auto-Import / Fallback)
+```
+
+```text
+.
+├── src/muse2api/        # Backend Python (FastAPI, scheduler, SQLite store, proxy pool, MCP)
+│   └── static/          # Tệp HTML tĩnh và admin.html đóng gói từ web/
+├── rust-worker/         # Sidecar Rust Tokio Noise Worker (muse-noise-worker)
+├── web/                 # Mã nguồn giao diện quản trị (React + Vite + shadcn/ui)
+├── desktop/             # Ứng dụng Desktop Tauri v2 cho macOS và Windows
+├── skills/muse2api/     # Bộ Agent Skill công khai (SKILL.md dùng qua curl)
+├── docs/                # Tài liệu kỹ thuật chi tiết (hàng đợi, báo cáo phiên bản)
+├── deploy/              # Cấu hình triển khai systemd và Nginx
+├── tools/               # Công cụ build giao diện, đóng gói và quy trình release qua PR
+└── tests/               # Bộ kiểm thử offline (Python, Node.js, Chromium layout)
 ```
 
 ---
@@ -111,7 +125,7 @@ Dockerfile đa tầng tự động biên dịch sẵn cả **`muse-noise-worker`
    # Tệp thực thi nằm tại rust-worker/target/release/muse-noise-worker
    # Dịch vụ sẽ tự tìm tệp này, hoặc cài vào /usr/local/bin/muse-noise-worker
    ```
-   *(Nếu máy chưa cài Rust, Muse2API vẫn tự chạy được bằng tầng Python Noise `noise_client.py` mà không cần cấu hình thêm.)*
+   *(Nếu máy chưa cài Rust, Muse2API vẫn tự chạy được bằng tầng Python Noise `src/muse2api/noise_client.py` mà không cần cấu hình thêm.)*
 
 4. **Chạy dịch vụ systemd**:
    ```bash
@@ -197,6 +211,11 @@ Mở tab **Pool Proxy** trong `/admin`:
 ---
 
 ## Ví dụ gọi API
+
+> **Cài nhanh trọn bộ tài liệu dạng Agent Skill** (dùng cho Claude Code, Codex, Cursor, Antigravity hoặc đọc nhanh qua terminal):
+> ```bash
+> mkdir -p ~/.claude/skills/muse2api && curl -fsSL https://raw.githubusercontent.com/HadesDev99/muse2api/main/skills/muse2api/SKILL.md -o ~/.claude/skills/muse2api/SKILL.md
+> ```
 
 Mọi endpoint được bảo vệ đều chấp nhận một trong hai header:
 
@@ -343,7 +362,7 @@ Các tùy chọn nâng cao trên `/v1/videos`: `video_mode` (`edit` hoặc `exte
 | `MUSE2API_CHROMIUM` | Tự tìm | Đường dẫn tệp thực thi Chromium/Chrome |
 | `MUSE2API_CDP_PORT` | `19210` | Cổng giao tiếp CDP nội bộ |
 
-Xem thêm tài liệu chi tiết về hàng đợi tại [GENERATION_QUEUE.md](GENERATION_QUEUE.md) và báo cáo phiên bản tại [VERSION_REPORTING.md](VERSION_REPORTING.md).
+Xem thêm tài liệu chi tiết về hàng đợi tại [docs/GENERATION_QUEUE.md](docs/GENERATION_QUEUE.md), báo cáo phiên bản tại [docs/VERSION_REPORTING.md](docs/VERSION_REPORTING.md), quy trình đóng góp tại [CONTRIBUTING.md](CONTRIBUTING.md) và chính sách bảo mật tại [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -356,12 +375,12 @@ Chạy bộ kiểm thử offline (không cần tài khoản thật hay mạng ng
 cd rust-worker && cargo test
 
 # Kiểm thử Python (bảo mật, SQLite WAL & 50k scheduler benchmark, Noise client, Proxy Pool, Muse v2)
-python tests/test_audit_fixes.py
-python tests/test_store_scale.py
-python tests/test_noise_client.py
-python tests/test_proxy_pool.py
-python tests/test_muse_v2_models.py
-python tests/test_ref_image_safety.py
+PYTHONPATH=src python tests/test_audit_fixes.py
+PYTHONPATH=src python tests/test_store_scale.py
+PYTHONPATH=src python tests/test_noise_client.py
+PYTHONPATH=src python tests/test_proxy_pool.py
+PYTHONPATH=src python tests/test_muse_v2_models.py
+PYTHONPATH=src python tests/test_ref_image_safety.py
 
 # Kiểm thử giao diện Việt hóa & Xử lý lỗi Admin UI
 node tests/test_vi_localization.mjs
@@ -390,7 +409,7 @@ node tests/test_admin_api_error_messages.mjs
 
 ## Ghi nhận đóng góp (Upstream Contributors)
 
-> **MCP Server (Streamable HTTP & Stdio)**: `POST /mcp` (controlled by `MUSE2API_MCP_ENABLED=1`) and `python mcp_server.py` expose `ask_muse`, `muse_generate_image`, `muse_edit_image`, and `muse_quota` over JSON-RPC 2.0 (inspired by [shroomgaze/muse-app](https://github.com/shroomgaze/muse-app), MIT).
+> **MCP Server (Streamable HTTP & Stdio)**: `POST /mcp` (controlled by `MUSE2API_MCP_ENABLED=1`) and `PYTHONPATH=src python -m muse2api.mcp_server` expose `ask_muse`, `muse_generate_image`, `muse_edit_image`, and `muse_quota` over JSON-RPC 2.0 (inspired by [shroomgaze/muse-app](https://github.com/shroomgaze/muse-app), MIT).
 
 Cảm ơn các nhà phát triển từ kho gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api):
 

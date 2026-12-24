@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="m2a-guided-test-")
 os.environ.update(
@@ -19,12 +20,12 @@ os.environ.update(
     MUSE2API_KEY="guided-test-key",
 )
 
-import app  # noqa: E402
-import guided_login  # noqa: E402
-from guided_login import GuidedLoginManager, extract_muse_cookies, is_muse_page_url  # noqa: E402
-from proxy import HTTPProxyRelay  # noqa: E402
-import store as store_mod  # noqa: E402
-from store import Store  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api import guided_login  # noqa: E402
+from muse2api.guided_login import GuidedLoginManager, extract_muse_cookies, is_muse_page_url  # noqa: E402
+from muse2api.proxy import HTTPProxyRelay  # noqa: E402
+from muse2api import store as store_mod  # noqa: E402
+from muse2api.store import Store  # noqa: E402
 from test_media_delete import Client  # noqa: E402
 
 

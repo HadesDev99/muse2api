@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from proxy import public_proxy
+from muse2api.proxy import public_proxy
 
 log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
@@ -1153,15 +1153,18 @@ class Store:
             return "Region or IP not supported by Muse"
         if mode == "timeout" or "等待生成超时" in txt or "timed out" in low or "timeout" in low:
             return "Generation timed out"
-        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", txt, re.I):
+        if re.search(r"近\s*7\s*天|7\s*天|7\s*日|last\s*7\s*days?|7[\s-]*days?|weekly|7\s*ngày|hàng\s*tuần|tuần\s*này|7日間|週間|7일|주간|7\s*días?|semanal|7\s*jours?|7\s*tage|7\s*дн|7\s*วัน|7\s*hari", txt, re.I):
             return "7-day video limit reached"
-        if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", txt, re.I):
+        if re.search(r"滚动\s*24\s*小时|24\s*小时|24[\s-]*h(?:ours?)?|rolling\s*24|daily|24\s*giờ|hàng\s*ngày|24時間|24시간|24\s*horas?|24\s*heures?|24\s*stunden|24\s*час|24\s*ชั่วโมง|24\s*jam", txt, re.I):
             return "24h video limit reached"
-        if any(k in low for k in ("quota", "limit", "credits")) or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽")):
+        if (
+            any(k in low for k in ("quota", "limit", "credits", "usage", "hạn mức", "giới hạn", "cuota", "kuota"))
+            or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽", "한도", "クォータ", "квота", "โควต้า"))
+        ):
             return "Video quota reached"
         if re.search(r"[\u3400-\u9fff]", txt):
             return "Generation timed out" if mode == "timeout" else "Video quota reached"
-        return txt[:80]
+        return txt[:120]
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
@@ -1418,7 +1421,7 @@ class Store:
                 a["expires_at"] = account_expiry(
                     a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
             if note:
-                a["note"] = note[:300]
+                a["note"] = note[:500]
             a["checked_at"] = now_ts
             self._index_account(a, now=now_ts)
             self._db_upsert_account(a)
@@ -1433,7 +1436,7 @@ class Store:
             a["ok"] = ok
             # Keep active video cooldown note intact when Image/Chat succeeds on the same account.
             if note or not (ok is True and self.is_video_cooling(a, now_ts)):
-                a["note"] = note[:300]
+                a["note"] = note[:500]
             a["checked_at"] = now_ts
             self._index_account(a, now=now_ts)
             self._db_upsert_account(a)

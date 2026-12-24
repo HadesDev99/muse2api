@@ -12,6 +12,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 HOME = tempfile.TemporaryDirectory(prefix="m2a-commentary-test-")
@@ -23,10 +24,10 @@ os.environ.update(
     MUSE2API_RUST_WORKER="0",
 )
 
-import app  # noqa: E402
-from engine import MuseEngine  # noqa: E402
-from noise_client import NoiseClient  # noqa: E402
-import rust_bridge  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api.engine import MuseEngine  # noqa: E402
+from muse2api.noise_client import NoiseClient  # noqa: E402
+from muse2api import rust_bridge  # noqa: E402
 
 AUTH = {"Authorization": "Bearer test-key"}
 

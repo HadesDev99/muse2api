@@ -5,6 +5,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
   Layers,
   Play,
@@ -27,7 +28,41 @@ import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, TaskItem } from "@/lib/types"
-import { fmtBytes, fmtTime } from "@/lib/utils"
+import { copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
+
+function maskProxyServer(server?: string | null): string {
+  if (!server) return ""
+  return server.replace(/\/\/[^/@]+@/, "//***@")
+}
+
+function formatTaskErrorReport(
+  item: TaskItem,
+  acc: Account | undefined,
+  lang: Lang,
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+): string {
+  const errText = translateServerMessage(item.error, lang)
+  const rawErr = (item.error || "").trim()
+  const netLabel = acc?.proxy?.server ? maskProxyServer(acc.proxy.server) : tr("proxy_default")
+  const quotaPct =
+    acc?.quota?.found && acc.quota.weekly_used_pct != null ? `, Quota: ${acc.quota.weekly_used_pct}%` : ""
+  const elapsed = item.total_elapsed != null ? ` (${Number(item.total_elapsed).toFixed(1)}s)` : ""
+  const lines = [
+    `Task: ${item.id} (${item.kind || "unknown"})`,
+    `Account: ${acc ? `${acc.label} (${acc.id})` : item.account || "unknown"}, #${item.attempt || 1}`,
+    `Network: ${netLabel}${quotaPct}`,
+    `Time: ${fmtTime(item.created_at)}${elapsed}`,
+  ]
+  if (item.prompt) {
+    const cleanPrompt = item.prompt.replace(/\s+/g, " ").trim()
+    lines.push(`Prompt: ${cleanPrompt.length > 180 ? `${cleanPrompt.slice(0, 180)}...` : cleanPrompt}`)
+  }
+  lines.push(`Error: ${errText}`)
+  if (rawErr && rawErr !== errText) {
+    lines.push(`Raw: ${rawErr}`)
+  }
+  return lines.join("\n")
+}
 
 interface TasksTabProps {
   tasks: TaskItem[]
@@ -320,8 +355,10 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
                         : norm === "queued"
                           ? tr("status_queued")
                           : item.status
-                const accLabel = accounts.find((a) => a.id === item.account)?.label
+                const accObj = accounts.find((a) => a.id === item.account)
+                const accLabel = accObj?.label
                 const accDisplay = accLabel ? `${accLabel} (${item.account})` : item.account || ""
+                const errText = item.error ? translateServerMessage(item.error, lang) : ""
 
                 return (
                   <TableRow key={item.id}>
@@ -369,9 +406,30 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
                           ) : null}
                         </div>
                       ) : item.error ? (
-                        <span className="text-red-500 break-words line-clamp-2" title={translateServerMessage(item.error, lang)}>
-                          {translateServerMessage(item.error, lang)}
-                        </span>
+                        <div className="flex items-start gap-1.5">
+                          <span className="text-red-500 break-words line-clamp-2 flex-1 min-w-0" title={errText}>
+                            {errText}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="shrink-0 text-muted-foreground hover:text-foreground"
+                            data-testid="btn-copy-task-error"
+                            onClick={async () => {
+                              try {
+                                await copyToClipboard(formatTaskErrorReport(item, accObj, lang, tr))
+                                toast.success(tr("toast_error_copied"))
+                              } catch {
+                                toast.error("Copy failed")
+                              }
+                            }}
+                            title={tr("btn_copy_error")}
+                            aria-label={tr("btn_copy_error")}
+                          >
+                            <Copy className="size-3.5" />
+                          </Button>
+                        </div>
                       ) : null}
                     </TableCell>
                     <TableCell className="text-right">

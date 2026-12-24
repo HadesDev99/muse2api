@@ -23,6 +23,10 @@ def main() -> None:
             "highlights_en": ["2.0.2: old"],
             "highlights_vi": ["2.0.2: old"],
         }), encoding="utf-8")
+        (tmp / "pyproject.toml").write_text(
+            '[project]\nname = "muse2api"\nversion = "2.0.2"\n[tool.demo]\nversion = "9.9.9"\n',
+            encoding="utf-8",
+        )
         (tmp / "web" / "package.json").write_text(json.dumps({"name": "admin", "version": "2.0.2"}), encoding="utf-8")
         (tmp / "desktop" / "src-tauri" / "tauri.conf.json").write_text(
             json.dumps({"productName": "Muse2API", "version": "2.0.2"}), encoding="utf-8"
@@ -36,9 +40,10 @@ def main() -> None:
             encoding="utf-8",
         )
 
-        # 1. Bump updates all 5 package versions without touching dependency versions.
+        # 1. Bump updates all 6 package versions without touching dependency versions.
         release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
         assert release.check_versions("2.0.3", root=tmp) == "2.0.3"
+        assert 'version = "9.9.9"' in (tmp / "pyproject.toml").read_text(encoding="utf-8")
         assert 'serde = { version = "1" }' in (tmp / "rust-worker" / "Cargo.toml").read_text(encoding="utf-8")
         assert 'tauri = { version = "2" }' in (tmp / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
 

@@ -3,9 +3,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
-_DEFAULT_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _detect_default_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    pkg_dir = Path(__file__).resolve().parent
+    if pkg_dir.parent.name == "src" and (pkg_dir.parents[1] / "version.json").is_file():
+        return str(pkg_dir.parents[1])
+    return os.getcwd()
+
+
+_DEFAULT_BASE_DIR = _detect_default_base_dir()
 
 
 def _load_dotenv():

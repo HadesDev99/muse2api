@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the single-file root admin.html from the Vite + shadcn/ui web/ app.
+"""Build the single-file src/muse2api/static/admin.html from the Vite + shadcn/ui web/ app.
 
 Usage:
-  python3 tools/build_admin.py           # Run Vite build and write admin.html
+  python3 tools/build_admin.py           # Run Vite build and write src/muse2api/static/admin.html
   python3 tools/build_admin.py --check   # Verify admin.html matches web/ sources (pure Python)
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = ROOT / "web"
 DIST_HTML = WEB_DIR / "dist" / "index.html"
-OUTPUT = ROOT / "admin.html"
+OUTPUT = ROOT / "src" / "muse2api" / "static" / "admin.html"
 
 HASH_MARKER_RE = re.compile(r"<!--\s*web-src-sha256:([0-9a-f]{64})\s*-->")
 
@@ -46,9 +46,12 @@ def compute_web_hash() -> str:
         for p in sorted(src_dir.rglob("*")):
             if p.is_file():
                 paths.append(p)
+    skill_md = ROOT / "skills" / "muse2api" / "SKILL.md"
+    if skill_md.is_file():
+        paths.append(skill_md)
 
-    for p in sorted(paths, key=lambda x: x.relative_to(WEB_DIR).as_posix()):
-        rel = p.relative_to(WEB_DIR).as_posix()
+    for p in sorted(paths, key=lambda x: x.relative_to(ROOT).as_posix()):
+        rel = p.relative_to(ROOT).as_posix()
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(p.read_bytes())
@@ -99,6 +102,7 @@ def main() -> int:
         return 0
 
     rendered = build_html()
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text(rendered, encoding="utf-8")
     print(f"Built {OUTPUT.relative_to(ROOT)} ({len(rendered.encode('utf-8'))} bytes)")
     return 0

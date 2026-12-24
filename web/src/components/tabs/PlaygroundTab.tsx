@@ -33,6 +33,7 @@ import { Separator } from "@/components/ui/separator"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
+import { formatPlaygroundErrorReport } from "@/lib/diagnostics"
 import { translate, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { readPersisted, usePersistedState, writePersisted } from "@/lib/storage"
 import type { Lang, MediaItem } from "@/lib/types"
@@ -1273,8 +1274,33 @@ export function PlaygroundTab({
                   />
                 )
               ) : stage && !stage.ok ? (
-                <div className="max-w-md rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-500">
-                  {stage.error}
+                <div className="max-w-md rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-500 flex flex-col gap-2">
+                  <div className="break-words">{stage.error}</div>
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      data-testid="btn-copy-playground-error"
+                      onClick={async () => {
+                        try {
+                          await copyToClipboard(
+                            formatPlaygroundErrorReport(
+                              stage.kind,
+                              stage.prompt || "",
+                              stage.error || ""
+                            )
+                          )
+                          toast.success(tr("toast_error_copied"))
+                        } catch {
+                          toast.error(tr("toast_copy_fail"))
+                        }
+                      }}
+                    >
+                      <Copy className="size-3" />
+                      {tr("btn_copy_error")}
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 <div className="flex max-w-sm flex-col items-center gap-3">

@@ -20,7 +20,7 @@ import urllib.request
 from urllib.parse import urlparse
 import uuid
 
-from proxy import HTTPProxyRelay, MAX_ACCOUNTS_PER_PROXY, proxy_capacity_error, public_proxy
+from muse2api.proxy import HTTPProxyRelay, MAX_ACCOUNTS_PER_PROXY, proxy_capacity_error, public_proxy
 
 log = logging.getLogger("muse2api.guided_login")
 
