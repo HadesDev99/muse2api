@@ -1,6 +1,6 @@
 [package]
 name = "muse2api-desktop"
-version = "2.0.6"
+version = "2.0.7"
 description = "Muse2API Desktop application for macOS and Windows"
 authors = ["HadesDev99"]
 edition = "2021"

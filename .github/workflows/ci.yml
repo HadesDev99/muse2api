@@ -1,0 +1,59 @@
+name: PR & Release Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Backend, Rust & Admin UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-worker -> target
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Verify release branch version matches version.json
+        if: startsWith(github.head_ref, 'release/v')
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          VER="${HEAD_REF#release/v}"
+          python3 tools/release.py check --version "$VER" --skip-layout --use-current-python
+
+      - name: Run standard QA suite on non-release PRs
+        if: "!startsWith(github.head_ref, 'release/v')"
+        run: python3 tools/release.py check --skip-layout --use-current-python

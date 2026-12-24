@@ -86,7 +86,33 @@ def main() -> None:
         else:
             raise AssertionError("Expected SystemExit on version mismatch")
 
-    print("PASS: release tooling version sync, dependency safety, and highlight checks")
+        # 5. PR-first release guards (branch naming, origin/main sync, merged PR verification).
+        assert release.release_branch_name("2.0.7") == "release/v2.0.7"
+        assert release.release_branch_name("v2.0.7") == "release/v2.0.7"
+
+        release.verify_main_synced("abc12345", "abc12345")
+        try:
+            release.verify_main_synced("abc12345", "def67890")
+        except SystemExit as exc:
+            assert "origin/main" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit when local main diverges from origin/main")
+
+        merged = [
+            {"number": 2, "url": "https://github.com/HadesDev99/muse2api/pull/2", "headRefName": "release/v2.0.7", "mergeCommit": {"oid": "11111111"}},
+        ]
+        found = release.verify_merged_release_pr(merged, "2.0.7", "22222222")
+        assert found["number"] == 2
+        found_by_sha = release.verify_merged_release_pr(merged, "2.0.8", "11111111")
+        assert found_by_sha["number"] == 2
+        try:
+            release.verify_merged_release_pr([], "2.0.7", "99999999")
+        except SystemExit as exc:
+            assert "no merged PR found" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit when no merged release PR exists")
+
+    print("PASS: release tooling version sync, dependency safety, highlight, and PR-first checks")
 
 
 if __name__ == "__main__":

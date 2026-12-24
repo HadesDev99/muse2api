@@ -19,6 +19,7 @@ import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/compon
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { AutoImportJob, AutoImportRow, Lang, ProxyPoolEntry } from "@/lib/types"
 import { isProxyEligible } from "@/lib/utils"
 
@@ -57,12 +58,36 @@ export function AutoImportDialog({
   onPreviewImage,
 }: AutoImportDialogProps) {
   const [lines, setLines] = useState("")
-  const [upsert, setUpsert] = useState(true)
-  const [httpTest, setHttpTest] = useState(true)
-  const [browserTest, setBrowserTest] = useState(true)
-  const [proxyMode, setProxyMode] = useState<"pool" | "default">("pool")
-  const [allowShare, setAllowShare] = useState(true)
-  const [timeoutSec, setTimeoutSec] = useState("300")
+  const [upsert, setUpsert] = usePersistedState<boolean>(
+    "muse2api_ai_upsert",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [httpTest, setHttpTest] = usePersistedState<boolean>(
+    "muse2api_ai_http_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [browserTest, setBrowserTest] = usePersistedState<boolean>(
+    "muse2api_ai_browser_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [proxyMode, setProxyMode] = usePersistedState<"pool" | "default">(
+    "muse2api_ai_proxy_mode",
+    "pool",
+    (v): v is "pool" | "default" => v === "pool" || v === "default"
+  )
+  const [allowShare, setAllowShare] = usePersistedState<boolean>(
+    "muse2api_ai_allow_share",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [timeoutSec, setTimeoutSec] = usePersistedState<string>(
+    "muse2api_ai_timeout",
+    "300",
+    (v): v is string => typeof v === "string"
+  )
 
   const [error, setError] = useState("")
   const [parsedPreview, setParsedPreview] = useState<ParsedItem[] | null>(null)

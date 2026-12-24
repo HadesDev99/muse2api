@@ -45,16 +45,19 @@ import posixpath
 import random
 import re
 import queue
+import tempfile
 import threading
 import time
 import uuid
+
+from urllib.parse import urlparse
 
 from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
                      WebSocket, WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import ConfigDict, ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import CFG
 from chat_protocol import (
@@ -240,7 +243,7 @@ class _TunnelAccessGuardMiddleware:
                 and (
                     norm_path == "/v1"
                     or norm_path.startswith("/v1/")
-                    or norm_path in ("/healthz", "/readyz")
+                    or norm_path in ("/mcp", "/healthz", "/readyz")
                 )
             )
             if not allowed:
@@ -409,6 +412,168 @@ THREAD_CACHE = ThreadCache(
     ttl_seconds=CFG.thread_cache_ttl,
 )
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+_PUBLIC_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(?:/[A-Za-z0-9._~\-/]*)?$")
+
+
+class RuntimeSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool_protocol: bool | None = None
+    stream_reasoning: bool | None = None
+    thread_cache_enabled: bool | None = None
+    auto_delete_threads: bool | None = None
+    mcp_enabled: bool | None = None
+    estimate_usage: bool | None = None
+    queue_timeout: int | None = Field(default=None, ge=0, le=86400)
+    image_timeout: int | None = Field(default=None, ge=10, le=600)
+    video_timeout: int | None = Field(default=None, ge=10, le=1800)
+    chat_timeout: int | None = Field(default=None, ge=10, le=900)
+    video_hedge: bool | None = None
+    busy_retries: int | None = Field(default=None, ge=0, le=10)
+    keepalive_disabled_accounts: bool | None = None
+    media_retention_days: int | None = Field(default=None, ge=0, le=365)
+    max_tasks: int | None = Field(default=None, ge=50, le=20000)
+    public_base: str | None = Field(default=None, max_length=256)
+
+    @field_validator("public_base")
+    @classmethod
+    def _validate_public_base(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        clean = v.strip().rstrip("/")
+        if clean.endswith("/v1"):
+            clean = clean[:-3].rstrip("/")
+        if not clean:
+            return ""
+        parsed = urlparse(clean)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("public_base has an invalid port") from exc
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or not _PUBLIC_BASE_RE.fullmatch(clean)
+        ):
+            raise ValueError("public_base must be a valid http:// or https:// base URL")
+        return clean
+
+
+class RuntimeSettingsManager:
+    """Persist live-editable Admin Settings to data/runtime-settings.json and apply to CFG."""
+
+    _CFG_FIELDS = (
+        "tool_protocol",
+        "stream_reasoning",
+        "thread_cache_enabled",
+        "auto_delete_threads",
+        "mcp_enabled",
+        "estimate_usage",
+        "image_timeout",
+        "video_timeout",
+        "chat_timeout",
+        "keepalive_disabled_accounts",
+        "media_retention_days",
+        "max_tasks",
+        "public_base",
+    )
+
+    def __init__(self, path: str):
+        self.path = path
+        self.lock = threading.RLock()
+        self._overrides: dict[str, Any] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.isfile(self.path):
+            return
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            known = {k: v for k, v in raw.items() if k in RuntimeSettingsPatch.model_fields}
+            patch = RuntimeSettingsPatch.model_validate(known)
+            clean = patch.model_dump(exclude_none=True)
+            self._overrides = clean
+            self._apply_dict(clean)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed to load runtime settings from %s: %s", self.path, exc)
+
+    def _apply_dict(self, values: dict[str, Any]) -> None:
+        global VIDEO_HEDGE, BUSY_RETRIES
+        for field_name in self._CFG_FIELDS:
+            if field_name in values:
+                setattr(CFG, field_name, values[field_name])
+        if "video_hedge" in values:
+            VIDEO_HEDGE = bool(values["video_hedge"])
+        if "busy_retries" in values:
+            BUSY_RETRIES = int(values["busy_retries"])
+        if "queue_timeout" in values:
+            QUEUE_POLICY.save(QueueSettings(queue_timeout=int(values["queue_timeout"])))
+
+    def _write_locked(self, data: dict[str, Any]) -> None:
+        parent = os.path.dirname(self.path)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".runtime-settings-", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def sync_queue_timeout(self, queue_timeout: int) -> None:
+        with self.lock:
+            if "queue_timeout" in self._overrides:
+                next_overrides = {**self._overrides, "queue_timeout": int(queue_timeout)}
+                self._write_locked(next_overrides)
+                self._overrides = next_overrides
+
+    def update(self, patch: RuntimeSettingsPatch) -> dict[str, Any]:
+        updates = patch.model_dump(exclude_none=True)
+        with self.lock:
+            if updates:
+                next_overrides = {**self._overrides, **updates}
+                self._write_locked(next_overrides)
+                self._apply_dict(updates)
+                self._overrides = next_overrides
+            return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "tool_protocol": bool(getattr(CFG, "tool_protocol", False)),
+                "stream_reasoning": bool(getattr(CFG, "stream_reasoning", True)),
+                "thread_cache_enabled": bool(getattr(CFG, "thread_cache_enabled", True)),
+                "auto_delete_threads": bool(getattr(CFG, "auto_delete_threads", True)),
+                "mcp_enabled": bool(getattr(CFG, "mcp_enabled", True)),
+                "estimate_usage": bool(getattr(CFG, "estimate_usage", False)),
+                "queue_timeout": int(QUEUE_POLICY.settings()["queue_timeout"]),
+                "image_timeout": int(getattr(CFG, "image_timeout", 240)),
+                "video_timeout": int(getattr(CFG, "video_timeout", 600)),
+                "chat_timeout": int(getattr(CFG, "chat_timeout", 300)),
+                "video_hedge": bool(VIDEO_HEDGE),
+                "busy_retries": int(BUSY_RETRIES),
+                "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
+                "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
+                "max_tasks": int(getattr(CFG, "max_tasks", 500)),
+                "public_base": str(getattr(CFG, "public_base", "") or ""),
+            }
+
+
+RUNTIME_SETTINGS = RuntimeSettingsManager(os.path.join(CFG.data_dir, "runtime-settings.json"))
 
 
 def _bind_account_proxy(account: dict):
@@ -4566,7 +4731,28 @@ def get_generation_queue(_=Depends(auth)):
 @app.put("/admin/generation-queue")
 def save_generation_queue(req: QueueSettings, _=Depends(auth)):
     QUEUE_POLICY.save(req)
+    RUNTIME_SETTINGS.sync_queue_timeout(req.queue_timeout)
     return QUEUE_POLICY.settings()
+
+
+@app.get("/admin/runtime-settings")
+def get_runtime_settings(_=Depends(auth)):
+    base = _public_base()
+    return {
+        "settings": RUNTIME_SETTINGS.snapshot(),
+        "base_url": f"{base}/v1" if base else "",
+    }
+
+
+@app.put("/admin/runtime-settings")
+def save_runtime_settings(req: RuntimeSettingsPatch, _=Depends(auth)):
+    snap = RUNTIME_SETTINGS.update(req)
+    base = _public_base()
+    return {
+        "ok": True,
+        "settings": snap,
+        "base_url": f"{base}/v1" if base else "",
+    }
 
 @app.get("/v1/media/{name}/thumbnail")
 def get_media_thumbnail(name: str):
@@ -4598,6 +4784,7 @@ def admin_status(_=Depends(auth)):
         "accounts": store.list_accounts(),
         "stats": store.stats(),
         "generation_queue": QUEUE_POLICY.settings(),
+        "runtime_settings": RUNTIME_SETTINGS.snapshot(),
         "tasks": store.list_tasks(20),
         "media_count": len(os.listdir(CFG.media_dir))
         if os.path.isdir(CFG.media_dir) else 0,
@@ -4614,6 +4801,7 @@ def admin_status(_=Depends(auth)):
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
+                   "chat_timeout": CFG.chat_timeout,
                    "host": CFG.host, "port": CFG.port,
                    "public_base": base},
     }
@@ -4760,7 +4948,7 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
             # Fixed HTTPS endpoint receives no Muse cookies or proxy credentials.
             with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
                 session.trust_env = False
-                response = session.get("https://api.ipify.org?format=json",
+                response = session.get("https://api64.ipify.org?format=json",
                                        timeout=(5, 10), allow_redirects=False,
                                        **proxy_options)
             if response.status_code != 200:

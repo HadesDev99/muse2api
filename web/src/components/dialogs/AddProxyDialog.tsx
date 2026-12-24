@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { Lang, ProxyPoolResponse } from "@/lib/types"
 
 interface AddProxyDialogProps {
@@ -40,7 +41,11 @@ export function AddProxyDialog({
   onOpenChange,
   onApplied,
 }: AddProxyDialogProps) {
-  const [tab, setTab] = useState<"wg" | "url">("wg")
+  const [tab, setTab] = usePersistedState<"wg" | "url">(
+    "muse2api_add_proxy_tab",
+    "wg",
+    (v): v is "wg" | "url" => v === "wg" || v === "url"
+  )
   const [wgFiles, setWgFiles] = useState<File[]>([])
   const [wgText, setWgText] = useState("")
   const [wgName, setWgName] = useState("")

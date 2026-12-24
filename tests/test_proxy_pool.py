@@ -21,6 +21,7 @@ os.environ.update(
 import app  # noqa: E402
 from config import Config  # noqa: E402
 from proxy_pool import ProxyPoolError, ProxyPoolManager, parse_and_normalize_wg_conf  # noqa: E402
+import requests  # noqa: E402
 from test_invites import QueryClient  # noqa: E402
 
 
@@ -269,6 +270,29 @@ class ProxyPoolManagerTests(unittest.TestCase):
             r_unk = self.mgr.test_entry(e_unk["id"])
         self.assertFalse(r_unk["enabled"])
         self.assertEqual(r_unk["status"]["quality_code"], "country_unknown")
+
+        # 7. Pure IPv6 proxy (ipinfo.io fails over IPv4, v6.ipinfo.io succeeds) and dual-stack IPv6 exit detection
+        self.mgr.add_http_or_socks("http://10.0.0.18:8080", name="pure-ipv6-us")
+        e_v6 = self.mgr.entries[-1]
+        v6_ipinfo = MagicMock(status_code=200, content=b'{"ip":"2600:3c00::1234","country":"US"}')
+        v6_ipinfo.json.return_value = {"ip": "2600:3c00::1234", "country": "US"}
+        v6_cf = MagicMock(status_code=200, text="ip=2600:3c00::1234\nloc=US\n")
+        with patch(
+            "proxy_pool.requests.Session.get",
+            side_effect=[requests.exceptions.ProxyError("502 no AAAA for ipinfo.io"), v6_ipinfo, v6_cf, muse_200],
+        ):
+            r_v6 = self.mgr.test_entry(e_v6["id"])
+        self.assertTrue(r_v6["enabled"])
+        self.assertTrue(r_v6["status"]["ok"])
+        self.assertEqual(r_v6["status"]["exit_ip"], "2600:3c00::1234")
+
+        self.mgr.add_http_or_socks("http://10.0.0.19:8080", name="dual-stack-ipv6")
+        e_ds = self.mgr.entries[-1]
+        ds_cf = MagicMock(status_code=200, text="ip=2600:3c00::abcd\nloc=US\n")
+        with patch("proxy_pool.requests.Session.get", side_effect=[us_ip, ds_cf, muse_200]):
+            r_ds = self.mgr.test_entry(e_ds["id"])
+        self.assertTrue(r_ds["status"]["ok"])
+        self.assertEqual(r_ds["status"]["exit_ip"], "2600:3c00::abcd")
 
     def test_entry_probe_does_not_overwrite_concurrent_mark_bad(self):
         e = self.mgr.add_http_or_socks("http://10.0.0.17:8080", name="race-node")

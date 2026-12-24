@@ -42,6 +42,24 @@ accounts = [
 ]
 events = []
 network = []
+runtime_settings = {
+    "tool_protocol": False,
+    "stream_reasoning": True,
+    "thread_cache_enabled": True,
+    "auto_delete_threads": True,
+    "mcp_enabled": True,
+    "estimate_usage": False,
+    "queue_timeout": 3600,
+    "image_timeout": 240,
+    "video_timeout": 600,
+    "chat_timeout": 300,
+    "video_hedge": False,
+    "busy_retries": 3,
+    "keepalive_disabled_accounts": False,
+    "media_retention_days": 3,
+    "max_tasks": 2000,
+    "public_base": "",
+}
 server_state = {"mode": "update", "max_accounts_per_proxy": 5}
 feature_errors = []
 
@@ -174,8 +192,13 @@ class Handler(BaseHTTPRequestHandler):
                 "rust_worker": True,
                 "media_count": 2,
                 "status": "ok",
-                "generation_queue": {"queue_timeout": 3600},
-                "config": {"image_timeout": 240, "video_timeout": 600},
+                "generation_queue": {"queue_timeout": runtime_settings["queue_timeout"]},
+                "runtime_settings": dict(runtime_settings),
+                "config": {
+                    "image_timeout": runtime_settings["image_timeout"],
+                    "video_timeout": runtime_settings["video_timeout"],
+                    "chat_timeout": runtime_settings["chat_timeout"],
+                },
             }
             kind = "application/json"
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -304,6 +327,13 @@ class Handler(BaseHTTPRequestHandler):
                 "port_range": [18801, 18820],
                 "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
                 "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
+            }).encode()
+        elif path == "/admin/runtime-settings":
+            runtime_settings.update(body)
+            data = json.dumps({
+                "ok": True,
+                "settings": dict(runtime_settings),
+                "base_url": "http://127.0.0.1:18610/v1",
             }).encode()
         else:
             data = json.dumps({"ok": True}).encode()
@@ -530,6 +560,9 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 page.js("(() => { const el = document.querySelector('[data-testid=\"proxy-max-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '8'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("!document.querySelector('[data-testid=\"proxy-max-limit-save\"]').disabled")
                 page.js("document.querySelector('[data-testid=\"proxy-max-limit-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/proxies/settings" for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
                 wait("document.querySelector('[data-testid=\"proxy-max-limit-save\"]').disabled")
                 put_hits = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/proxies/settings"]
                 check(len(put_hits) == 1 and put_hits[0]["body"] == {"max_accounts_per_proxy": 8}, f"Proxy settings PUT mismatch: {put_hits}")
@@ -541,13 +574,25 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 aa_hits = [e for e in events if e["path"] == "/admin/proxies/auto-assign"]
                 check(len(aa_hits) == 1 and aa_hits[0]["body"] == {"only_unassigned": True, "allow_sharing": True}, f"Auto Assign POST payload mismatch: {aa_hits}")
 
-            # Settings tab: verify Tunnel setup UI, start/stop flow, zero dashes/CJK, and responsive width
+            # Settings tab: verify smart collapse, Chat/Tool Call toggle, Tunnel setup UI, zero dashes/CJK, and responsive width
             page.js("document.querySelector('[data-nav=\"settings\"]').click()")
-            wait("!!document.querySelector('[data-testid=\"tunnel-card\"]')")
-            settings_text = page.js("document.querySelector('[data-testid=\"tunnel-card\"]').innerText")
-            check("\u00b7" not in settings_text and "\u2014" not in settings_text and "\u2013" not in settings_text, f"{lang}: forbidden dash/middot in tunnel card")
-            check(not re.search(r"[\u3400-\u9fff]", settings_text), f"{lang}: CJK leaked into tunnel card")
+            wait("!!document.querySelector('[data-testid=\"tunnel-card\"]') && !!document.querySelector('[data-testid=\"settings-card-chat\"]')")
+            all_settings_text = page.js("document.querySelector('[data-tab-panel=\"settings\"]').innerText")
+            check("\u00b7" not in all_settings_text and "\u2014" not in all_settings_text and "\u2013" not in all_settings_text, f"{lang}: forbidden dash/middot in settings tab")
+            check(not re.search(r"[\u3400-\u9fff]", all_settings_text), f"{lang}: CJK leaked into settings tab")
             if lang == "vi":
+                # Smart collapse defaults: stopped tunnel & already-configured password start collapsed
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-tunnel\"]')?.getAttribute('aria-expanded') === 'false'"), "Stopped tunnel should start collapsed")
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'false'"), "Configured password card should start collapsed")
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]')?.getAttribute('aria-expanded') === 'true'"), "Chat & Tool Call card should start expanded")
+
+                # Live Tool Call switch toggle updates badge and persists via PUT /admin/runtime-settings
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"switch-tool-protocol\"]').click()")
+                wait("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')")
+                rt_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
+                check(len(rt_puts) == 1 and rt_puts[0]["body"] == {"tool_protocol": True}, f"Tool protocol PUT mismatch: {rt_puts}")
+
                 for sw in [1440, 390]:
                     page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
                     time.sleep(0.1)
@@ -565,6 +610,14 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 page.js("document.querySelector('[data-testid=\"tunnel-cf-login-btn\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"tunnel-cf-open-link\"]')")
 
+                # Verify activeTab & collapse persistence across full page reload
+                page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]').click()")
+                wait("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'")
+                page.js("window.__reload_check=true;location.reload()")
+                wait("!window.__reload_check && !!document.querySelector('[data-tab-panel=\"settings\"]') && getComputedStyle(document.querySelector('[data-tab-panel=\"settings\"]')).display !== 'none'")
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'"), "Collapse state did not persist across reload")
+                check(page.js("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')"), "Tool Call badge state lost after reload")
+
             # Return to pool and check responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")
             wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
@@ -580,11 +633,18 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 if width >= 1280:
                     assert m["tblScroll"] <= m["tblClient"] + 2, f"Desktop table needs horizontal scroll at {width}: {m}"
 
-            # Dialogs smoke check
+            # Dialogs smoke check + draft persistence when closed and reopened
             page.js("document.querySelector('[data-testid=\"btn-guided-login\"]').click()")
             wait("!!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
+            if lang == "vi":
+                page.js("(() => { const el = document.querySelector('#guided-label'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, 'draft-muse-acc'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
             page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
             wait("!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
+            if lang == "vi":
+                page.js("document.querySelector('[data-testid=\"btn-guided-login\"]').click()")
+                wait("document.querySelector('#guided-label')?.value === 'draft-muse-acc'")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                wait("!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
 
             page.js("document.querySelector('[data-testid=\"btn-invites\"]').click()")
             wait("!!document.querySelector('[data-testid=\"invite-dialog\"]') && document.querySelector('[data-testid=\"invite-dialog\"]').innerText.includes('Fixture-0')")

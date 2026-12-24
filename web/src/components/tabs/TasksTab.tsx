@@ -25,12 +25,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, TaskItem } from "@/lib/types"
 import { fmtBytes, fmtTime } from "@/lib/utils"
 
 interface TasksTabProps {
   tasks: TaskItem[]
   accounts: Account[]
+  isActive?: boolean
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
@@ -46,15 +48,44 @@ function normStatus(st?: string): string {
   return st || ""
 }
 
-export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm }: TasksTabProps) {
-  const [search, setSearch] = useState("")
-  const [statusFilter, setStatusFilter] = useState("all")
-  const [kindFilter, setKindFilter] = useState("all")
-  const [dateFrom, setDateFrom] = useState("")
-  const [dateTo, setDateTo] = useState("")
-  const [sortDesc, setSortDesc] = useState(true)
+export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRefresh, onConfirm }: TasksTabProps) {
+  const [search, setSearch] = usePersistedState<string>(
+    "muse2api_tasks_search",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [statusFilter, setStatusFilter] = usePersistedState<string>(
+    "muse2api_tasks_status",
+    "all",
+    (v): v is string =>
+      typeof v === "string" && ["all", "succeeded", "processing", "queued", "failed"].includes(v)
+  )
+  const [kindFilter, setKindFilter] = usePersistedState<string>(
+    "muse2api_tasks_kind",
+    "all",
+    (v): v is string => typeof v === "string" && ["all", "video", "image"].includes(v)
+  )
+  const [dateFrom, setDateFrom] = usePersistedState<string>(
+    "muse2api_tasks_from",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [dateTo, setDateTo] = usePersistedState<string>(
+    "muse2api_tasks_to",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [sortDesc, setSortDesc] = usePersistedState<boolean>(
+    "muse2api_tasks_sort_desc",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
+  const [pageSize, setPageSize] = usePersistedState<number>(
+    "muse2api_tasks_page_size",
+    20,
+    (v): v is number => typeof v === "number" && [10, 20, 50].includes(v)
+  )
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
 
   const stats = useMemo(() => {
@@ -71,11 +102,11 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
 
   const hasActiveTasks = stats.run + stats.queue > 0
   useEffect(() => {
-    if (!hasActiveTasks) return
+    if (!hasActiveTasks || !isActive) return
     setNowSec(Date.now() / 1000)
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000)
     return () => window.clearInterval(id)
-  }, [hasActiveTasks])
+  }, [hasActiveTasks, isActive])
 
   const hasFilter = Boolean(search.trim() || statusFilter !== "all" || kindFilter !== "all" || dateFrom || dateTo)
 

@@ -89,11 +89,31 @@ export interface GenerationQueueSettings {
   queue_timeout: number
 }
 
+export interface RuntimeSettings {
+  tool_protocol: boolean
+  stream_reasoning: boolean
+  thread_cache_enabled: boolean
+  auto_delete_threads: boolean
+  mcp_enabled: boolean
+  estimate_usage: boolean
+  queue_timeout: number
+  image_timeout: number
+  video_timeout: number
+  chat_timeout: number
+  video_hedge: boolean
+  busy_retries: number
+  keepalive_disabled_accounts: boolean
+  media_retention_days: number
+  max_tasks: number
+  public_base: string
+}
+
 export interface StatusConfig {
   site?: string
   cdp_port?: number
   image_timeout?: number
   video_timeout?: number
+  chat_timeout?: number
   host?: string
   port?: number
   public_base?: string
@@ -128,6 +148,7 @@ export interface AdminStatusResponse {
   accounts?: Account[]
   stats?: PoolStats
   generation_queue?: GenerationQueueSettings
+  runtime_settings?: RuntimeSettings
   media_count?: number
   browser_running: boolean
   transport?: string

@@ -190,7 +190,8 @@ class Config:
 
     @property
     def data_dir(self) -> str:
-        return os.path.join(self.base_dir, "data")
+        override = os.environ.get("MUSE2API_DATA_DIR", "").strip()
+        return override or os.path.join(self.base_dir, "data")
 
     @property
     def sqlite_path(self) -> str:

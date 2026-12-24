@@ -33,7 +33,8 @@ import { Separator } from "@/components/ui/separator"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
-import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { translate, translateServerMessage, type TextKey } from "@/lib/i18n"
+import { readPersisted, usePersistedState, writePersisted } from "@/lib/storage"
 import type { Lang, MediaItem } from "@/lib/types"
 import { cn, copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
 
@@ -225,12 +226,46 @@ export function PlaygroundTab({
   onMediaCreated,
   onRefreshMedia,
 }: PlaygroundTabProps) {
-  const [mode, setMode] = useState<StudioMode>("video")
-  const [prompt, setPrompt] = useState(tr("play_default_vid"))
-  const [ratio, setRatio] = useState("16:9")
-  const [duration, setDuration] = useState("5")
-  const [videoMode, setVideoMode] = useState<VideoMode>("auto")
-  const [refs, setRefs] = useState<RefItem[]>([])
+  const [mode, setMode] = usePersistedState<StudioMode>(
+    "muse2api_studio_mode",
+    "video",
+    (v): v is StudioMode => v === "video" || v === "image"
+  )
+  const [prompt, setPrompt] = usePersistedState<string>(
+    "muse2api_studio_prompt",
+    () => tr("play_default_vid"),
+    (v): v is string => typeof v === "string"
+  )
+  const [ratio, setRatio] = usePersistedState<string>(
+    "muse2api_studio_ratio",
+    "16:9",
+    (v): v is string => typeof v === "string" && ["16:9", "9:16", "1:1", "21:9", "4:3", "3:4"].includes(v)
+  )
+  const [duration, setDuration] = usePersistedState<string>(
+    "muse2api_studio_duration",
+    "5",
+    (v): v is string => typeof v === "string"
+  )
+  const [videoMode, setVideoMode] = usePersistedState<VideoMode>(
+    "muse2api_studio_vmode",
+    "auto",
+    (v): v is VideoMode => v === "auto" || v === "edit" || v === "extend"
+  )
+  const [refs, setRefs] = useState<RefItem[]>(() =>
+    readPersisted<RefItem[]>(
+      "muse2api_studio_remote_refs",
+      [],
+      (v): v is RefItem[] =>
+        Array.isArray(v) &&
+        v.every(
+          (it) =>
+            Boolean(it) &&
+            typeof it === "object" &&
+            typeof (it as RefItem).url === "string" &&
+            /^https?:\/\//i.test((it as RefItem).url)
+        )
+    )
+  )
   const [dragActive, setDragActive] = useState(false)
 
   // Remote URL input toggle
@@ -238,14 +273,60 @@ export function PlaygroundTab({
   const [urlInput, setUrlInput] = useState("")
   const [urlKind, setUrlKind] = useState<RefKind>("image")
 
-  // Advanced API options (collapsed by default)
-  const [advOpen, setAdvOpen] = useState(false)
-  const [videoModel, setVideoModel] = useState<string>("muse-video-2.0")
-  const [imageModel, setImageModel] = useState<string>("muse-image-2.0")
-  const [resolution, setResolution] = useState<string>("auto")
-  const [responseFormat, setResponseFormat] = useState<ResponseFormat>("url")
-  const [timeoutSec, setTimeoutSec] = useState("")
-  const [extraText, setExtraText] = useState("")
+  // Advanced API options (persisted across reloads)
+  const [advOpen, setAdvOpen] = usePersistedState<boolean>(
+    "muse2api_studio_adv_open",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [videoModel, setVideoModel] = usePersistedState<string>(
+    "muse2api_studio_vid_model",
+    "muse-video-2.0",
+    (v): v is string => typeof v === "string"
+  )
+  const [imageModel, setImageModel] = usePersistedState<string>(
+    "muse2api_studio_img_model",
+    "muse-image-2.0",
+    (v): v is string => typeof v === "string"
+  )
+  const [resolution, setResolution] = usePersistedState<string>(
+    "muse2api_studio_resolution",
+    "auto",
+    (v): v is string => typeof v === "string"
+  )
+  const [responseFormat, setResponseFormat] = usePersistedState<ResponseFormat>(
+    "muse2api_studio_resp_fmt",
+    "url",
+    (v): v is ResponseFormat => v === "url" || v === "b64_json"
+  )
+  const [timeoutSec, setTimeoutSec] = usePersistedState<string>(
+    "muse2api_studio_timeout",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [extraText, setExtraText] = usePersistedState<string>(
+    "muse2api_studio_extra",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+
+  useEffect(() => {
+    const remoteOnly = refs.filter((r) => /^https?:\/\//i.test(r.url))
+    writePersisted("muse2api_studio_remote_refs", remoteOnly)
+  }, [refs])
+
+  useEffect(() => {
+    const defaults = [
+      translate("vi", "play_default_vid"),
+      translate("en", "play_default_vid"),
+      translate("vi", "play_default_img"),
+      translate("en", "play_default_img"),
+    ]
+    if (defaults.includes(prompt)) {
+      const target = tr(mode === "image" ? "play_default_img" : "play_default_vid")
+      if (prompt !== target) setPrompt(target)
+    }
+  }, [lang, mode, prompt, setPrompt, tr])
 
   const [busy, setBusy] = useState(false)
   const [startedAt, setStartedAt] = useState<number | null>(null)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Standardized release workflow for Muse2API (version sync, QA gate, local macOS + CI Windows, GitHub Release).
+"""Standardized PR-first release workflow for Muse2API (version sync, QA gate, release PR, local macOS + CI Windows, GitHub Release).
 
 Usage:
-  python3 tools/release.py bump 2.0.3
-  python3 tools/release.py check --version 2.0.3
-  python3 tools/release.py publish 2.0.3
+  python3 tools/release.py bump 2.0.7
+  python3 tools/release.py check --version 2.0.7
+  python3 tools/release.py pr 2.0.7
+  python3 tools/release.py publish 2.0.7
 """
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ RELEASE_PYTHON_TESTS = (
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
+    "test_runtime_settings.py",
     "test_release_tooling.py",
 )
 
@@ -230,14 +232,18 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
     bad = [
         p for p in tracked
         if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
-        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
         or p.startswith(("data/tunnel-cf/", "data/bin/"))
     ]
     if bad:
         raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")
 
 
-def run_checks(expected_version: str | None = None, skip_layout: bool = False) -> str:
+def run_checks(
+    expected_version: str | None = None,
+    skip_layout: bool = False,
+    use_current_python: bool = False,
+) -> str:
     check_no_tracked_secrets()
     version = check_versions(expected_version)
     check_version_highlights(version)
@@ -248,7 +254,7 @@ def run_checks(expected_version: str | None = None, skip_layout: bool = False) -
     run(["node", "tests/test_admin_api_error_messages.mjs"])
     run(["cargo", "test"], cwd=ROOT / "rust-worker")
 
-    py_bin = ensure_build_python()
+    py_bin = Path(sys.executable) if use_current_python else ensure_build_python()
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{ROOT / 'tests'}"
     for name in RELEASE_PYTHON_TESTS:
@@ -296,7 +302,40 @@ def build_macos_local(version: str, signing_key_path: Path, staging_dir: Path) -
     return copied
 
 
-def assert_clean_main_git() -> str:
+def release_branch_name(version: str) -> str:
+    clean = version.lstrip("v")
+    if not SEMVER_RE.match(clean):
+        raise SystemExit(f"Invalid version '{version}', expected X.Y.Z (for example 2.0.7)")
+    return f"release/v{clean}"
+
+
+def verify_main_synced(local_head: str, origin_main: str) -> None:
+    if not origin_main or local_head != origin_main:
+        raise SystemExit(
+            f"Local main ({local_head[:8]}) does not match origin/main ({(origin_main or 'missing')[:8]}). "
+            "Merge your release PR on GitHub and run 'git pull --ff-only origin main' before publishing."
+        )
+
+
+def verify_merged_release_pr(
+    merged_prs: list[dict],
+    version: str,
+    head_sha: str,
+) -> dict:
+    branch = release_branch_name(version)
+    for pr in merged_prs:
+        if pr.get("headRefName") == branch:
+            return pr
+        merge_commit = pr.get("mergeCommit") or {}
+        if isinstance(merge_commit, dict) and merge_commit.get("oid") == head_sha:
+            return pr
+    raise SystemExit(
+        f"Refusing direct release: no merged PR found for '{branch}' or commit {head_sha[:8]} on main. "
+        f"Run 'python3 tools/release.py pr {version}' and merge the PR first (or pass --allow-direct for emergencies)."
+    )
+
+
+def assert_clean_main_git(allow_direct: bool = False) -> str:
     dirty = run(["git", "status", "--porcelain"], capture=True).stdout.strip()
     if dirty:
         raise SystemExit(f"Git working tree is not clean. Commit or stash changes first:\n{dirty}")
@@ -305,11 +344,110 @@ def assert_clean_main_git() -> str:
     if branch != "main":
         raise SystemExit(f"Expected branch 'main' for release, currently on '{branch}'")
 
-    return run(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
+    head_sha = run(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
+    if not allow_direct:
+        run(["git", "fetch", "origin", "main"])
+        origin_main = run(["git", "rev-parse", "origin/main"], capture=True).stdout.strip()
+        verify_main_synced(head_sha, origin_main)
+    return head_sha
 
 
-def push_and_tag_release(version: str, head_sha: str) -> str:
-    run(["git", "push", "origin", "main"])
+def assert_release_pr_merged(repo: str, version: str, head_sha: str) -> dict:
+    raw = run(
+        [
+            "gh", "pr", "list",
+            "-R", repo,
+            "--state", "merged",
+            "--base", "main",
+            "--limit", "30",
+            "--json", "number,url,headRefName,mergeCommit",
+        ],
+        capture=True,
+    ).stdout
+    merged_prs = json.loads(raw or "[]")
+    pr = verify_merged_release_pr(merged_prs, version, head_sha)
+    print(
+        f"[release] Verified merged release PR #{pr.get('number')} ({pr.get('headRefName')}): {pr.get('url')}",
+        flush=True,
+    )
+    return pr
+
+
+def create_release_pr(args: argparse.Namespace) -> None:
+    version = args.version.lstrip("v")
+    expected_branch = args.branch or release_branch_name(version)
+    dirty = run(["git", "status", "--porcelain"], capture=True).stdout.strip()
+    if dirty:
+        raise SystemExit(f"Git working tree is not clean. Commit changes on '{expected_branch}' first:\n{dirty}")
+
+    current_branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture=True).stdout.strip()
+    if current_branch == "main":
+        exists = subprocess.run(
+            ["git", "rev-parse", "-q", "--verify", f"refs/heads/{expected_branch}"],
+            cwd=str(ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if exists:
+            run(["git", "checkout", expected_branch])
+        else:
+            run(["git", "checkout", "-b", expected_branch])
+        current_branch = expected_branch
+    elif current_branch != expected_branch:
+        raise SystemExit(
+            f"Expected branch '{expected_branch}' (or 'main' to branch from), currently on '{current_branch}'."
+        )
+
+    run(["git", "fetch", "origin", "main"])
+    ahead = run(["git", "rev-list", "--count", f"origin/main..{current_branch}"], capture=True).stdout.strip()
+    if ahead == "0":
+        raise SystemExit(f"Branch '{current_branch}' has no commits ahead of origin/main.")
+
+    run_checks(version, skip_layout=args.skip_layout)
+    run(["git", "push", "-u", "origin", current_branch])
+
+    title = args.title or f"release: v{version}"
+    notes = render_release_notes(version)
+    existing = json.loads(
+        run(
+            [
+                "gh", "pr", "list",
+                "-R", args.repo,
+                "--state", "open",
+                "--base", "main",
+                "--head", current_branch,
+                "--json", "number,url",
+            ],
+            capture=True,
+        ).stdout
+        or "[]"
+    )
+
+    if existing:
+        pr_num = str(existing[0]["number"])
+        edit_cmd = ["gh", "pr", "edit", pr_num, "-R", args.repo, "--body", notes]
+        if args.title:
+            edit_cmd.extend(["--title", args.title])
+        run(edit_cmd)
+        print(f"[release] Updated release PR #{pr_num}: {existing[0].get('url')}", flush=True)
+    else:
+        pr_url = run(
+            [
+                "gh", "pr", "create",
+                "-R", args.repo,
+                "--base", "main",
+                "--head", current_branch,
+                "--title", title,
+                "--body", notes,
+            ],
+            capture=True,
+        ).stdout.strip()
+        print(f"[release] Created release PR: {pr_url}", flush=True)
+
+
+def push_and_tag_release(version: str, head_sha: str, push_main: bool = False) -> str:
+    if push_main:
+        run(["git", "push", "origin", "main"])
 
     tag = f"v{version}"
     existing = subprocess.run(
@@ -416,7 +554,9 @@ def render_release_notes(version: str) -> str:
 
 def publish_release(args: argparse.Namespace) -> None:
     version = args.version.lstrip("v")
-    head_sha = assert_clean_main_git()
+    head_sha = assert_clean_main_git(allow_direct=args.allow_direct)
+    if not args.allow_direct:
+        assert_release_pr_merged(args.repo, version, head_sha)
     run_checks(version, skip_layout=args.skip_layout)
 
     tag = f"v{version}"
@@ -430,8 +570,8 @@ def publish_release(args: argparse.Namespace) -> None:
         build_macos_local(version, args.signing_key, staging_dir)
         expected_platforms.add("darwin-aarch64")
 
-    # Push main + tag only after all local checks and local macOS build succeed.
-    push_and_tag_release(version, head_sha)
+    # Push tag (never direct-push main unless --allow-direct) after all checks and local macOS build succeed.
+    push_and_tag_release(version, head_sha, push_main=args.allow_direct)
 
     if not args.skip_win:
         build_windows_ci(args.repo, tag, head_sha, staging_dir)
@@ -503,20 +643,35 @@ def main() -> int:
     p_check = sub.add_parser("check", help="Run version sync checks, localization checks, and test suites")
     p_check.add_argument("--version", default=None, help="Assert all version files equal this version")
     p_check.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+    p_check.add_argument("--use-current-python", action="store_true", help="Use current python interpreter instead of desktop/.build/venv")
 
-    p_pub = sub.add_parser("publish", help="Verify, build local macOS + CI Windows, and publish GitHub Release")
-    p_pub.add_argument("version", help="Release semver version (for example 2.0.3)")
+    p_pr = sub.add_parser("pr", help="Run QA checks, push release/vX.Y.Z branch, and open or update release PR")
+    p_pr.add_argument("version", help="Release semver version (for example 2.0.7)")
+    p_pr.add_argument("--repo", default=DEFAULT_REPO)
+    p_pr.add_argument("--branch", default=None, help="Override release branch name (default release/vX.Y.Z)")
+    p_pr.add_argument("--title", default=None, help="Override PR title")
+    p_pr.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+
+    p_pub = sub.add_parser("publish", help="Verify merged release PR on main, build local macOS + CI Windows, and publish GitHub Release")
+    p_pub.add_argument("version", help="Release semver version (for example 2.0.7)")
     p_pub.add_argument("--repo", default=DEFAULT_REPO)
     p_pub.add_argument("--signing-key", type=Path, default=DEFAULT_SIGNING_KEY)
     p_pub.add_argument("--skip-mac", action="store_true", help="Skip local macOS build")
     p_pub.add_argument("--skip-win", action="store_true", help="Skip GitHub Actions Windows build")
     p_pub.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+    p_pub.add_argument("--allow-direct", action="store_true", help="Emergency bypass for merged release PR check")
 
     args = parser.parse_args()
     if args.cmd == "bump":
         bump_versions(args.version.lstrip("v"), rebuild_admin=not args.no_admin)
     elif args.cmd == "check":
-        run_checks(args.version.lstrip("v") if args.version else None, skip_layout=args.skip_layout)
+        run_checks(
+            args.version.lstrip("v") if args.version else None,
+            skip_layout=args.skip_layout,
+            use_current_python=args.use_current_python,
+        )
+    elif args.cmd == "pr":
+        create_release_pr(args)
     elif args.cmd == "publish":
         publish_release(args)
     return 0
