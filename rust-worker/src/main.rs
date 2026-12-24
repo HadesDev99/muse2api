@@ -78,6 +78,11 @@ struct RefInput {
     data_base64: String,
     #[serde(default)]
     ext: String,
+    #[serde(default)]
+    filename: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +110,24 @@ struct ChatReq {
     timeout: f64,
     #[serde(default)]
     refs: Vec<RefInput>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    baseline_seq: i64,
+}
+
+#[derive(Deserialize)]
+struct DeleteSessionReq {
+    account_id: String,
+    creds: NoiseCreds,
+    proxy: Option<ProxyConfig>,
+    session_id: String,
+    #[serde(default = "default_delete_timeout")]
+    timeout: f64,
+}
+
+fn default_delete_timeout() -> f64 {
+    15.0
 }
 
 #[derive(Deserialize)]
@@ -189,7 +212,13 @@ async fn prepare_items(
         h.update(&raw);
         hashes.insert(format!("{:x}", h.finalize()));
         let ext = if r.ext.is_empty() { ".bin" } else { &r.ext };
-        let fname = format!("reference_{}{}", i + 1, ext);
+        let fname = r
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("reference_{}{}", i + 1, ext));
         if r.mime.starts_with("image/") && raw.len() <= INLINE_IMAGE_MAX {
             items.push(json!({
                 "type": "image",
@@ -1065,6 +1094,30 @@ async fn send_ndjson(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, val: Valu
     tx.send(Ok(Bytes::from(line))).await.is_ok()
 }
 
+fn is_commentary_payload(pl: &Value) -> bool {
+    let Some(meta) = pl.get("metadata").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    meta.get("message_kind").and_then(|v| v.as_str()) == Some("commentary")
+        || meta.get("recipient").and_then(|v| v.as_str()) == Some("commentary")
+}
+
+fn extract_status_text(pl: &Value) -> Option<String> {
+    let text = pl.get("activity_text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if text.is_empty() {
+        return None;
+    }
+    let low = text.to_ascii_lowercase();
+    if matches!(low.as_str(), "is working" | "is responding" | "working" | "responding" | "thinking") {
+        return None;
+    }
+    let code = pl.get("activity_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(code.as_str(), "online" | "idle") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 async fn run_chat_stream(
     st: Arc<AppState>,
     req: ChatReq,
@@ -1093,7 +1146,14 @@ async fn run_chat_stream(
         }
     };
 
-    let init_sid = Uuid::new_v4().to_string();
+    let init_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut max_seq = req.baseline_seq;
     let session_id = match post_chat_stream(
         &st,
         &mut conn,
@@ -1125,6 +1185,8 @@ async fn run_chat_stream(
     if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
         sub_sid = Some(sid);
         let mut current_mid = String::new();
+        let mut skipped_ids: HashSet<String> = HashSet::new();
+        let mut last_status = String::new();
         let mut last_probe_at = Instant::now();
         'push: while Instant::now() < deadline {
             if tx.is_closed() {
@@ -1144,9 +1206,47 @@ async fn run_chat_stream(
                     continue;
                 };
                 let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(s) = obj.get("seq").and_then(|v| v.as_i64()) {
+                    if s > max_seq {
+                        max_seq = s;
+                    }
+                    if req.baseline_seq > 0 && s > 0 && s <= req.baseline_seq {
+                        continue;
+                    }
+                }
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if evn == "agent.status" {
+                    if let Some(st_txt) = extract_status_text(pl) {
+                        if st_txt != last_status {
+                            last_status = st_txt.clone();
+                            let _ = send_ndjson(&tx, json!({"type": "reasoning", "text": st_txt})).await;
+                        }
+                    }
+                    continue;
+                }
+                let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                let is_comm = is_commentary_payload(pl);
+                if evn == "delta.message_start" {
+                    let role = pl.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    if !mid.is_empty() && (is_comm || role.eq_ignore_ascii_case("user")) {
+                        skipped_ids.insert(mid.to_string());
+                    }
+                    continue;
+                }
                 if evn == "delta.text_append" {
-                    let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_comm || (!mid.is_empty() && skipped_ids.contains(mid)) {
+                        if !mid.is_empty() {
+                            skipped_ids.insert(mid.to_string());
+                        }
+                        if is_comm {
+                            if let Some(piece) = pl.get("text").and_then(|v| v.as_str()) {
+                                if !piece.is_empty() {
+                                    let _ = send_ndjson(&tx, json!({"type": "reasoning", "text": piece})).await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(piece) = pl.get("text").and_then(|v| v.as_str()) {
                         if !piece.is_empty() {
                             if !current_mid.is_empty() && !mid.is_empty() && mid != current_mid {
@@ -1166,7 +1266,13 @@ async fn run_chat_stream(
                             }
                         }
                     }
-                } else if evn == "delta.message_done" {
+                } else if evn == "delta.message_done" || evn == "message.assistant" {
+                    if is_comm || (!mid.is_empty() && skipped_ids.contains(mid)) {
+                        if !mid.is_empty() {
+                            skipped_ids.insert(mid.to_string());
+                        }
+                        continue;
+                    }
                     let full = extract_done_text(pl);
                     if !full.is_empty() && sent.is_empty() {
                         sent = full.clone();
@@ -1282,7 +1388,7 @@ async fn run_chat_stream(
         )
         .await;
     } else if !tx.is_closed() {
-        let _ = send_ndjson(&tx, json!({"type": "done"})).await;
+        let _ = send_ndjson(&tx, json!({"type": "done", "session_id": session_id, "seq": max_seq})).await;
     }
 
     if let Some(s) = sub_sid {
@@ -1295,6 +1401,47 @@ async fn run_chat_stream(
     } else {
         conn.close().await;
     }
+}
+
+async fn handle_delete_session(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<DeleteSessionReq>,
+) -> Json<Value> {
+    let mut conn = match st
+        .pool
+        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return Json(json!({"ok": false, "message": e})),
+    };
+    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
+    let body = json!({"method": "/api/session/delete", "session_id": req.session_id}).to_string();
+    let mut deleted = false;
+    let mut can_reuse = false;
+    for attempt in 0..3 {
+        match conn.request("POST", "/api/session/delete", body.as_bytes(), timeout).await {
+            Ok((code, _, _)) if (200..300).contains(&code) => {
+                deleted = true;
+                can_reuse = true;
+                break;
+            }
+            Ok((409, _, _)) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok((code, _, _)) => {
+                can_reuse = code < 500;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if can_reuse {
+        st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
+    } else {
+        conn.close().await;
+    }
+    Json(json!({"ok": deleted}))
 }
 
 #[tokio::main]
@@ -1311,6 +1458,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/v1/generate", post(handle_generate))
         .route("/v1/chat/stream", post(handle_chat_stream))
+        .route("/v1/session/delete", post(handle_delete_session))
         .route("/v1/evict", post(evict_account))
         .layer(DefaultBodyLimit::max(150 * 1024 * 1024))
         .with_state(state);
@@ -1368,5 +1516,22 @@ mod tests {
             }
         });
         assert!(is_health_payload_idle(&truly_idle));
+    }
+
+    #[test]
+    fn test_commentary_and_status_filtering() {
+        let comm_kind = json!({"metadata": {"message_kind": "commentary"}});
+        let comm_rec = json!({"metadata": {"recipient": "commentary"}});
+        let normal = json!({"metadata": {"message_kind": "assistant"}});
+        assert!(is_commentary_payload(&comm_kind));
+        assert!(is_commentary_payload(&comm_rec));
+        assert!(!is_commentary_payload(&normal));
+
+        assert_eq!(extract_status_text(&json!({"activity_text": "is working"})), None);
+        assert_eq!(extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "online"})), None);
+        assert_eq!(
+            extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "search"})),
+            Some("Searching the web".to_string())
+        );
     }
 }

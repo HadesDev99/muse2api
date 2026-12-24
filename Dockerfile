@@ -47,7 +47,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Sao chép mã nguồn và các thư mục cần thiết
-COPY admin.html guided_login.html app.py auto_import.py cdp.py config.py engine.py guided_login.py noise_client.py rust_bridge.py store.py proxy.py proxy_pool.py tunnel.py generation_timing.py thumbnails.py version.json ./
+COPY admin.html guided_login.html app.py auto_import.py cdp.py config.py engine.py guided_login.py noise_client.py rust_bridge.py store.py proxy.py proxy_pool.py tunnel.py generation_timing.py thumbnails.py version.json chat_protocol.py mcp_server.py schema_validator.py thread_cache.py ./
 COPY deploy/ ./deploy/
 COPY tools/ ./tools/
 

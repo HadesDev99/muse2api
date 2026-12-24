@@ -288,6 +288,38 @@ def generate_via_rust(
     _raise_worker_error(str(data.get("error_kind") or "generation"), str(data.get("message") or "Rust worker error"))
 
 
+def _prepare_attachments_payload(engine, attachments: list[dict]) -> list[dict]:
+    from engine import (
+        CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
+        MuseGenerationError, _MIB,
+    )
+    if len(attachments) > MAX_CHAT_ATTACHMENTS:
+        raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} chat attachments allowed")
+    out: list[dict] = []
+    total = 0
+    for idx, att in enumerate(attachments, 1):
+        norm = att if (isinstance(att, dict) and att.get("data_url") and att.get("mime")) else engine.normalize_chat_attachment(att)
+        _, _, b64 = str(norm["data_url"]).partition(",")
+        mime = str(norm["mime"])
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise MuseGenerationError(f"Invalid encoding for chat attachment #{idx}") from None
+        total += len(raw)
+        if total > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+            raise MuseGenerationError(
+                f"Total attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // _MIB} MiB limit"
+            )
+        out.append({
+            "mime": mime,
+            "data_base64": b64,
+            "ext": CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin"),
+            "filename": norm.get("filename"),
+            "kind": norm.get("kind"),
+        })
+    return out
+
+
 def chat_stream_via_rust(
     client,
     creds: dict,
@@ -295,9 +327,27 @@ def chat_stream_via_rust(
     timeout: float,
     reference_images: list[str],
     stop_event=None,
+    emit_events: bool = False,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    attachments: list[dict] | None = None,
 ):
-    """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text."""
+    """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text or (kind, text)."""
+    from engine import MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MuseGenerationError, _MIB
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
+    if attachments:
+        refs_payload.extend(_prepare_attachments_payload(client.engine, attachments))
+    if len(refs_payload) > MAX_CHAT_ATTACHMENTS:
+        raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} combined images and attachments allowed")
+    combined_bytes = 0
+    for item in refs_payload:
+        b64 = item.get("data_base64") or ""
+        combined_bytes += (len(b64) * 3) // 4
+    if combined_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+        raise MuseGenerationError(
+            f"Total image and attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // _MIB} MiB limit"
+        )
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
         "creds": {
@@ -310,6 +360,12 @@ def chat_stream_via_rust(
         "timeout": max(5.0, float(timeout)),
         "refs": refs_payload,
     }
+    if emit_events:
+        payload["emit_events"] = True
+    if session_id:
+        payload["session_id"] = session_id
+    if baseline_seq:
+        payload["baseline_seq"] = int(baseline_seq)
     with _get_session().post(
         f"{worker_url(client.engine.cfg)}/v1/chat/stream",
         json=payload,
@@ -330,11 +386,50 @@ def chat_stream_via_rust(
             if etype == "delta":
                 txt = ev.get("text")
                 if txt:
-                    yield txt
+                    yield ("text", txt) if emit_events else txt
+            elif etype == "reasoning":
+                txt = ev.get("text")
+                if txt and emit_events:
+                    yield ("reasoning", txt)
             elif etype == "done":
+                if turn_meta is not None:
+                    if ev.get("session_id"):
+                        turn_meta["session_id"] = str(ev["session_id"])
+                    if ev.get("seq") is not None:
+                        try:
+                            turn_meta["seq"] = int(ev["seq"])
+                        except (TypeError, ValueError):
+                            pass
                 return
             elif etype == "error":
                 _raise_worker_error(
                     str(ev.get("error_kind") or "generation"),
                     str(ev.get("message") or "Rust chat error"),
                 )
+
+
+def delete_session_via_rust(
+    client,
+    creds: dict,
+    session_id: str,
+    timeout: float = 15.0,
+) -> bool:
+    """Best-effort delete of a Muse side-chat session via Rust worker."""
+    payload = {
+        "account_id": client.account_id or client._cache_key()[0],
+        "creds": {
+            "vm_id": creds["vm_id"],
+            "token": creds["token"],
+            "notary_token": creds.get("notary_token") or "",
+        },
+        "proxy": client.proxy,
+        "session_id": session_id,
+        "timeout": max(3.0, float(timeout)),
+    }
+    resp = _get_session().post(
+        f"{worker_url(client.engine.cfg)}/v1/session/delete",
+        json=payload,
+        timeout=max(5.0, float(timeout) + 5.0),
+    )
+    resp.raise_for_status()
+    return bool(resp.json().get("ok"))

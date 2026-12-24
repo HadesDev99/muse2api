@@ -1529,6 +1529,31 @@ class Store:
                     "healthy": healthy, "error": bad,
                     "expiring": expiring, "expired": expired}
 
+    def quota_snapshot(self, limit: int = 50) -> dict:
+        """Return pool counts and a bounded account slice under lock."""
+        cap = max(1, min(int(limit or 50), 200))
+        with _LOCK:
+            total = len(self.accounts)
+            enabled = sum(1 for a in self.accounts if a.get("enabled", True) and a.get("cookies"))
+            healthy = sum(1 for a in self.accounts if a.get("enabled", True) and a.get("cookies") and a.get("ok") is True)
+            sample = [
+                {
+                    "id": a.get("id"),
+                    "label": a.get("label"),
+                    "enabled": a.get("enabled", True),
+                    "ok": a.get("ok"),
+                    "quota": a.get("quota"),
+                }
+                for a in self.accounts[:cap]
+            ]
+        return {
+            "total": total,
+            "enabled": enabled,
+            "healthy": healthy,
+            "truncated": total > len(sample),
+            "accounts": sample,
+        }
+
     # ---------- 任务 ----------
     def _prune_tasks(self) -> list[str]:
         """Keep all queued/processing tasks and only the newest max_tasks finished records."""

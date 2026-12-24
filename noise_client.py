@@ -1158,17 +1158,111 @@ class NoiseClient:
         except Exception:
             pass
 
-    def _prepare_items(self, prompt: str, refs: list[str]) -> tuple[list[dict], set[str], list[str]]:
+    def delete_session(self, session_id: str, timeout: float = 15.0) -> bool:
+        """Delete a Muse side-chat session via Noise POST /api/session/delete."""
+        if not session_id:
+            return False
+        try:
+            import rust_bridge
+            if rust_bridge.is_running(self.engine.cfg):
+                creds = self._fetch_credentials(force_refresh=False)
+                return bool(rust_bridge.delete_session_via_rust(self, creds, session_id, timeout=timeout))
+        except Exception:
+            pass
+
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            for attempt in range(3):
+                code, _, _ = self.request(
+                    "POST",
+                    "/api/session/delete",
+                    {"method": "/api/session/delete", "session_id": session_id},
+                    timeout=timeout,
+                )
+                if 200 <= code < 300:
+                    can_reuse = True
+                    return True
+                if code == 409 and attempt < 2:
+                    time.sleep(0.5)
+                    continue
+                can_reuse = code < 500
+                return False
+            return False
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
+    def rename_session(self, session_id: str, title: str, timeout: float = 15.0) -> bool:
+        """Rename a Muse side-chat session via Noise POST /api/session/rename."""
+        if not session_id or not title:
+            return False
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            code, _, _ = self.request(
+                "POST",
+                "/api/session/rename",
+                {"method": "/api/session/rename", "session_id": session_id, "title": title[:240]},
+                timeout=timeout,
+            )
+            can_reuse = code < 500
+            return 200 <= code < 300
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
+    def _prepare_items(self, prompt: str, refs: list[str],
+                       attachments: list[dict] | None = None) -> tuple[list[dict], set[str], list[str]]:
         from engine import (
+            CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
             MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, REFERENCE_MIME_EXT,
             MuseGenerationError, _MIB,
         )
-        if len(refs) > MAX_REFERENCE_IMAGES:
+        atts = list(attachments or ())
+        if atts:
+            if len(refs) + len(atts) > MAX_CHAT_ATTACHMENTS:
+                raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} chat attachments allowed")
+        elif len(refs) > MAX_REFERENCE_IMAGES:
             raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
         items: list[dict] = []
         upload_hashes: set[str] = set()
         uploaded_paths: list[str] = []
         total_bytes = 0
+        max_total = MAX_CHAT_ATTACHMENT_TOTAL_BYTES if atts else MAX_REFERENCE_TOTAL_BYTES
+
+        def _append_file(raw: bytes, b64: str, mime: str, fname: str, ext: str, idx: int, prefix: str):
+            nonlocal total_bytes
+            total_bytes += len(raw)
+            if total_bytes > max_total:
+                raise MuseGenerationError(f"Total attachment size exceeds {max_total // _MIB} MiB limit")
+            upload_hashes.add(hashlib.sha256(raw).hexdigest())
+            if mime.startswith("image/") and len(raw) <= _INLINE_IMAGE_MAX_BYTES:
+                items.append({
+                    "type": "image",
+                    "mime_type": mime,
+                    "data_base64": b64,
+                    "filename": fname,
+                })
+            else:
+                rel_path = f"user/files/{prefix}_{uuid.uuid4().hex[:12]}_{idx}{ext}"
+                self.upload_file_chunked(rel_path, raw)
+                uploaded_paths.append(rel_path)
+                items.append({
+                    "type": "file_ref",
+                    "mime_type": mime,
+                    "path": rel_path,
+                    "filename": fname,
+                })
+
         for idx, val in enumerate(refs, 1):
             if not val:
                 continue
@@ -1179,29 +1273,22 @@ class NoiseClient:
                 raw = base64.b64decode(b64, validate=True)
             except (binascii.Error, ValueError):
                 raise MuseGenerationError(f"Invalid encoding for reference file #{idx}") from None
-            total_bytes += len(raw)
-            if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
-                raise MuseGenerationError(f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB limit")
-            upload_hashes.add(hashlib.sha256(raw).hexdigest())
             ext = REFERENCE_MIME_EXT.get(mime, ".bin")
-            fname = f"reference_{idx}{ext}"
-            if mime.startswith("image/") and len(raw) <= _INLINE_IMAGE_MAX_BYTES:
-                items.append({
-                    "type": "image",
-                    "mime_type": mime,
-                    "data_base64": b64,
-                    "filename": fname,
-                })
-            else:
-                rel_path = f"user/files/ref_{uuid.uuid4().hex[:12]}_{idx}{ext}"
-                self.upload_file_chunked(rel_path, raw)
-                uploaded_paths.append(rel_path)
-                items.append({
-                    "type": "file_ref",
-                    "mime_type": mime,
-                    "path": rel_path,
-                    "filename": fname,
-                })
+            _append_file(raw, b64, mime, f"reference_{idx}{ext}", ext, idx, "ref")
+
+        for idx, att in enumerate(atts, 1):
+            norm = att if (isinstance(att, dict) and att.get("data_url") and att.get("mime")) else self.engine.normalize_chat_attachment(att)
+            data_url = str(norm["data_url"])
+            _, _, b64 = data_url.partition(",")
+            mime = str(norm["mime"])
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise MuseGenerationError(f"Invalid encoding for chat attachment #{idx}") from None
+            ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
+            fname = str(norm.get("filename") or f"attachment_{idx}{ext}")
+            _append_file(raw, b64, mime, fname, ext, idx, "chat")
+
         if prompt:
             items.append({"type": "text", "text": prompt})
         return items, upload_hashes, uploaded_paths
@@ -1316,6 +1403,32 @@ class NoiseClient:
             raise
 
     @staticmethod
+    def _is_commentary_payload(pl: dict) -> bool:
+        """Return True if a Noise chat payload represents internal commentary/narration."""
+        if not isinstance(pl, dict):
+            return False
+        meta = pl.get("metadata")
+        if isinstance(meta, dict):
+            if meta.get("message_kind") == "commentary" or meta.get("recipient") == "commentary":
+                return True
+        return False
+
+    @staticmethod
+    def _extract_status_text(pl: dict) -> str:
+        """Extract non-generic activity_text from an agent.status payload."""
+        if not isinstance(pl, dict):
+            return ""
+        text = str(pl.get("activity_text") or "").strip()
+        code = str(pl.get("activity_code") or "").strip().lower()
+        if not text:
+            return ""
+        if text.lower() in {"is working", "is responding", "working", "responding", "thinking"}:
+            return ""
+        if code in {"online", "idle"}:
+            return ""
+        return text
+
+    @staticmethod
     def _extract_done_text(pl: dict) -> str:
         """Extract assistant text from a delta.message_done payload."""
         if not isinstance(pl, dict):
@@ -1325,6 +1438,8 @@ class NoiseClient:
             parts: list[str] = []
             for m in (tr.get("messages") or []):
                 if not isinstance(m, dict):
+                    continue
+                if NoiseClient._is_commentary_payload(m):
                     continue
                 for c in (m.get("content") or []):
                     if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
@@ -1750,10 +1865,15 @@ class NoiseClient:
                 self.close()
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    emit_events: bool = False,
+                    session_id: str | None = None, baseline_seq: int = 0,
+                    turn_meta: dict | None = None,
+                    attachments: list[dict] | None = None):
         from engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
+        atts_list = list(attachments or ())
 
         # Fast-path: delegate real-time chat stream to Rust tokio Noise worker when running.
         try:
@@ -1761,10 +1881,21 @@ class NoiseClient:
             if rust_bridge.is_running(self.engine.cfg):
                 creds = self._fetch_credentials(force_refresh=False)
                 yielded = False
+                rust_kwargs: dict = {}
+                if emit_events:
+                    rust_kwargs["emit_events"] = True
+                if session_id:
+                    rust_kwargs["session_id"] = session_id
+                if baseline_seq:
+                    rust_kwargs["baseline_seq"] = baseline_seq
+                if turn_meta is not None:
+                    rust_kwargs["turn_meta"] = turn_meta
+                if atts_list:
+                    rust_kwargs["attachments"] = atts_list
                 try:
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yielded = True
                         yield piece
@@ -1776,7 +1907,7 @@ class NoiseClient:
                     creds = self._fetch_credentials(force_refresh=True)
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yield piece
                     return
@@ -1791,14 +1922,23 @@ class NoiseClient:
         self.connect(reuse_pool=True)
 
         uploaded_paths: list[str] = []
-        session_id = str(uuid.uuid4())
+        session_id = (session_id or "").strip() or str(uuid.uuid4())
+        max_seq = int(baseline_seq or 0)
         sub_sid: int | None = None
         can_reuse = False
         try:
-            items, _, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
+            items, _, uploaded_paths = self._prepare_items(
+                prompt, list(reference_images or ()), attachments=atts_list or None
+            )
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id
+                turn_meta["seq"] = max_seq
 
             sent = ""
+            skipped_ids: set[str] = set()
+            commentary_buf: dict[str, str] = {}
+            last_status = ""
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
@@ -1821,24 +1961,63 @@ class NoiseClient:
                         except Exception:
                             continue
                         evn = obj.get("event") or ""
+                        try:
+                            ev_seq = int(obj.get("seq") or 0)
+                            if ev_seq > max_seq:
+                                max_seq = ev_seq
+                                if turn_meta is not None:
+                                    turn_meta["seq"] = max_seq
+                            if baseline_seq > 0 and 0 < ev_seq <= baseline_seq:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
+                        if evn == "agent.status":
+                            if emit_events:
+                                st_txt = self._extract_status_text(pl)
+                                if st_txt and st_txt != last_status:
+                                    last_status = st_txt
+                                    yield ("reasoning", st_txt)
+                            continue
+                        mid = str(pl.get("message_id") or "")
+                        is_comm = self._is_commentary_payload(pl)
+                        if evn == "delta.message_start":
+                            if mid and (is_comm or str(pl.get("role") or "").strip().lower() == "user"):
+                                skipped_ids.add(mid)
+                            continue
                         if evn == "delta.text_append":
                             txt_piece = pl.get("text")
-                            mid = str(pl.get("message_id") or "")
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and isinstance(txt_piece, str) and txt_piece:
+                                    if mid:
+                                        commentary_buf[mid] = commentary_buf.get(mid, "") + txt_piece
+                                    yield ("reasoning", txt_piece)
+                                continue
                             if isinstance(txt_piece, str) and txt_piece:
                                 if current_mid and mid and mid != current_mid:
-                                    yield "\n\n"
-                                    sent += "\n\n"
+                                    sep = "\n\n"
+                                    sent += sep
+                                    yield ("text", sep) if emit_events else sep
                                 current_mid = mid or current_mid
                                 sent += txt_piece
-                                yield txt_piece
-                        elif evn == "delta.message_done":
+                                yield ("text", txt_piece) if emit_events else txt_piece
+                        elif evn in ("delta.message_done", "message.assistant"):
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and not commentary_buf.get(mid):
+                                    comm_txt = str(pl.get("display_text") or pl.get("content") or "").strip()
+                                    if comm_txt:
+                                        yield ("reasoning", comm_txt)
+                                continue
                             full_txt = self._extract_done_text(pl)
                             if full_txt and not sent:
                                 sent = full_txt
-                                yield full_txt
+                                yield ("text", full_txt) if emit_events else full_txt
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
                             sub_cnt = int(pl.get("active_subagent_count") or 0)
@@ -1925,7 +2104,22 @@ class NoiseClient:
                     events = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
                 except Exception:
                     continue
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
+                asst_msgs = [
+                    e for e in events
+                    if e.get("event_name") == "message.assistant"
+                    and not self._is_commentary_payload(e.get("payload") or {})
+                    and not self._is_commentary_payload(e)
+                    and (not baseline_seq or int(e.get("seq") or 0) > baseline_seq)
+                ]
+                for e in events:
+                    try:
+                        ev_seq = int(e.get("seq") or 0)
+                        if ev_seq > max_seq:
+                            max_seq = ev_seq
+                            if turn_meta is not None:
+                                turn_meta["seq"] = max_seq
+                    except (TypeError, ValueError):
+                        pass
                 if not asst_msgs:
                     continue
                 cur = "\n\n".join(
@@ -1939,7 +2133,7 @@ class NoiseClient:
                     sent = cur
                     stable = 0
                     if delta:
-                        yield delta
+                        yield ("text", delta) if emit_events else delta
                 elif sent:
                     stable += 1
                     if all_ready and stable >= 3 and self._is_daemon_turn_idle():

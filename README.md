@@ -390,6 +390,8 @@ node tests/test_admin_api_error_messages.mjs
 
 ## Ghi nhận đóng góp (Upstream Contributors)
 
+> **MCP Server (Streamable HTTP & Stdio)**: `POST /mcp` (controlled by `MUSE2API_MCP_ENABLED=1`) and `python mcp_server.py` expose `ask_muse`, `muse_generate_image`, `muse_edit_image`, and `muse_quota` over JSON-RPC 2.0 (inspired by [shroomgaze/muse-app](https://github.com/shroomgaze/muse-app), MIT).
+
 Cảm ơn các nhà phát triển từ kho gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api):
 
 - **[@cpt-kenvie](https://github.com/cpt-kenvie)** (PR [#2](https://github.com/czg86389-hub/muse2api/pull/2)): Sửa lỗi Docker Compose đọc `.env`

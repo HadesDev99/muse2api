@@ -57,9 +57,24 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import CFG
+from chat_protocol import (
+    build_repair_prompt,
+    build_structured_output_prompt,
+    build_upgraded_tools_prompt,
+    extract_and_validate_json,
+    normalize_response_format,
+    normalize_tool_choice,
+    parse_upgraded_tool_response,
+    to_anthropic_tool_blocks,
+    tool_names_from_tools,
+)
+from mcp_server import handle_mcp_request
 from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
-from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
+from thread_cache import ThreadCache, ThreadEntry
+from engine import (CHAT_ATTACHMENT_MIME_EXT, ESSENTIAL_COOKIES,
+                    MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_BYTES,
+                    MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
@@ -389,6 +404,10 @@ GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
+THREAD_CACHE = ThreadCache(
+    max_entries=CFG.thread_cache_max_entries,
+    ttl_seconds=CFG.thread_cache_ttl,
+)
 BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -1031,7 +1050,13 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
+                     reference_images: list[str] | None = None,
+                     attachments: list[dict] | None = None,
+                     emit_events: bool = False,
+                     session_id: str | None = None,
+                     baseline_seq: int = 0,
+                     turn_meta: dict | None = None,
+                     full_prompt: str | None = None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -1050,6 +1075,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         cur_id = account_id
         cur_cookies = cookies
         cur_exp = expires
+        cur_prompt = prompt
+        cur_session_id = session_id
+        cur_baseline_seq = int(baseline_seq or 0)
         last_exc = None
         leased_id = None
         tried_ids: set[str] = set()
@@ -1063,6 +1091,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 if stop_event.is_set():
                     return
                 if attempt > 0:
+                    cur_session_id = None
+                    cur_baseline_seq = 0
+                    cur_prompt = full_prompt or prompt
                     if leased_id:
                         tried_ids.add(leased_id)
                         ACCOUNT_POOL.release(leased_id)
@@ -1091,10 +1122,15 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         cur_id = leased_id
                         cur_cookies = alt["cookies"]
                         cur_exp = alt.get("cookies_exp")
+                        cur_session_id = None
+                        cur_baseline_seq = 0
+                        cur_prompt = full_prompt or prompt
 
                 yielded = False
                 try:
                     if cur_id:
+                        if turn_meta is not None:
+                            turn_meta["account_id"] = cur_id
                         _bind_account_proxy(store.get_account(cur_id) or {})
                         refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
                         if refreshed:
@@ -1104,10 +1140,23 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
                     if getattr(CFG, "transport", "auto") == "browser":
                         engine.start()
+                    chat_kw: dict[str, Any] = {
+                        "account_id": cur_id,
+                        "stop_event": stop_event,
+                        "reference_images": reference_images,
+                    }
+                    if attachments:
+                        chat_kw["attachments"] = attachments
+                    if emit_events:
+                        chat_kw["emit_events"] = True
+                    if cur_session_id:
+                        chat_kw["session_id"] = cur_session_id
+                    if cur_baseline_seq:
+                        chat_kw["baseline_seq"] = cur_baseline_seq
+                    if turn_meta is not None:
+                        chat_kw["turn_meta"] = turn_meta
                     for chunk in engine.chat_stream(
-                        cur_cookies, prompt, cur_exp, timeout,
-                        account_id=cur_id, stop_event=stop_event,
-                        reference_images=reference_images
+                        cur_cookies, cur_prompt, cur_exp, timeout, **chat_kw
                     ):
                         yielded = True
                         if not _put(("data", chunk)):
@@ -1238,8 +1287,11 @@ class ChatRequest(BaseModel):
     # 下面这些声明出来只是为了「能读到」，muse.ai 端不做对应处理
     tools: list | None = None
     tool_choice: object | None = None
+    parallel_tool_calls: bool | None = None
     response_format: object | None = None
     stream_options: object | None = None
+    reasoning_effort: str | None = None
+    reasoning: dict | None = None
 
 
 class ResponsesRequest(BaseModel):
@@ -1251,7 +1303,9 @@ class ResponsesRequest(BaseModel):
     max_output_tokens: int | None = None
     timeout: int | None = None
     tools: list | None = None
+    text: dict | None = None
     store: bool | None = None
+    reasoning: dict | None = None
 
 
 class AccountProxy(BaseModel):
@@ -1549,10 +1603,149 @@ def _content_text(content) -> str:
                     parts.append(str(item.get("text") or ""))
                 elif t in ("image_url", "input_image"):
                     parts.append("[图片]")
+                elif t in ("file", "input_file", "document"):
+                    fn = ""
+                    if isinstance(item.get("file"), dict):
+                        fn = str(item["file"].get("filename") or "")
+                    fn = fn or str(item.get("filename") or item.get("title") or "")
+                    parts.append(f"[文件: {fn}]" if fn else "[文件]")
+                elif t == "input_audio":
+                    parts.append("[音频]")
+                elif t in ("video_url", "input_video"):
+                    parts.append("[视频]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def _dedupe_attachments(items: list[dict], limit: int = MAX_CHAT_ATTACHMENTS) -> list[dict]:
+    seen, unique = set(), []
+    for item in items:
+        src = str(item.get("source") or "").strip()
+        if not src:
+            continue
+        key = hashlib.sha256(src.encode("utf-8", "replace")).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    if len(unique) > limit:
+        unique = unique[-limit:]
+    return unique
+
+
+def chat_attachments(messages: list[ChatMessage]) -> list[dict]:
+    """Collect non-image multimodal attachments (PDF/doc/audio/video) from user messages."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t in ("file", "input_file"):
+                fobj = item.get("file") if isinstance(item.get("file"), dict) else item
+                raw_src = fobj.get("file_data") or fobj.get("file_url") or fobj.get("url")
+                src = raw_src.strip() if isinstance(raw_src, str) else ""
+                if src:
+                    atts.append({
+                        "source": src,
+                        "filename": str(fobj.get("filename") or item.get("filename") or "").strip(),
+                        "mime": str(fobj.get("mime_type") or item.get("mime_type") or "").strip(),
+                    })
+            elif t == "input_audio":
+                aobj = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else item
+                data = str(aobj.get("data") or aobj.get("url") or "").strip()
+                fmt = str(aobj.get("format") or "wav").strip().lower()
+                mime = {"mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg",
+                        "m4a": "audio/mp4", "flac": "audio/flac", "webm": "audio/webm",
+                        "aac": "audio/aac", "opus": "audio/opus"}.get(fmt, f"audio/{fmt}")
+                if data:
+                    src = data if data.startswith(("data:", "http://", "https://")) else f"data:{mime};base64,{data}"
+                    atts.append({"source": src, "filename": f"audio.{fmt}", "mime": mime})
+            elif t in ("video_url", "input_video"):
+                vobj = item.get("video_url") or item.get("input_video")
+                if isinstance(vobj, dict):
+                    vobj = vobj.get("url")
+                if isinstance(vobj, str) and vobj.strip():
+                    atts.append({"source": vobj.strip()})
+    return _dedupe_attachments(atts)
+
+
+def _anthropic_chat_attachments(messages: list[dict]) -> list[dict]:
+    """Collect image and document attachments from Anthropic Messages user blocks."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.get("role") or "").strip().lower() != "user":
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype not in ("image", "document"):
+                continue
+            src_obj = block.get("source")
+            if not isinstance(src_obj, dict):
+                continue
+            stype = src_obj.get("type")
+            media_type = str(src_obj.get("media_type") or "").strip()
+            title = str(block.get("title") or "").strip()
+            if stype == "base64" and src_obj.get("data"):
+                data = str(src_obj["data"]).strip()
+                src = data if data.startswith("data:") else f"data:{media_type or 'application/octet-stream'};base64,{data}"
+                atts.append({"source": src, "filename": title, "mime": media_type})
+            elif stype == "url" and src_obj.get("url"):
+                atts.append({"source": str(src_obj["url"]).strip(), "filename": title, "mime": media_type})
+    return _dedupe_attachments(atts)
+
+
+def _prepare_chat_attachments(raw_atts: list[dict]) -> list[dict]:
+    prepared: list[dict] = []
+    total_bytes = 0
+    for idx, att in enumerate(raw_atts):
+        try:
+            norm = engine.normalize_chat_attachment(att)
+        except (RefImageSafetyError, MuseGenerationError, binascii.Error, ValueError) as exc:
+            raise HTTPException(400, f"attachments[{idx}]: {exc}") from exc
+        total_bytes += int(norm.get("size") or 0)
+        if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+            raise HTTPException(
+                400,
+                f"Total attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+            )
+        prepared.append(norm)
+    return prepared
+
+
+def _enforce_combined_media_budget(images: list[str], attachments: list[dict]) -> None:
+    """Enforce one shared count and byte budget across images and attachments."""
+    if not images and not attachments:
+        return
+    if len(images) + len(attachments) > MAX_CHAT_ATTACHMENTS:
+        raise HTTPException(
+            400,
+            f"Combined images and attachments exceed {MAX_CHAT_ATTACHMENTS} file limit "
+            f"(got {len(images) + len(attachments)})",
+        )
+    total_bytes = 0
+    for data_url in images:
+        _, _, b64 = str(data_url).partition(",")
+        total_bytes += (len(b64) * 3) // 4
+    for att in attachments:
+        total_bytes += int(att.get("size") or 0)
+    if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+        raise HTTPException(
+            400,
+            f"Combined image and attachment size exceeds "
+            f"{MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+        )
 
 
 def chat_images(messages: list[ChatMessage]) -> list[str]:
@@ -1592,7 +1785,9 @@ def chat_images(messages: list[ChatMessage]) -> list[str]:
     return unique
 
 
-def build_chat_prompt(messages: list[ChatMessage]) -> str:
+def build_chat_prompt(messages: list[ChatMessage], *,
+                      update: bool = False, resync: bool = False,
+                      op_protocol: bool = False) -> str:
     """把 messages 拼成发给 muse.ai 的一段提示词。
 
     muse.ai 网页本身是个带上下文的会话，但本 API 是无状态的（每次可能落到
@@ -1600,19 +1795,52 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
     「每轮都带全量历史」的客户端。
     """
     system, turns = [], []
+    call_id_to_name: dict[str, str] = {}
     for m in messages:
         role = (m.role or "").strip().lower()
         text = _content_text(m.content).strip()
         if role == "tool":
-            # 工具执行结果 → 当成"用户提供的信息"发过去
             if text:
-                turns.append(("user", "【工具执行结果】\n" + text))
+                if op_protocol:
+                    tname = (m.name or "").strip() or call_id_to_name.get(m.tool_call_id or "", "")
+                    label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                    turns.append(("user", label + text))
+                else:
+                    # 工具执行结果 → 当成"用户提供的信息"发过去
+                    turns.append(("user", "【工具执行结果】\n" + text))
             continue
-        if not text:
-            # 部分客户端的 assistant 消息只带 tool_calls、没有正文
-            if role == "assistant" and m.tool_calls:
+        if role == "assistant" and m.tool_calls:
+            if op_protocol:
+                ops = []
+                for c in m.tool_calls:
+                    if not isinstance(c, dict):
+                        continue
+                    fn = c.get("function") if isinstance(c.get("function"), dict) else c
+                    cname = fn.get("name")
+                    if not cname:
+                        continue
+                    cid = c.get("id")
+                    if isinstance(cid, str) and cid:
+                        call_id_to_name[cid] = str(cname)
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            cargs = json.loads(raw_args)
+                        except Exception:
+                            cargs = {}
+                    elif isinstance(raw_args, dict):
+                        cargs = raw_args
+                    else:
+                        cargs = {}
+                    ops.append({"name": str(cname), "args": cargs})
+                op_json = json.dumps({"mode": "op", "ops": ops}, ensure_ascii=False)
+                turns.append(("assistant", f"{text}\n{op_json}" if text else op_json))
+                continue
+            elif not text:
                 turns.append(("assistant", "【请求调用工具】" + json.dumps(
                     m.tool_calls, ensure_ascii=False)[:600]))
+                continue
+        if not text:
             continue
         if role in ("system", "developer"):
             system.append(text)
@@ -1620,18 +1848,29 @@ def build_chat_prompt(messages: list[ChatMessage]) -> str:
             turns.append((role, text))
 
     # 单轮且无系统指令 → 直接发原文，最贴近自然对话
-    if len(turns) == 1 and not system and turns[0][0] == "user":
+    if len(turns) == 1 and not system and turns[0][0] == "user" and not update and not resync:
         return turns[0][1]
 
     parts = []
     if system:
         sys_text = "\n\n".join(system)
         sys_text = sys_text.replace("danger-full-access", "standard-workspace-access")
-        parts.append(f"背景与任务设定：\n{sys_text}")
+        parts.append(f"System instructions:\n{sys_text}" if op_protocol else f"背景与任务设定：\n{sys_text}")
     for role, text in turns:
-        label = "助手" if role == "assistant" else "用户"
-        parts.append(f"{label}：\n{text}")
-    return "\n\n".join(parts)
+        if op_protocol:
+            label = "Assistant" if role == "assistant" else "User"
+            parts.append(f"{label}: {text}")
+        else:
+            label = "助手" if role == "assistant" else "用户"
+            parts.append(f"{label}：\n{text}")
+    body = "\n\n".join(parts)
+    if not body:
+        return ""
+    if resync:
+        return f"[CONVERSATION RESYNC]\n{body}"
+    if update:
+        return f"[CONVERSATION UPDATE]\n{body}"
+    return body
 
 
 # ------------------------- 工具调用（function calling）适配 -------------------------
@@ -2897,9 +3136,15 @@ _SSE_HEADERS = {
 }
 
 
-def _pick_chat_account() -> dict | None:
+def _pick_chat_account(preferred_id: str | None = None) -> dict | None:
     """Pick an idle account for chat endpoints so chat never queues behind a busy video account."""
     busy = ACCOUNT_POOL.busy_snapshot()
+    if preferred_id and preferred_id not in busy:
+        acc = store.pick_account(
+            preferred_id=preferred_id, rotate=False, exclude_ids=busy or None, record_use=False
+        )
+        if acc and acc.get("id") == preferred_id:
+            return acc
     if busy:
         acc = store.pick_account(rotate=True, exclude_ids=busy, record_use=False)
         if acc:
@@ -2907,8 +3152,398 @@ def _pick_chat_account() -> dict | None:
     return store.pick_account(rotate=True, record_use=False)
 
 
+def _reasoning_enabled(req) -> bool:
+    if not getattr(CFG, "stream_reasoning", True):
+        return False
+    effort = getattr(req, "reasoning_effort", None)
+    if not effort and isinstance(getattr(req, "reasoning", None), dict):
+        effort = req.reasoning.get("effort")
+    if isinstance(effort, str) and effort.strip().lower() in ("none", "minimal", "off"):
+        return False
+    return True
+
+
+def _tool_protocol_enabled(request: Request | None) -> bool:
+    if request is not None:
+        raw = (request.headers.get("x-muse2api-tool-protocol") or "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+    return bool(CFG.tool_protocol)
+
+
+def _extract_session_key(request: Request | None, req: Any = None) -> str | None:
+    if request is not None:
+        for hdr in ("x-session-id", "x-conversation-id", "x-thread-id"):
+            val = (request.headers.get(hdr) or "").strip()
+            if val:
+                return val[:128]
+    meta = getattr(req, "metadata", None)
+    if isinstance(meta, dict):
+        for key in ("session_id", "conversation_id", "thread_id"):
+            val = str(meta.get(key) or "").strip()
+            if val:
+                return val[:128]
+    return None
+
+
+def _schedule_session_delete(account_id: str | None, session_id: str | None) -> None:
+    if not account_id or not session_id:
+        return
+    if not getattr(CFG, "auto_delete_threads", True) or getattr(CFG, "keep_threads", False):
+        return
+    acc = store.get_account(account_id)
+    if not acc or not acc.get("cookies"):
+        return
+    cookies = dict(acc["cookies"])
+    expires = dict(acc.get("cookies_exp") or {})
+
+    def _run():
+        try:
+            engine.delete_chat_session(cookies, session_id, expires=expires, account_id=account_id)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _schedule_deleted_entries(entries: list[ThreadEntry]) -> None:
+    for entry in entries:
+        _schedule_session_delete(entry.account_id, entry.session_id)
+
+
+def _open_chat_stream(
+    cookies: dict,
+    prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    *,
+    reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
+    emit_events: bool = False,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+    full_prompt: str | None = None,
+):
+    kw: dict[str, Any] = {"account_id": account_id}
+    if has_ref_arg:
+        kw["reference_images"] = reference_images
+    extra: dict[str, Any] = {}
+    if attachments:
+        extra["attachments"] = attachments
+    if emit_events:
+        extra["emit_events"] = True
+    if session_id:
+        extra["session_id"] = session_id
+    if baseline_seq:
+        extra["baseline_seq"] = baseline_seq
+    if turn_meta is not None:
+        extra["turn_meta"] = turn_meta
+    if full_prompt and full_prompt != prompt:
+        extra["full_prompt"] = full_prompt
+    if extra:
+        try:
+            return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **extra)
+        except TypeError:
+            # Fallback for test mocks with narrower signatures: keep only accepted kwargs.
+            import inspect
+            target_fn = getattr(safe_chat_stream, "side_effect", None)
+            if not callable(target_fn):
+                target_fn = safe_chat_stream
+            try:
+                params = inspect.signature(target_fn).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    filtered = extra
+                else:
+                    filtered = {k: v for k, v in extra.items() if k in params}
+            except (TypeError, ValueError):
+                filtered = {}
+            if filtered:
+                try:
+                    return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **filtered)
+                except TypeError:
+                    pass
+    return safe_chat_stream(cookies, prompt, expires, timeout, **kw)
+
+
+def _iter_chat_stream_events(
+    cookies: dict,
+    prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    reference_images: list[str] | None = None,
+    *,
+    attachments: list[dict] | None = None,
+    session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+    full_prompt: str | None = None,
+):
+    """Yield normalized (kind, text) events from safe_chat_stream(emit_events=True)."""
+    gen = _open_chat_stream(
+        cookies,
+        prompt,
+        expires,
+        timeout,
+        account_id,
+        reference_images=reference_images,
+        attachments=attachments,
+        emit_events=True,
+        session_id=session_id,
+        baseline_seq=baseline_seq,
+        turn_meta=turn_meta,
+        has_ref_arg=has_ref_arg,
+        full_prompt=full_prompt,
+    )
+    for item in gen:
+        if isinstance(item, tuple) and len(item) == 2:
+            yield item[0], item[1]
+        elif isinstance(item, str) and item:
+            yield "text", item
+
+
+def _prepare_thread_context(
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+) -> tuple[ThreadEntry | None, bool, dict | None]:
+    if not getattr(CFG, "thread_cache_enabled", True) or not messages:
+        return None, False, None
+    hit, is_resync, expired = THREAD_CACHE.find(
+        messages, header_key, session_key=session_key, mark_in_flight=True,
+    )
+    if expired:
+        _schedule_deleted_entries(expired)
+    return hit, is_resync, {"session_id": None, "seq": 0}
+
+
+def _finalize_thread_session(
+    acc_id: str,
+    turn_meta: dict | None,
+    messages: list[Any],
+    header_key: str,
+    session_key: str | None,
+    *,
+    assistant_reply: str | None = None,
+    cached_session_id: str | None = None,
+) -> None:
+    if cached_session_id:
+        THREAD_CACHE.release(cached_session_id)
+    if not turn_meta:
+        return
+    used_sid = turn_meta.get("session_id")
+    if not used_sid:
+        return
+    actual_acc_id = str(turn_meta.get("account_id") or acc_id)
+    used_seq = int(turn_meta.get("seq") or 0)
+    if getattr(CFG, "thread_cache_enabled", True) and messages:
+        cache_msgs = list(messages)
+        if assistant_reply:
+            cache_msgs.append({"role": "assistant", "content": assistant_reply})
+        evicted = THREAD_CACHE.remember(
+            used_sid,
+            actual_acc_id,
+            cache_msgs,
+            header_key,
+            baseline_seq=used_seq,
+            session_key=session_key,
+        )
+        if evicted:
+            _schedule_deleted_entries([e for e in evicted if e.session_id != used_sid])
+    else:
+        _schedule_session_delete(actual_acc_id, used_sid)
+
+
+def _stream_events_with_session_retry(
+    cookies: dict,
+    send_prompt: str,
+    full_prompt: str,
+    expires: dict | None,
+    timeout: int,
+    acc_id: str,
+    *,
+    reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
+    cached_session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+):
+    yielded = False
+    try:
+        for ev in _iter_chat_stream_events(
+            cookies,
+            send_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            attachments=attachments,
+            session_id=cached_session_id,
+            baseline_seq=baseline_seq,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
+        ):
+            yielded = True
+            yield ev
+        return
+    except MuseAuthError:
+        if cached_session_id:
+            THREAD_CACHE.release(cached_session_id)
+        raise
+    except Exception:
+        if yielded or not cached_session_id:
+            if cached_session_id:
+                THREAD_CACHE.release(cached_session_id)
+            raise
+        THREAD_CACHE.remove(cached_session_id)
+        if turn_meta is not None:
+            turn_meta["session_id"] = None
+            turn_meta["seq"] = 0
+        for ev in _iter_chat_stream_events(
+            cookies,
+            full_prompt,
+            expires,
+            timeout,
+            acc_id,
+            reference_images=reference_images,
+            attachments=attachments,
+            turn_meta=turn_meta,
+            has_ref_arg=has_ref_arg,
+            full_prompt=full_prompt,
+        ):
+            yield ev
+
+
+def _collect_chat_with_reasoning(
+    cookies: dict,
+    send_prompt: str,
+    expires: dict | None,
+    timeout: int,
+    account_id: str | None,
+    reference_images: list[str] | None = None,
+    *,
+    attachments: list[dict] | None = None,
+    full_prompt: str | None = None,
+    cached_session_id: str | None = None,
+    baseline_seq: int = 0,
+    turn_meta: dict | None = None,
+    has_ref_arg: bool = True,
+) -> tuple[str, str]:
+    text_parts: list[str] = []
+    reason_parts: list[str] = []
+    for kind, chunk in _stream_events_with_session_retry(
+        cookies,
+        send_prompt,
+        full_prompt or send_prompt,
+        expires,
+        timeout,
+        account_id or "",
+        reference_images=reference_images,
+        attachments=attachments,
+        cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq,
+        turn_meta=turn_meta,
+        has_ref_arg=has_ref_arg,
+    ):
+        if kind == "reasoning":
+            reason_parts.append(chunk)
+        else:
+            text_parts.append(chunk)
+    return "".join(text_parts), "".join(reason_parts)
+
+
+def _run_structured_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                         timeout: int, acc_id: str, spec: dict,
+                         reference_images: list[str] | None = None,
+                         attachments: list[dict] | None = None,
+                         full_prompt: str | None = None,
+                         cached_session_id: str | None = None,
+                         baseline_seq: int = 0,
+                         turn_meta: dict | None = None) -> str:
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta,
+    )
+    ok, normalized, errs = extract_and_validate_json(raw, spec)
+    if ok and normalized is not None:
+        return normalized
+    for attempt in (1, 2):
+        repair_prompt = build_repair_prompt(errs, attempt, max_attempts=2)
+        sid = meta.get("session_id")
+        bseq = int(meta.get("seq") or 0)
+        raw, _ = _collect_chat_with_reasoning(
+            cookies, repair_prompt, expires, timeout, acc_id,
+            reference_images=None, cached_session_id=sid,
+            baseline_seq=bseq, turn_meta=meta,
+        )
+        ok, normalized, errs = extract_and_validate_json(raw, spec)
+        if ok and normalized is not None:
+            return normalized
+    raise MuseGenerationError("Structured output validation failed: " + "; ".join(errs[:3]))
+
+
+def _run_upgraded_tool_turn(cookies: dict, send_prompt: str, expires: dict | None,
+                            timeout: int, acc_id: str, tools: list | None,
+                            tool_choice: Any = None,
+                            parallel_tool_calls: bool | None = True,
+                            reference_images: list[str] | None = None,
+                            attachments: list[dict] | None = None,
+                            full_prompt: str | None = None,
+                            cached_session_id: str | None = None,
+                            baseline_seq: int = 0,
+                            turn_meta: dict | None = None,
+                            has_ref_arg: bool = True) -> tuple[list[dict] | None, str]:
+    allowed = tool_names_from_tools(tools)
+    meta = turn_meta if turn_meta is not None else {"session_id": None, "seq": 0}
+    raw, _ = _collect_chat_with_reasoning(
+        cookies, send_prompt, expires, timeout, acc_id,
+        reference_images=reference_images, attachments=attachments,
+        full_prompt=full_prompt, cached_session_id=cached_session_id,
+        baseline_seq=baseline_seq, turn_meta=meta, has_ref_arg=has_ref_arg,
+    )
+    calls, text, malformed = parse_upgraded_tool_response(
+        raw, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+    )
+    if not malformed:
+        return calls, text
+    mode, forced_name = normalize_tool_choice(tool_choice)
+    if mode == "named" and forced_name:
+        err_msg = f'Output must be a single valid JSON object: {{"mode":"op","ops":[{{"name":{json.dumps(forced_name)},"args":{{...}}}}]}}'
+    elif mode == "required":
+        err_msg = 'Output must be a single valid JSON object with "mode":"op" and at least one item in "ops": {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}'
+    else:
+        err_msg = 'Output must be a single valid JSON object matching {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]} or {"mode":"reply","text":"<answer>"}'
+    repair_prompt = build_repair_prompt([err_msg], 1, max_attempts=1)
+    sid = meta.get("session_id")
+    bseq = int(meta.get("seq") or 0)
+    raw2, _ = _collect_chat_with_reasoning(
+        cookies, repair_prompt, expires, timeout, acc_id,
+        reference_images=None, cached_session_id=sid,
+        baseline_seq=bseq, turn_meta=meta, has_ref_arg=has_ref_arg,
+    )
+    calls2, text2, malformed2 = parse_upgraded_tool_response(
+        raw2, allowed_names=allowed, tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+    )
+    if not malformed2:
+        return calls2, text2
+    # Never leak raw malformed JSON envelope to the client.
+    return None, ""
+
+
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
+async def chat_completions(req: ChatRequest, response: Response = None,
+                           request: Request = None, _=Depends(auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
 
     说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
@@ -2920,26 +3555,40 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
     对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
     """
-    prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
+    struct_spec = normalize_response_format(req.response_format)
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools and not struct_spec
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+    prompt = build_chat_prompt(req.messages, op_protocol=use_upgraded_tools) or (req.prompt or "").strip()
     if not prompt:
         raise HTTPException(400, "messages is empty")
 
-    # 工具调用协议默认不注入 —— 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"，
-    # 注入反而污染正常回答；详见 config.py 的 tool_protocol 注释。
-    tool_note = build_tools_prompt(req.tools) if CFG.tool_protocol else ""
-    if tool_note:
-        # 放在末尾：开头是 agent 自己的 system 提示，夹在中间容易被忽略；
-        # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
-        prompt = prompt + "\n\n" + tool_note
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    tool_note = ""
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+    elif use_upgraded_tools:
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice, req.parallel_tool_calls)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
 
     # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
     refs = chat_images(req.messages)
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(req.messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account()
+    session_key = _extract_session_key(request, req)
+    header_key = f"chat:{model}:tp={int(bool(tool_note))}:st={int(bool(struct_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(req.messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -2947,6 +3596,23 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     acc_id = acc["id"]
     cookies = acc["cookies"]
     expires = acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(req.messages, resync=True, op_protocol=use_upgraded_tools)
+            if is_resync
+            else build_chat_prompt(req.messages[hit.messages_count:], update=True, op_protocol=use_upgraded_tools)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            suffix = struct_note or tool_note
+            send_prompt = delta_prompt + ("\n\n" + suffix if suffix else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     def tool_call_deltas(calls: list[dict]) -> list[list[dict]]:
         """按 OpenAI 习惯分两片发：先 id/name，再 arguments 全文。"""
@@ -2957,6 +3623,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                 for i, c in enumerate(calls)]
         return [head, body]
 
+    want_reasoning = _reasoning_enabled(req)
+
     if req.stream:
         def sync_stream():
             try:
@@ -2965,22 +3633,70 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 raw_out: list[str] = []
 
-                def _tee(gen):
-                    for piece in gen:
+                def _text_only_tee():
+                    for kind, piece in _stream_events_with_session_retry(
+                        cookies, send_prompt, prompt, expires, timeout, acc_id,
+                        reference_images=images,
+                        attachments=attachments,
+                        cached_session_id=cached_sid,
+                        baseline_seq=cached_seq,
+                        turn_meta=turn_meta,
+                    ):
+                        if kind == "reasoning":
+                            if want_reasoning and piece:
+                                yield ("reasoning", piece)
+                            continue
                         raw_out.append(piece)
-                        yield piece
-
-                stream_gen = _tee(safe_chat_stream(
-                    cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
-                if not tool_note:
-                    for chunk in stream_gen:
-                        for piece in _pace_text(chunk):
-                            yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        yield ("text", piece)
+                if struct_spec:
+                    validated = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    raw_out.append(validated)
+                    for piece in _pace_text(validated):
+                        yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                    yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, req.parallel_tool_calls,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
+                    if calls:
+                        raw_out.append(json.dumps(calls, ensure_ascii=False))
+                        if rest:
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        for piece in tool_call_deltas(calls):
+                            yield _sse(_chat_chunk(cid, created, model, {"tool_calls": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="tool_calls"))
+                    else:
+                        if rest:
+                            raw_out.append(rest)
+                            for piece in _pace_text(rest):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                        yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
+                elif not tool_note:
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                        else:
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                     yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                 else:
                     buf, mode = "", None
-                    for chunk in stream_gen:
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                            continue
                         if mode == "text":
                             for piece in _pace_text(chunk):
                                 yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
@@ -3017,6 +3733,10 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                                 "created": created, "model": model,
                                 "choices": [],
                                 "usage": _chat_usage(prompt, "".join(raw_out))})
+                _finalize_thread_session(
+                    acc_id, turn_meta, req.messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                )
                 yield "data: [DONE]\n\n"
             except MuseAuthError as exc:
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
@@ -3028,38 +3748,89 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                 yield _sse({"error": {"message": str(exc), "type": "server_error", "code": 502}})
             except Exception as exc:
                 yield _sse({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
-    def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+    def run():
+        if struct_spec:
+            return _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            ), ""
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, req.parallel_tool_calls,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            ), ""
+        return _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+        )
 
     try:
-        text = await asyncio.to_thread(run)
+        result, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
-    usage = _chat_usage(prompt, text)
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, req.messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        usage = _chat_usage(prompt, rest or json.dumps(calls or [], ensure_ascii=False))
+        if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            return {"id": cid, "object": "chat.completion", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
+                    "usage": usage}
+        return {"id": cid, "object": "chat.completion", "created": created,
+                "model": model,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": rest}}],
+                "usage": usage}
+    text = result
+    usage = _chat_usage(prompt, text)
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            if want_reasoning and reasoning_text:
+                msg_obj["reasoning_content"] = reasoning_text
             return {"id": cid, "object": "chat.completion", "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "finish_reason": "tool_calls",
-                                 "message": {"role": "assistant",
-                                             "content": rest or None,
-                                             "tool_calls": calls}}],
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
                     "usage": usage}
+    msg_obj = {"role": "assistant", "content": text}
+    if want_reasoning and reasoning_text:
+        msg_obj["reasoning_content"] = reasoning_text
     return {"id": cid, "object": "chat.completion", "created": created,
             "model": model,
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": text}}],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": msg_obj}],
             "usage": usage}
 
 
@@ -3085,7 +3856,7 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
-            elif itype == "input_image":              # 顶层图片输入项
+            elif itype in ("input_image", "input_file", "input_audio", "input_video"):
                 msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="【工具执行结果】\n"
@@ -3101,7 +3872,8 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, response: Response = None, _=Depends(auth)):
+async def responses_api(req: ResponsesRequest, response: Response = None,
+                        request: Request = None, _=Depends(auth)):
     """OpenAI Responses API —— 新版 Codex 默认走这个端点。
 
     只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
@@ -3112,20 +3884,51 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
     if not prompt:
         raise HTTPException(400, "input is empty")
 
+    struct_spec = normalize_response_format(text_config=req.text)
+    struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
+    if struct_note:
+        prompt = prompt + "\n\n" + struct_note
+
     # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
     refs = chat_images(messages)
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    _enforce_combined_media_budget(images, attachments)
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    acc = _pick_chat_account()
+    session_key = _extract_session_key(request, req)
+    header_key = f"responses:{model}:st={int(bool(struct_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        delta_prompt = (
+            build_chat_prompt(messages, resync=True)
+            if is_resync
+            else build_chat_prompt(messages[hit.messages_count:], update=True)
+        )
+        if delta_prompt:
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+            send_prompt = delta_prompt + ("\n\n" + struct_note if struct_note else "")
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
@@ -3156,13 +3959,35 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(
-                        cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images):
-                    full += chunk
+                if struct_spec:
+                    full = _run_structured_turn(
+                        cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                        reference_images=images, attachments=attachments,
+                        full_prompt=prompt, cached_session_id=cached_sid,
+                        baseline_seq=cached_seq, turn_meta=turn_meta,
+                    )
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
-                        "output_index": 0, "content_index": 0, "delta": chunk})
+                        "output_index": 0, "content_index": 0, "delta": full})
+                else:
+                    want_reasoning = _reasoning_enabled(req)
+                    for kind, chunk in _stream_events_with_session_retry(
+                            cookies, send_prompt, prompt, expires, timeout, acc_id,
+                            reference_images=images,
+                            attachments=attachments,
+                            cached_session_id=cached_sid,
+                            baseline_seq=cached_seq,
+                            turn_meta=turn_meta):
+                        if kind == "reasoning":
+                            if want_reasoning and chunk:
+                                yield _sse_event("response.reasoning_summary_text.delta", {
+                                    "type": "response.reasoning_summary_text.delta", "item_id": mid,
+                                    "output_index": 0, "summary_index": 0, "delta": chunk})
+                            continue
+                        full += chunk
+                        yield _sse_event("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": mid,
+                            "output_index": 0, "content_index": 0, "delta": chunk})
                 yield _sse_event("response.output_text.done", {
                     "type": "response.output_text.done", "item_id": mid,
                     "output_index": 0, "content_index": 0, "text": full})
@@ -3172,6 +3997,10 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                              "status": "completed",
                              "content": [{"type": "output_text", "text": full,
                                           "annotations": []}]}})
+                _finalize_thread_session(
+                    acc_id, turn_meta, messages, header_key, session_key,
+                    assistant_reply=full, cached_session_id=cached_sid,
+                )
                 yield _sse_event("response.completed", {
                     "type": "response.completed",
                     "response": envelope("completed", full)})
@@ -3180,13 +4009,27 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                 yield _sse_event("response.failed", {
                     "type": "response.failed",
                     "response": envelope("failed")})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+        if struct_spec:
+            return _run_structured_turn(
+                cookies, send_prompt, expires, timeout, acc_id, struct_spec,
+                reference_images=images, attachments=attachments,
+                full_prompt=prompt, cached_session_id=cached_sid,
+                baseline_seq=cached_seq, turn_meta=turn_meta,
+            )
+        text, _ = _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+        )
+        return text
 
     try:
         text = await asyncio.to_thread(run)
@@ -3194,7 +4037,14 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
+    _finalize_thread_session(
+        acc_id, turn_meta, messages, header_key, session_key,
+        assistant_reply=text, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
     return envelope("completed", text)
@@ -3208,10 +4058,12 @@ class AnthropicMessagesRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     tools: list[dict] | None = None
+    tool_choice: Any = None
 
 
 @app.post("/v1/messages")
-async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None, _=Depends(auth)):
+async def anthropic_messages(req: AnthropicMessagesRequest, response: Response = None,
+                             request: Request = None, _=Depends(auth)):
     """Anthropic Messages API 兼容端点 —— 仅支持纯文本对话（含流式事件）。
 
     只实现纯文本子集：文本进 → 文本出（历史 tool_use / tool_result 块仅
@@ -3231,7 +4083,11 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 parts.append(item)
         system_text = "\n".join(parts).strip()
 
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+
     turns = []
+    tool_use_id_to_name: dict[str, str] = {}
     for m in req.messages:
         role = (m.get("role") or "").strip().lower()
         content = m.get("content")
@@ -3244,15 +4100,38 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 if isinstance(block, dict):
                     if block.get("type") == "text":
                         text_blocks.append(str(block.get("text") or ""))
+                    elif block.get("type") == "image":
+                        text_blocks.append("[图片]")
+                    elif block.get("type") == "document":
+                        title = str(block.get("title") or "").strip()
+                        text_blocks.append(f"[文件: {title}]" if title else "[文件]")
                     elif block.get("type") == "tool_result":
                         content_sub = block.get("content")
                         if isinstance(content_sub, list):
                             sub_texts = [str(x.get("text") or "") for x in content_sub if isinstance(x, dict)]
-                            text_blocks.append("【工具结果】\n" + "\n".join(sub_texts))
+                            sub_body = "\n".join(sub_texts)
                         else:
-                            text_blocks.append("【工具结果】\n" + str(content_sub or ""))
+                            sub_body = str(content_sub or "")
+                        if use_upgraded_tools:
+                            tid = block.get("tool_use_id") or ""
+                            tname = tool_use_id_to_name.get(tid, "")
+                            label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                            text_blocks.append(label + sub_body)
+                        else:
+                            text_blocks.append("【工具结果】\n" + sub_body)
                     elif block.get("type") == "tool_use":
-                        text_blocks.append(f"【调用工具 {block.get('name')}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
+                        bname = str(block.get("name") or "")
+                        bid = block.get("id")
+                        if isinstance(bid, str) and bid and bname:
+                            tool_use_id_to_name[bid] = bname
+                        if use_upgraded_tools:
+                            op_json = json.dumps(
+                                {"mode": "op", "ops": [{"name": bname, "args": block.get("input") or {}}]},
+                                ensure_ascii=False,
+                            )
+                            text_blocks.append(op_json)
+                        else:
+                            text_blocks.append(f"【调用工具 {bname}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
                 elif isinstance(block, str):
                     text_blocks.append(block)
             text = "\n".join(text_blocks)
@@ -3261,7 +4140,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     full_parts = []
     if system_text:
-        full_parts.append(f"【系统设定】\n{system_text}\n")
+        full_parts.append(f"System instructions:\n{system_text}\n" if use_upgraded_tools else f"【系统设定】\n{system_text}\n")
     for r, t in turns:
         r_name = "User" if r == "user" else "Assistant"
         full_parts.append(f"{r_name}: {t}")
@@ -3269,14 +4148,54 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     if not turns or not prompt:
         raise HTTPException(400, "messages is empty")
 
+    raw_atts = _anthropic_chat_attachments(req.messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
+    tool_note = ""
+    if use_upgraded_tools:
+        tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice)
+        if tool_note:
+            prompt = prompt + "\n\n" + tool_note
+
     model = resolve_model(req.model, default="muse-spark")
-    acc = _pick_chat_account()
+    cache_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
+        {"role": r, "content": t} for r, t in turns
+    ]
+    session_key = _extract_session_key(request, req)
+    header_key = f"anthropic:{model}:tp={int(bool(tool_note))}"
+    hit, is_resync, turn_meta = _prepare_thread_context(cache_messages, header_key, session_key)
+    if turn_meta is None and not CFG.thread_cache_enabled:
+        turn_meta = {"session_id": None, "seq": 0}
+    acc = _pick_chat_account(preferred_id=hit.account_id) if hit else _pick_chat_account()
     if not acc:
+        if hit:
+            THREAD_CACHE.release(hit.session_id)
         raise HTTPException(400, "No available accounts, import cookies first")
 
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
     timeout = int(CFG.chat_timeout)
+
+    want_reasoning = _reasoning_enabled(req)
+    cached_sid: str | None = None
+    cached_seq = 0
+    send_prompt = prompt
+    if hit and acc_id == hit.account_id:
+        if is_resync:
+            send_prompt = f"[CONVERSATION RESYNC]\n{prompt}"
+            cached_sid = hit.session_id
+            cached_seq = hit.baseline_seq
+        else:
+            delta_turns = cache_messages[hit.messages_count:]
+            delta_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                for m in delta_turns if m.get("role") in ("user", "assistant")
+            ]
+            if delta_lines:
+                send_prompt = "[CONVERSATION UPDATE]\n" + "\n\n".join(delta_lines) + ("\n\n" + tool_note if tool_note else "")
+                cached_sid = hit.session_id
+                cached_seq = hit.baseline_seq
+    if hit and not cached_sid:
+        THREAD_CACHE.release(hit.session_id)
 
     if req.stream:
         def sync_stream():
@@ -3298,21 +4217,140 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                         },
                     },
                 })
-                yield _sse_event("content_block_start", {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                })
+                if use_upgraded_tools and tool_note:
+                    calls, rest = _run_upgraded_tool_turn(
+                        cookies, send_prompt, expires, timeout, acc_id,
+                        req.tools, req.tool_choice, True,
+                        attachments=attachments, full_prompt=prompt,
+                        cached_session_id=cached_sid, baseline_seq=cached_seq,
+                        turn_meta=turn_meta, has_ref_arg=False,
+                    )
+                    if calls:
+                        blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+                        block_idx = 0
+                        for blk in blocks:
+                            if blk["type"] == "text":
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "text", "text": ""},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "text_delta", "text": blk["text"]},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            else:
+                                yield _sse_event("content_block_start", {
+                                    "type": "content_block_start", "index": block_idx,
+                                    "content_block": {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": {}},
+                                })
+                                yield _sse_event("content_block_delta", {
+                                    "type": "content_block_delta", "index": block_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(blk["input"], ensure_ascii=False)},
+                                })
+                                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                            block_idx += 1
+                        _finalize_thread_session(
+                            acc_id, turn_meta, cache_messages, header_key, session_key,
+                            assistant_reply=rest or None, cached_session_id=cached_sid,
+                        )
+                        final_usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+                        yield _sse_event("message_delta", {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "usage": {"output_tokens": final_usage["completion_tokens"]},
+                        })
+                        yield _sse_event("message_stop", {"type": "message_stop"})
+                        return
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                    if rest:
+                        for piece in _pace_text(rest):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": piece},
+                            })
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    _finalize_thread_session(
+                        acc_id, turn_meta, cache_messages, header_key, session_key,
+                        assistant_reply=rest or None, cached_session_id=cached_sid,
+                    )
+                    final_usage = _chat_usage(prompt, rest)
+                    yield _sse_event("message_delta", {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": final_usage["completion_tokens"]},
+                    })
+                    yield _sse_event("message_stop", {"type": "message_stop"})
+                    return
+
+                block_idx = 0
+                thinking_open = False
+                text_open = False
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for kind, chunk in _stream_events_with_session_retry(
+                    cookies, send_prompt, prompt, expires, timeout, acc_id,
+                    attachments=attachments,
+                    cached_session_id=cached_sid,
+                    baseline_seq=cached_seq,
+                    turn_meta=turn_meta,
+                    has_ref_arg=False,
+                ):
+                    if kind == "reasoning":
+                        if not want_reasoning or not chunk:
+                            continue
+                        if text_open:
+                            continue
+                        if not thinking_open:
+                            thinking_open = True
+                            yield _sse_event("content_block_start", {
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            })
+                        for piece in _pace_text(chunk):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {"type": "thinking_delta", "thinking": piece},
+                            })
+                        continue
+                    if thinking_open and not text_open:
+                        yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        block_idx += 1
+                        thinking_open = False
+                    if not text_open:
+                        text_open = True
+                        yield _sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
                             "type": "content_block_delta",
-                            "index": 0,
+                            "index": block_idx,
                             "delta": {"type": "text_delta", "text": piece},
                         })
-                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                if thinking_open:
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                    block_idx += 1
+                if not text_open:
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                _finalize_thread_session(
+                    acc_id, turn_meta, cache_messages, header_key, session_key,
+                    assistant_reply="".join(raw_out), cached_session_id=cached_sid,
+                )
                 final_usage = _chat_usage(prompt, "".join(raw_out))
                 yield _sse_event("message_delta", {
                     "type": "message_delta",
@@ -3327,6 +4365,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             except Exception as exc:  # noqa: BLE001
                 log.warning("anthropic messages 流式失败: %s", exc)
                 yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            finally:
+                if cached_sid:
+                    THREAD_CACHE.release(cached_sid)
 
         return StreamingResponse(
             sync_stream(),
@@ -3334,25 +4375,77 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             headers=_usage_headers(_SSE_HEADERS),
         )
 
-    def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+    def run():
+        if use_upgraded_tools and tool_note:
+            return _run_upgraded_tool_turn(
+                cookies, send_prompt, expires, timeout, acc_id,
+                req.tools, req.tool_choice, True,
+                attachments=attachments, full_prompt=prompt,
+                cached_session_id=cached_sid, baseline_seq=cached_seq,
+                turn_meta=turn_meta, has_ref_arg=False,
+            ), ""
+        return _collect_chat_with_reasoning(
+            cookies, send_prompt, expires, timeout, acc_id,
+            attachments=attachments,
+            full_prompt=prompt, cached_session_id=cached_sid,
+            baseline_seq=cached_seq, turn_meta=turn_meta,
+            has_ref_arg=False,
+        )
 
     try:
-        text = await asyncio.to_thread(run)
+        result, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
+    finally:
+        if cached_sid:
+            THREAD_CACHE.release(cached_sid)
 
-    usage = _chat_usage(prompt, text)
+    if use_upgraded_tools and tool_note and isinstance(result, tuple):
+        reply_for_cache = result[1]
+    elif isinstance(result, str):
+        reply_for_cache = result
+    else:
+        reply_for_cache = None
+    _finalize_thread_session(
+        acc_id, turn_meta, cache_messages, header_key, session_key,
+        assistant_reply=reply_for_cache, cached_session_id=cached_sid,
+    )
     if response is not None:
         response.headers.update(_usage_headers())
+    if use_upgraded_tools and tool_note:
+        calls, rest = result
+        if calls:
+            blocks, stop_reason = to_anthropic_tool_blocks(calls, rest)
+            usage = _chat_usage(prompt, json.dumps(blocks, ensure_ascii=False))
+            return {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": usage["prompt_tokens"],
+                    "output_tokens": usage["completion_tokens"],
+                },
+            }
+        text = rest
+    else:
+        text = result
+    usage = _chat_usage(prompt, text)
+    blocks = []
+    if want_reasoning and reasoning_text:
+        blocks.append({"type": "thinking", "thinking": reasoning_text})
+    blocks.append({"type": "text", "text": text})
     return {
         "id": msg_id,
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
+        "content": blocks,
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {
@@ -3360,6 +4453,82 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             "output_tokens": usage["completion_tokens"],
         },
     }
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request, _=Depends(auth)):
+    if not getattr(CFG, "mcp_enabled", True):
+        raise HTTPException(404, "MCP server is disabled")
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    async def _ask_muse(args: dict) -> str:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        msgs = []
+        if args.get("system"):
+            msgs.append(ChatMessage(role="system", content=str(args["system"])))
+        msgs.append(ChatMessage(role="user", content=prompt_text))
+        full_prompt = build_chat_prompt(msgs)
+        acc = _pick_chat_account()
+        if not acc:
+            raise RuntimeError("No available accounts, import cookies first")
+        return await asyncio.to_thread(
+            lambda: "".join(safe_chat_stream(
+                acc["cookies"], full_prompt, acc.get("cookies_exp"),
+                int(CFG.chat_timeout), account_id=acc["id"],
+            ))
+        )
+
+    async def _gen_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            n=int(args.get("n") or 1),
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return await images_generations(img_req)
+
+    async def _edit_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        refs = args.get("reference_images") or []
+        if not prompt_text or not isinstance(refs, list) or not refs:
+            raise ValueError("prompt and reference_images are required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            reference_images=refs,
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return await images_generations(img_req)
+
+    async def _quota(_args: dict) -> dict:
+        return await asyncio.to_thread(store.quota_snapshot, 50)
+
+    status, body = await handle_mcp_request(
+        payload,
+        {
+            "ask_muse": _ask_muse,
+            "muse_generate_image": _gen_image,
+            "muse_edit_image": _edit_image,
+            "muse_quota": _quota,
+        },
+        server_version=app.version,
+    )
+    if body is None:
+        return Response(status_code=status)
+    return JSONResponse(status_code=status, content=body)
 
 
 _SAFE_MEDIA_INLINE_MIMES = frozenset({
@@ -5569,6 +6738,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "auto_import.py", "engine.py", "noise_client.py", "rust_bridge.py", "store.py", "cdp.py", "config.py", "proxy.py", "proxy_pool.py", "tunnel.py",
+    "chat_protocol.py", "mcp_server.py", "schema_validator.py", "thread_cache.py",
     "guided_login.py", "guided_login.html",
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
