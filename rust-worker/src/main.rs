@@ -78,6 +78,11 @@ struct RefInput {
     data_base64: String,
     #[serde(default)]
     ext: String,
+    #[serde(default)]
+    filename: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +212,13 @@ async fn prepare_items(
         h.update(&raw);
         hashes.insert(format!("{:x}", h.finalize()));
         let ext = if r.ext.is_empty() { ".bin" } else { &r.ext };
-        let fname = format!("reference_{}{}", i + 1, ext);
+        let fname = r
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("reference_{}{}", i + 1, ext));
         if r.mime.starts_with("image/") && raw.len() <= INLINE_IMAGE_MAX {
             items.push(json!({
                 "type": "image",

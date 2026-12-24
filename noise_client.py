@@ -1221,17 +1221,49 @@ class NoiseClient:
             else:
                 self.close()
 
-    def _prepare_items(self, prompt: str, refs: list[str]) -> tuple[list[dict], set[str], list[str]]:
+    def _prepare_items(self, prompt: str, refs: list[str],
+                       attachments: list[dict] | None = None) -> tuple[list[dict], set[str], list[str]]:
         from engine import (
+            CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
             MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, REFERENCE_MIME_EXT,
             MuseGenerationError, _MIB,
         )
-        if len(refs) > MAX_REFERENCE_IMAGES:
+        atts = list(attachments or ())
+        if atts:
+            if len(refs) + len(atts) > MAX_CHAT_ATTACHMENTS:
+                raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} chat attachments allowed")
+        elif len(refs) > MAX_REFERENCE_IMAGES:
             raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
         items: list[dict] = []
         upload_hashes: set[str] = set()
         uploaded_paths: list[str] = []
         total_bytes = 0
+        max_total = MAX_CHAT_ATTACHMENT_TOTAL_BYTES if atts else MAX_REFERENCE_TOTAL_BYTES
+
+        def _append_file(raw: bytes, b64: str, mime: str, fname: str, ext: str, idx: int, prefix: str):
+            nonlocal total_bytes
+            total_bytes += len(raw)
+            if total_bytes > max_total:
+                raise MuseGenerationError(f"Total attachment size exceeds {max_total // _MIB} MiB limit")
+            upload_hashes.add(hashlib.sha256(raw).hexdigest())
+            if mime.startswith("image/") and len(raw) <= _INLINE_IMAGE_MAX_BYTES:
+                items.append({
+                    "type": "image",
+                    "mime_type": mime,
+                    "data_base64": b64,
+                    "filename": fname,
+                })
+            else:
+                rel_path = f"user/files/{prefix}_{uuid.uuid4().hex[:12]}_{idx}{ext}"
+                self.upload_file_chunked(rel_path, raw)
+                uploaded_paths.append(rel_path)
+                items.append({
+                    "type": "file_ref",
+                    "mime_type": mime,
+                    "path": rel_path,
+                    "filename": fname,
+                })
+
         for idx, val in enumerate(refs, 1):
             if not val:
                 continue
@@ -1242,29 +1274,22 @@ class NoiseClient:
                 raw = base64.b64decode(b64, validate=True)
             except (binascii.Error, ValueError):
                 raise MuseGenerationError(f"Invalid encoding for reference file #{idx}") from None
-            total_bytes += len(raw)
-            if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
-                raise MuseGenerationError(f"Total reference size exceeds {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB limit")
-            upload_hashes.add(hashlib.sha256(raw).hexdigest())
             ext = REFERENCE_MIME_EXT.get(mime, ".bin")
-            fname = f"reference_{idx}{ext}"
-            if mime.startswith("image/") and len(raw) <= _INLINE_IMAGE_MAX_BYTES:
-                items.append({
-                    "type": "image",
-                    "mime_type": mime,
-                    "data_base64": b64,
-                    "filename": fname,
-                })
-            else:
-                rel_path = f"user/files/ref_{uuid.uuid4().hex[:12]}_{idx}{ext}"
-                self.upload_file_chunked(rel_path, raw)
-                uploaded_paths.append(rel_path)
-                items.append({
-                    "type": "file_ref",
-                    "mime_type": mime,
-                    "path": rel_path,
-                    "filename": fname,
-                })
+            _append_file(raw, b64, mime, f"reference_{idx}{ext}", ext, idx, "ref")
+
+        for idx, att in enumerate(atts, 1):
+            norm = att if (isinstance(att, dict) and att.get("data_url") and att.get("mime")) else self.engine.normalize_chat_attachment(att)
+            data_url = str(norm["data_url"])
+            _, _, b64 = data_url.partition(",")
+            mime = str(norm["mime"])
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise MuseGenerationError(f"Invalid encoding for chat attachment #{idx}") from None
+            ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
+            fname = str(norm.get("filename") or f"attachment_{idx}{ext}")
+            _append_file(raw, b64, mime, fname, ext, idx, "chat")
+
         if prompt:
             items.append({"type": "text", "text": prompt})
         return items, upload_hashes, uploaded_paths
@@ -1867,10 +1892,12 @@ class NoiseClient:
                     stop_event=None, reference_images: list[str] | None = None,
                     emit_events: bool = False,
                     session_id: str | None = None, baseline_seq: int = 0,
-                    turn_meta: dict | None = None):
+                    turn_meta: dict | None = None,
+                    attachments: list[dict] | None = None):
         from engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
+        atts_list = list(attachments or ())
 
         # Fast-path: delegate real-time chat stream to Rust tokio Noise worker when running.
         try:
@@ -1887,6 +1914,8 @@ class NoiseClient:
                     rust_kwargs["baseline_seq"] = baseline_seq
                 if turn_meta is not None:
                     rust_kwargs["turn_meta"] = turn_meta
+                if atts_list:
+                    rust_kwargs["attachments"] = atts_list
                 try:
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
@@ -1922,7 +1951,9 @@ class NoiseClient:
         sub_sid: int | None = None
         can_reuse = False
         try:
-            items, _, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
+            items, _, uploaded_paths = self._prepare_items(
+                prompt, list(reference_images or ()), attachments=atts_list or None
+            )
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
             if turn_meta is not None:
                 turn_meta["session_id"] = session_id

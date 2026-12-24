@@ -65,6 +65,17 @@ REFERENCE_MIME_EXT = {
     "application/pdf": ".pdf", "application/msword": ".doc",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
 }
+CHAT_ATTACHMENT_MIME_EXT = {
+    **REFERENCE_MIME_EXT,
+    "audio/webm": ".webm",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/json": ".json",
+}
+MAX_CHAT_ATTACHMENTS = 16
+MAX_CHAT_ATTACHMENT_BYTES = 100 * _MIB
+MAX_CHAT_ATTACHMENT_TOTAL_BYTES = 100 * _MIB
 _MIME_ALIASES = {
     "image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg",
     "video/x-m4v": "video/mp4", "video/mov": "video/quicktime",
@@ -72,6 +83,7 @@ _MIME_ALIASES = {
     "audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/vnd.wave": "audio/wav",
     "audio/x-m4a": "audio/mp4", "audio/m4a": "audio/mp4", "audio/x-flac": "audio/flac",
     "audio/x-aac": "audio/aac", "audio/aacp": "audio/aac",
+    "text/x-markdown": "text/markdown", "application/x-pdf": "application/pdf",
 }
 # 这些声明类型不可信，按文件头识别
 _GENERIC_MIMES = {"", "application/octet-stream", "binary/octet-stream",
@@ -3028,14 +3040,16 @@ class MuseEngine:
                     stop_event=None, reference_images: list[str] | None = None,
                     emit_events: bool = False,
                     session_id: str | None = None, baseline_seq: int = 0,
-                    turn_meta: dict | None = None):
+                    turn_meta: dict | None = None,
+                    attachments: list[dict] | None = None):
         """发一条消息，流式 yield 增量文本。
 
-        reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
+        reference_images / attachments 非空时先把附件传进输入框（复用生图的参考素材管线），
         回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         refs = list(reference_images or [])
+        atts = list(attachments or [])
         mode = (getattr(self.cfg, "transport", "auto") or "auto").strip().lower()
         if mode == "noise" and not NOISE_AVAILABLE:
             raise MuseGenerationError("Noise mode requires OpenSSL X25519/AES-GCM support")
@@ -3055,6 +3069,8 @@ class MuseEngine:
                     extra["baseline_seq"] = baseline_seq
                 if turn_meta is not None:
                     extra["turn_meta"] = turn_meta
+                if atts:
+                    extra["attachments"] = atts
                 for chunk in client.chat_stream(
                     prompt, timeout=timeout, stop_event=stop_event,
                     reference_images=refs, **extra,
@@ -3075,7 +3091,8 @@ class MuseEngine:
             self.start()
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
-        upload = self._attach_images(refs) if refs else None
+        browser_refs = list(refs) + [a["data_url"] for a in atts if isinstance(a, dict) and a.get("data_url")]
+        upload = self._attach_images(browser_refs) if browser_refs else None
         try:
             for chunk in self._chat_stream_turn(prompt, timeout, stop_event):
                 yield ("text", chunk) if emit_events else chunk
@@ -3410,6 +3427,100 @@ class MuseEngine:
                 raise MuseGenerationError(
                     f"Failed to read local reference image: {type(exc).__name__}") from exc
         raise MuseGenerationError("Reference image must be a URL, Data URL, local file, or valid Base64")
+
+    def normalize_chat_attachment(self, item: str | dict) -> dict:
+        """Normalize a multimodal chat attachment (image/PDF/document/audio/video) with SSRF/size checks."""
+        if isinstance(item, dict):
+            src = str(item.get("source") or item.get("url") or item.get("data_url") or "").strip()
+            hint_name = str(item.get("filename") or "").strip()
+            hint_mime = str(item.get("mime") or item.get("mime_type") or "").strip()
+        else:
+            src = str(item or "").strip()
+            hint_name = ""
+            hint_mime = ""
+        if not src:
+            raise MuseGenerationError("Empty chat attachment")
+
+        def _safe_name(raw_name: str, mime: str) -> str:
+            ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
+            base = os.path.basename(raw_name or "") or f"attachment{ext}"
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or f"attachment{ext}"
+            if "." not in cleaned:
+                cleaned = f"{cleaned}{ext}"
+            return cleaned[:80]
+
+        def _checked(data: bytes, mime: str, name: str = "") -> dict:
+            m = (mime or hint_mime or "").split(";", 1)[0].strip().lower()
+            m = _MIME_ALIASES.get(m, m)
+            if not m or m in _GENERIC_MIMES:
+                guessed = mimetypes.guess_type(name or hint_name)[0] or ""
+                m = _sniff_mime(data) or _MIME_ALIASES.get(guessed.lower(), guessed.lower()) or ""
+            if m not in CHAT_ATTACHMENT_MIME_EXT:
+                raise MuseGenerationError(f"Unsupported chat attachment type ({m or 'unknown'})")
+            if len(data) > MAX_CHAT_ATTACHMENT_BYTES:
+                raise MuseGenerationError(
+                    f"Chat attachment exceeds {MAX_CHAT_ATTACHMENT_BYTES // _MIB} MiB limit")
+            b64 = base64.b64encode(data).decode("ascii")
+            return {
+                "data_url": f"data:{m};base64,{b64}",
+                "mime": m,
+                "filename": _safe_name(name or hint_name, m),
+                "kind": reference_kind(m),
+                "size": len(data),
+            }
+
+        if src.startswith("data:"):
+            head, sep, payload = src.partition(",")
+            if not sep:
+                raise MuseGenerationError("Invalid attachment Data URL format")
+            mime = head[5:].split(";", 1)[0]
+            try:
+                data = (base64.b64decode(payload.strip(), validate=True)
+                        if ";base64" in head.lower()
+                        else urllib.parse.unquote_to_bytes(payload))
+            except (binascii.Error, ValueError) as exc:
+                raise MuseGenerationError("Invalid attachment Data URL encoding") from exc
+            return _checked(data, mime, hint_name)
+
+        if src.startswith(("http://", "https://")):
+            try:
+                req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                response = (urllib.request.urlopen(req, timeout=20)
+                            if self.cfg.ref_image_private_fetch
+                            else _open_public_ref_image(src))
+                with response as resp:
+                    declared = resp.headers.get("Content-Type")
+                    mime = resp.headers.get_content_type() if declared else ""
+                    data = resp.read(MAX_CHAT_ATTACHMENT_BYTES + 1)
+                return _checked(data, mime, hint_name or urllib.parse.urlsplit(src).path)
+            except (RefImageSafetyError, MuseGenerationError):
+                raise
+            except Exception as exc:
+                raise MuseGenerationError(
+                    f"Failed to download remote chat attachment: {type(exc).__name__}") from exc
+
+        try:
+            return _checked(base64.b64decode(src, validate=True), hint_mime, hint_name)
+        except (binascii.Error, ValueError):
+            pass
+
+        if not self.cfg.ref_image_local_files:
+            raise RefImageSafetyError(
+                "Local attachment path rejected; set MUSE2API_REF_IMAGE_LOCAL_FILES=1 to allow server files")
+        if os.path.isfile(src):
+            try:
+                if os.path.getsize(src) > MAX_CHAT_ATTACHMENT_BYTES:
+                    raise MuseGenerationError(
+                        f"Chat attachment exceeds {MAX_CHAT_ATTACHMENT_BYTES // _MIB} MiB limit")
+                with open(src, "rb") as f:
+                    return _checked(f.read(MAX_CHAT_ATTACHMENT_BYTES + 1),
+                                    mimetypes.guess_type(src)[0] or "", hint_name or src)
+            except MuseGenerationError:
+                raise
+            except Exception as exc:
+                raise MuseGenerationError(
+                    f"Failed to read local chat attachment: {type(exc).__name__}") from exc
+        raise MuseGenerationError("Chat attachment must be a URL, Data URL, local file, or valid Base64")
 
     def _clear_attachments(self):
         """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""

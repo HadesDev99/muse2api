@@ -60,7 +60,9 @@ from config import CFG
 from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
 from thread_cache import ThreadCache, ThreadEntry
-from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
+from engine import (CHAT_ATTACHMENT_MIME_EXT, ESSENTIAL_COOKIES,
+                    MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_BYTES,
+                    MAX_CHAT_ATTACHMENT_TOTAL_BYTES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
@@ -1037,6 +1039,7 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      reference_images: list[str] | None = None,
+                     attachments: list[dict] | None = None,
                      emit_events: bool = False,
                      session_id: str | None = None,
                      baseline_seq: int = 0,
@@ -1119,13 +1122,13 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
                     if getattr(CFG, "transport", "auto") == "browser":
                         engine.start()
-                    if getattr(CFG, "transport", "auto") == "browser":
-                        engine.start()
                     chat_kw: dict[str, Any] = {
                         "account_id": cur_id,
                         "stop_event": stop_event,
                         "reference_images": reference_images,
                     }
+                    if attachments:
+                        chat_kw["attachments"] = attachments
                     if emit_events:
                         chat_kw["emit_events"] = True
                     if cur_session_id:
@@ -1580,10 +1583,124 @@ def _content_text(content) -> str:
                     parts.append(str(item.get("text") or ""))
                 elif t in ("image_url", "input_image"):
                     parts.append("[图片]")
+                elif t in ("file", "input_file", "document"):
+                    fn = ""
+                    if isinstance(item.get("file"), dict):
+                        fn = str(item["file"].get("filename") or "")
+                    fn = fn or str(item.get("filename") or item.get("title") or "")
+                    parts.append(f"[文件: {fn}]" if fn else "[文件]")
+                elif t == "input_audio":
+                    parts.append("[音频]")
+                elif t in ("video_url", "input_video"):
+                    parts.append("[视频]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def _dedupe_attachments(items: list[dict], limit: int = MAX_CHAT_ATTACHMENTS) -> list[dict]:
+    seen, unique = set(), []
+    for item in items:
+        src = str(item.get("source") or "").strip()
+        if not src:
+            continue
+        key = hashlib.sha256(src.encode("utf-8", "replace")).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    if len(unique) > limit:
+        unique = unique[-limit:]
+    return unique
+
+
+def chat_attachments(messages: list[ChatMessage]) -> list[dict]:
+    """Collect non-image multimodal attachments (PDF/doc/audio/video) from user messages."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t in ("file", "input_file"):
+                fobj = item.get("file") if isinstance(item.get("file"), dict) else item
+                src = (fobj.get("file_data") or fobj.get("file_url") or fobj.get("url") or "").strip()
+                if src:
+                    atts.append({
+                        "source": src,
+                        "filename": str(fobj.get("filename") or item.get("filename") or "").strip(),
+                        "mime": str(fobj.get("mime_type") or item.get("mime_type") or "").strip(),
+                    })
+            elif t == "input_audio":
+                aobj = item.get("input_audio") if isinstance(item.get("input_audio"), dict) else item
+                data = str(aobj.get("data") or aobj.get("url") or "").strip()
+                fmt = str(aobj.get("format") or "wav").strip().lower()
+                mime = {"mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg",
+                        "m4a": "audio/mp4", "flac": "audio/flac", "webm": "audio/webm",
+                        "aac": "audio/aac", "opus": "audio/opus"}.get(fmt, f"audio/{fmt}")
+                if data:
+                    src = data if data.startswith(("data:", "http://", "https://")) else f"data:{mime};base64,{data}"
+                    atts.append({"source": src, "filename": f"audio.{fmt}", "mime": mime})
+            elif t in ("video_url", "input_video"):
+                vobj = item.get("video_url") or item.get("input_video")
+                if isinstance(vobj, dict):
+                    vobj = vobj.get("url")
+                if isinstance(vobj, str) and vobj.strip():
+                    atts.append({"source": vobj.strip()})
+    return _dedupe_attachments(atts)
+
+
+def _anthropic_chat_attachments(messages: list[dict]) -> list[dict]:
+    """Collect image and document attachments from Anthropic Messages user blocks."""
+    atts: list[dict] = []
+    for m in messages:
+        if (m.get("role") or "").strip().lower() != "user":
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype not in ("image", "document"):
+                continue
+            src_obj = block.get("source")
+            if not isinstance(src_obj, dict):
+                continue
+            stype = src_obj.get("type")
+            media_type = str(src_obj.get("media_type") or "").strip()
+            title = str(block.get("title") or "").strip()
+            if stype == "base64" and src_obj.get("data"):
+                data = str(src_obj["data"]).strip()
+                src = data if data.startswith("data:") else f"data:{media_type or 'application/octet-stream'};base64,{data}"
+                atts.append({"source": src, "filename": title, "mime": media_type})
+            elif stype == "url" and src_obj.get("url"):
+                atts.append({"source": str(src_obj["url"]).strip(), "filename": title, "mime": media_type})
+    return _dedupe_attachments(atts)
+
+
+def _prepare_chat_attachments(raw_atts: list[dict]) -> list[dict]:
+    prepared: list[dict] = []
+    total_bytes = 0
+    for idx, att in enumerate(raw_atts):
+        try:
+            norm = engine.normalize_chat_attachment(att)
+        except (RefImageSafetyError, MuseGenerationError, binascii.Error, ValueError) as exc:
+            raise HTTPException(400, f"attachments[{idx}]: {exc}") from exc
+        total_bytes += int(norm.get("size") or 0)
+        if total_bytes > MAX_CHAT_ATTACHMENT_TOTAL_BYTES:
+            raise HTTPException(
+                400,
+                f"Total attachment size exceeds {MAX_CHAT_ATTACHMENT_TOTAL_BYTES // (1024 * 1024)} MiB limit",
+            )
+        prepared.append(norm)
+    return prepared
 
 
 def chat_images(messages: list[ChatMessage]) -> list[str]:
@@ -3011,6 +3128,7 @@ def _open_chat_stream(
     account_id: str | None,
     *,
     reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
     emit_events: bool = False,
     session_id: str | None = None,
     baseline_seq: int = 0,
@@ -3021,6 +3139,8 @@ def _open_chat_stream(
     if has_ref_arg:
         kw["reference_images"] = reference_images
     extra: dict[str, Any] = {}
+    if attachments:
+        extra["attachments"] = attachments
     if emit_events:
         extra["emit_events"] = True
     if session_id:
@@ -3050,6 +3170,7 @@ def _iter_chat_stream_events(
     account_id: str | None,
     reference_images: list[str] | None = None,
     *,
+    attachments: list[dict] | None = None,
     session_id: str | None = None,
     baseline_seq: int = 0,
     turn_meta: dict | None = None,
@@ -3063,6 +3184,7 @@ def _iter_chat_stream_events(
         timeout,
         account_id,
         reference_images=reference_images,
+        attachments=attachments,
         emit_events=True,
         session_id=session_id,
         baseline_seq=baseline_seq,
@@ -3126,6 +3248,7 @@ def _stream_events_with_session_retry(
     acc_id: str,
     *,
     reference_images: list[str] | None = None,
+    attachments: list[dict] | None = None,
     cached_session_id: str | None = None,
     baseline_seq: int = 0,
     turn_meta: dict | None = None,
@@ -3140,6 +3263,7 @@ def _stream_events_with_session_retry(
             timeout,
             acc_id,
             reference_images=reference_images,
+            attachments=attachments,
             session_id=cached_session_id,
             baseline_seq=baseline_seq,
             turn_meta=turn_meta,
@@ -3164,6 +3288,7 @@ def _stream_events_with_session_retry(
             timeout,
             acc_id,
             reference_images=reference_images,
+            attachments=attachments,
             turn_meta=turn_meta,
             has_ref_arg=has_ref_arg,
         ):
@@ -3178,6 +3303,7 @@ def _collect_chat_with_reasoning(
     account_id: str | None,
     reference_images: list[str] | None = None,
     *,
+    attachments: list[dict] | None = None,
     full_prompt: str | None = None,
     cached_session_id: str | None = None,
     baseline_seq: int = 0,
@@ -3194,6 +3320,7 @@ def _collect_chat_with_reasoning(
         timeout,
         account_id or "",
         reference_images=reference_images,
+        attachments=attachments,
         cached_session_id=cached_session_id,
         baseline_seq=baseline_seq,
         turn_meta=turn_meta,
@@ -3235,6 +3362,8 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
     refs = chat_images(req.messages)
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(req.messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -3290,6 +3419,7 @@ async def chat_completions(req: ChatRequest, response: Response = None,
                     for kind, piece in _stream_events_with_session_retry(
                         cookies, send_prompt, prompt, expires, timeout, acc_id,
                         reference_images=images,
+                        attachments=attachments,
                         cached_session_id=cached_sid,
                         baseline_seq=cached_seq,
                         turn_meta=turn_meta,
@@ -3370,6 +3500,7 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     def run() -> tuple[str, str]:
         return _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
             full_prompt=prompt, cached_session_id=cached_sid,
             baseline_seq=cached_seq, turn_meta=turn_meta,
         )
@@ -3426,7 +3557,7 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
-            elif itype == "input_image":              # 顶层图片输入项
+            elif itype in ("input_image", "input_file", "input_audio", "input_video"):
                 msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="【工具执行结果】\n"
@@ -3457,6 +3588,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
     refs = chat_images(messages)
     images = await asyncio.to_thread(_prepare_reference_images, refs) if refs else []
+    raw_atts = chat_attachments(messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
 
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
@@ -3521,6 +3654,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
                 for kind, chunk in _stream_events_with_session_retry(
                         cookies, send_prompt, prompt, expires, timeout, acc_id,
                         reference_images=images,
+                        attachments=attachments,
                         cached_session_id=cached_sid,
                         baseline_seq=cached_seq,
                         turn_meta=turn_meta):
@@ -3558,6 +3692,7 @@ async def responses_api(req: ResponsesRequest, response: Response = None,
     def run() -> str:
         text, _ = _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id, images,
+            attachments=attachments,
             full_prompt=prompt, cached_session_id=cached_sid,
             baseline_seq=cached_seq, turn_meta=turn_meta,
         )
@@ -3621,6 +3756,11 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 if isinstance(block, dict):
                     if block.get("type") == "text":
                         text_blocks.append(str(block.get("text") or ""))
+                    elif block.get("type") == "image":
+                        text_blocks.append("[图片]")
+                    elif block.get("type") == "document":
+                        title = str(block.get("title") or "").strip()
+                        text_blocks.append(f"[文件: {title}]" if title else "[文件]")
                     elif block.get("type") == "tool_result":
                         content_sub = block.get("content")
                         if isinstance(content_sub, list):
@@ -3645,6 +3785,9 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     prompt = "\n\n".join(full_parts)
     if not turns or not prompt:
         raise HTTPException(400, "messages is empty")
+
+    raw_atts = _anthropic_chat_attachments(req.messages)
+    attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
 
     model = resolve_model(req.model, default="muse-spark")
     cache_messages = ([{"role": "system", "content": system_text}] if system_text else []) + [
@@ -3709,6 +3852,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 raw_out: list[str] = []
                 for kind, chunk in _stream_events_with_session_retry(
                     cookies, send_prompt, prompt, expires, timeout, acc_id,
+                    attachments=attachments,
                     cached_session_id=cached_sid,
                     baseline_seq=cached_seq,
                     turn_meta=turn_meta,
@@ -3786,6 +3930,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     def run() -> tuple[str, str]:
         return _collect_chat_with_reasoning(
             cookies, send_prompt, expires, timeout, acc_id,
+            attachments=attachments,
             full_prompt=prompt, cached_session_id=cached_sid,
             baseline_seq=cached_seq, turn_meta=turn_meta,
             has_ref_arg=False,
