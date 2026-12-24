@@ -232,6 +232,20 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
         self.assertEqual(da["content"][0]["name"], "get_weather")
         self.assertEqual(da["content"][0]["input"], {"city": "Paris"})
 
+    def test_schema_validator_allof_and_not(self):
+        from schema_validator import validate_json_schema
+        schema = {
+            "allOf": [
+                {"type": "string", "minLength": 2},
+                {"not": {"const": "forbidden"}},
+            ]
+        }
+        ok1, _ = validate_json_schema("hello", schema)
+        self.assertTrue(ok1)
+        ok2, errs2 = validate_json_schema("forbidden", schema)
+        self.assertFalse(ok2)
+        self.assertTrue(any("not" in e for e in errs2))
+
 
 if __name__ == "__main__":
     unittest.main()

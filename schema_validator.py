@@ -42,6 +42,17 @@ def _validate(value: Any, schema: Any, path: str, errors: list[str], depth: int 
             errors.append(f"{path}: value {value!r} not in enum {schema['enum']!r}")
             return
 
+    if isinstance(schema.get("allOf"), list):
+        for sub in schema["allOf"]:
+            _validate(value, sub, path, errors, depth + 1)
+
+    if "not" in schema and isinstance(schema["not"], dict):
+        not_errs: list[str] = []
+        _validate(value, schema["not"], path, not_errs, depth + 1)
+        if not not_errs:
+            errors.append(f"{path}: value must not match 'not' schema")
+            return
+
     for combiner in ("anyOf", "oneOf"):
         alts = schema.get(combiner)
         if isinstance(alts, list) and alts:

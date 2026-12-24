@@ -150,6 +150,15 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(st_t, 200)
         self.assertEqual(json.loads(b_t)["error"]["code"], -32602)
 
+        st_bad, b_bad = asyncio.run(_asgi_post("/mcp", {
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {"name": "muse_chat", "arguments": "not-a-dict"},
+        }))
+        self.assertEqual(st_bad, 200)
+        self.assertEqual(json.loads(b_bad)["error"]["code"], -32602)
+
     def test_stdio_forwarder_framing(self):
         class _FakeResp:
             def __init__(self, status, body):
