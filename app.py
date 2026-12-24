@@ -68,6 +68,7 @@ from chat_protocol import (
     to_anthropic_tool_blocks,
     tool_names_from_tools,
 )
+from mcp_server import handle_mcp_request
 from noise_client import NOISE_AVAILABLE, close_warm_connections, invalidate_token_cache, seed_session_vm, warm_pool_count
 import rust_bridge
 from thread_cache import ThreadCache, ThreadEntry
@@ -4246,6 +4247,99 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             "output_tokens": usage["completion_tokens"],
         },
     }
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request, _=Depends(auth)):
+    if not getattr(CFG, "mcp_enabled", True):
+        raise HTTPException(404, "MCP server is disabled")
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    async def _ask_muse(args: dict) -> str:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        msgs = []
+        if args.get("system"):
+            msgs.append(ChatMessage(role="system", content=str(args["system"])))
+        msgs.append(ChatMessage(role="user", content=prompt_text))
+        full_prompt = build_chat_prompt(msgs)
+        acc = _pick_chat_account()
+        if not acc:
+            raise RuntimeError("No available accounts, import cookies first")
+        return await asyncio.to_thread(
+            lambda: "".join(safe_chat_stream(
+                acc["cookies"], full_prompt, acc.get("cookies_exp"),
+                int(CFG.chat_timeout), account_id=acc["id"],
+            ))
+        )
+
+    async def _gen_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        if not prompt_text:
+            raise ValueError("prompt is required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            n=int(args.get("n") or 1),
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return await images_generations(img_req)
+
+    async def _edit_image(args: dict) -> dict:
+        prompt_text = str(args.get("prompt") or "").strip()
+        refs = args.get("reference_images") or []
+        if not prompt_text or not isinstance(refs, list) or not refs:
+            raise ValueError("prompt and reference_images are required")
+        img_req = ImageRequest(
+            prompt=prompt_text,
+            model="muse-image",
+            reference_images=refs,
+            size=args.get("size"),
+            aspect_ratio=args.get("aspect_ratio"),
+        )
+        return await images_generations(img_req)
+
+    def _quota(_args: dict) -> dict:
+        accs = store.accounts
+        enabled = [a for a in accs if a.get("enabled", True) and a.get("cookies")]
+        ok_accs = [a for a in enabled if a.get("ok") is True]
+        return {
+            "total": len(accs),
+            "enabled": len(enabled),
+            "healthy": len(ok_accs),
+            "accounts": [
+                {
+                    "id": a.get("id"),
+                    "label": a.get("label"),
+                    "enabled": a.get("enabled", True),
+                    "ok": a.get("ok"),
+                    "quota": a.get("quota"),
+                }
+                for a in accs
+            ],
+        }
+
+    status, body = await handle_mcp_request(
+        payload,
+        {
+            "ask_muse": _ask_muse,
+            "muse_generate_image": _gen_image,
+            "muse_edit_image": _edit_image,
+            "muse_quota": _quota,
+        },
+        server_version=app.version,
+    )
+    if body is None:
+        return Response(status_code=status)
+    return JSONResponse(status_code=status, content=body)
 
 
 _SAFE_MEDIA_INLINE_MIMES = frozenset({

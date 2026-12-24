@@ -150,6 +150,10 @@ class Config:
     keep_threads: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEP_THREADS", "0").strip() == "1")
 
+    # Built-in zero-dependency MCP server (POST /mcp + mcp_server.py stdio CLI)
+    mcp_enabled: bool = field(
+        default_factory=lambda: _env("MUSE2API_MCP_ENABLED", "1").strip() != "0")
+
     # 用量估算（默认关闭）。muse.ai 网页不返回 token 数，所以 usage 默认全是 0。
     # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses、/v1/messages）
     # 按字符粗估 token：CJK 字符每字算 1，其余每 4 个字符算 1；响应头带
