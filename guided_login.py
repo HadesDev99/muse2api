@@ -1016,7 +1016,7 @@ class GuidedLoginManager:
                 ])
             if headless:
                 cmd.extend(["--headless=new", "--disable-gpu"])
-                if is_running_in_docker():
+                if is_running_in_docker() or os.environ.get("CI") == "true":
                     cmd.append("--no-sandbox")
             cmd.append(launch_url)
 
