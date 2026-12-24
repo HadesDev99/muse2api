@@ -3167,10 +3167,22 @@ def _open_chat_stream(
         try:
             return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **extra)
         except TypeError:
-            # Fallback for test mocks with narrower signatures
-            if emit_events and len(extra) > 1:
+            # Fallback for test mocks with narrower signatures: keep only accepted kwargs.
+            import inspect
+            target_fn = getattr(safe_chat_stream, "side_effect", None)
+            if not callable(target_fn):
+                target_fn = safe_chat_stream
+            try:
+                params = inspect.signature(target_fn).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    filtered = extra
+                else:
+                    filtered = {k: v for k, v in extra.items() if k in params}
+            except (TypeError, ValueError):
+                filtered = {}
+            if filtered:
                 try:
-                    return safe_chat_stream(cookies, prompt, expires, timeout, **kw, emit_events=True)
+                    return safe_chat_stream(cookies, prompt, expires, timeout, **kw, **filtered)
                 except TypeError:
                     pass
     return safe_chat_stream(cookies, prompt, expires, timeout, **kw)
