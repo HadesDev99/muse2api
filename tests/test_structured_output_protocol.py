@@ -170,6 +170,7 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             }))
         self.assertEqual(st0, 200, b0)
         self.assertNotIn("UPGRADED TOOL PROTOCOL", prompts_off[0])
+        self.assertNotIn("Available operations for the downstream app", prompts_off[0])
         self.assertEqual(json.loads(b0)["choices"][0]["finish_reason"], "stop")
 
         # Opt-in tool_protocol=1 with parallel_tool_calls=False
@@ -251,8 +252,8 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
 
         def fake_stream(cookies, prompt, expires, timeout, account_id=None,
                         reference_images=None, session_id=None, turn_meta=None):
-            if "tool_call" in prompt:
-                yield json.dumps({"type": "tool_call", "name": "get_weather", "arguments": {"city": "Tokyo"}})
+            if "Available operations for the downstream app" in prompt:
+                yield json.dumps({"mode": "op", "ops": [{"name": "get_weather", "args": {"city": "Tokyo"}}]})
             else:
                 yield "plain text"
 
@@ -314,6 +315,139 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
         self.assertFalse(malformed2)
         self.assertEqual(text2, "")
         self.assertEqual(calls2[0]["function"]["name"], "get_weather")
+
+    def test_op_routing_protocol_modes_and_multiturn_serialization(self):
+        tools = [
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "git_status", "parameters": {"type": "object"}}},
+        ]
+
+        # 1. Parallel ops + parallel_tool_calls=False cap
+        def fake_ops(cookies, prompt, expires, timeout, account_id=None,
+                     reference_images=None, session_id=None, turn_meta=None):
+            yield json.dumps({
+                "mode": "op",
+                "ops": [
+                    {"name": "read_file", "args": {"path": "README.md"}},
+                    {"name": "git_status", "args": {}},
+                ],
+            })
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_ops):
+            st_p, b_p = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Read README and check git status"}],
+                "tools": tools,
+            }))
+            self.assertEqual(st_p, 200, b_p)
+            dp = json.loads(b_p)
+            self.assertEqual(dp["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual([c["function"]["name"] for c in dp["choices"][0]["message"]["tool_calls"]], ["read_file", "git_status"])
+
+            st_s, b_s = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Read README and check git status"}],
+                "tools": tools,
+                "parallel_tool_calls": False,
+            }))
+            self.assertEqual(st_s, 200, b_s)
+            ds = json.loads(b_s)
+            self.assertEqual(len(ds["choices"][0]["message"]["tool_calls"]), 1)
+
+        # 2. Direct reply envelope {"mode": "reply", "text": "..."}
+        def fake_reply(cookies, prompt, expires, timeout, account_id=None,
+                       reference_images=None, session_id=None, turn_meta=None):
+            yield json.dumps({"mode": "reply", "text": "4"})
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_reply):
+            st_r, b_r = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "What is 2+2?"}],
+                "tools": tools,
+            }))
+            self.assertEqual(st_r, 200, b_r)
+            dr = json.loads(b_r)
+            self.assertEqual(dr["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(dr["choices"][0]["message"]["content"], "4")
+
+        # 3. tool_choice="required" rejects {"mode": "reply"} and triggers repair, then accepts named op
+        repair_prompts: list[str] = []
+
+        def fake_required(cookies, prompt, expires, timeout, account_id=None,
+                          reference_images=None, session_id=None, turn_meta=None):
+            repair_prompts.append(prompt)
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id or "sess-req-1"
+            if len(repair_prompts) == 1:
+                yield json.dumps({"mode": "reply", "text": "not allowed"})
+            else:
+                yield json.dumps({"mode": "op", "ops": [{"name": "git_status", "args": {}}]})
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_required):
+            st_req, b_req = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [{"role": "user", "content": "Check repo"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "git_status"}},
+            }))
+            self.assertEqual(st_req, 200, b_req)
+            self.assertEqual(len(repair_prompts), 2)
+            self.assertIn("[REPAIR 1/1]", repair_prompts[1])
+            dreq = json.loads(b_req)
+            self.assertEqual(dreq["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(dreq["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "git_status")
+
+        # 4. Multi-turn OpenAI & Anthropic serialization uses op/Operation result without Chinese tool markers
+        seen_openai: list[str] = []
+
+        def fake_mt_openai(cookies, prompt, expires, timeout, account_id=None,
+                           reference_images=None, session_id=None, turn_meta=None):
+            seen_openai.append(prompt)
+            yield json.dumps({"mode": "reply", "text": "Done"})
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_mt_openai):
+            st_mt, b_mt = asyncio.run(_asgi_post("/v1/chat/completions", {
+                "model": "muse-spark",
+                "messages": [
+                    {"role": "user", "content": "Read README"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "# Hello"},
+                ],
+                "tools": tools,
+            }))
+            self.assertEqual(st_mt, 200, b_mt)
+            self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_openai[0])
+            self.assertIn("Operation result (read_file):\n# Hello", seen_openai[0])
+            self.assertNotIn("【工具执行结果】", seen_openai[0])
+            self.assertNotIn("【请求调用工具】", seen_openai[0])
+
+        seen_anth: list[str] = []
+
+        def fake_mt_anth(cookies, prompt, expires, timeout, account_id=None,
+                         session_id=None, turn_meta=None):
+            seen_anth.append(prompt)
+            yield json.dumps({"mode": "reply", "text": "Done"})
+
+        with patch.object(app.CFG, "tool_protocol", True), \
+             patch.object(app, "safe_chat_stream", side_effect=fake_mt_anth):
+            st_ma, b_ma = asyncio.run(_asgi_post("/v1/messages", {
+                "model": "claude-3-5-sonnet",
+                "messages": [
+                    {"role": "user", "content": "Read README"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "README.md"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "# Hello"}]},
+                ],
+                "tools": [{"name": "read_file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            }))
+            self.assertEqual(st_ma, 200, b_ma)
+            self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_anth[0])
+            self.assertIn("Operation result (read_file):\n# Hello", seen_anth[0])
+            self.assertNotIn("【调用工具", seen_anth[0])
+            self.assertNotIn("【工具结果】", seen_anth[0])
 
 
 if __name__ == "__main__":

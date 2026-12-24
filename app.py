@@ -1786,7 +1786,8 @@ def chat_images(messages: list[ChatMessage]) -> list[str]:
 
 
 def build_chat_prompt(messages: list[ChatMessage], *,
-                      update: bool = False, resync: bool = False) -> str:
+                      update: bool = False, resync: bool = False,
+                      op_protocol: bool = False) -> str:
     """把 messages 拼成发给 muse.ai 的一段提示词。
 
     muse.ai 网页本身是个带上下文的会话，但本 API 是无状态的（每次可能落到
@@ -1794,19 +1795,52 @@ def build_chat_prompt(messages: list[ChatMessage], *,
     「每轮都带全量历史」的客户端。
     """
     system, turns = [], []
+    call_id_to_name: dict[str, str] = {}
     for m in messages:
         role = (m.role or "").strip().lower()
         text = _content_text(m.content).strip()
         if role == "tool":
-            # 工具执行结果 → 当成"用户提供的信息"发过去
             if text:
-                turns.append(("user", "【工具执行结果】\n" + text))
+                if op_protocol:
+                    tname = (m.name or "").strip() or call_id_to_name.get(m.tool_call_id or "", "")
+                    label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                    turns.append(("user", label + text))
+                else:
+                    # 工具执行结果 → 当成"用户提供的信息"发过去
+                    turns.append(("user", "【工具执行结果】\n" + text))
             continue
-        if not text:
-            # 部分客户端的 assistant 消息只带 tool_calls、没有正文
-            if role == "assistant" and m.tool_calls:
+        if role == "assistant" and m.tool_calls:
+            if op_protocol:
+                ops = []
+                for c in m.tool_calls:
+                    if not isinstance(c, dict):
+                        continue
+                    fn = c.get("function") if isinstance(c.get("function"), dict) else c
+                    cname = fn.get("name")
+                    if not cname:
+                        continue
+                    cid = c.get("id")
+                    if isinstance(cid, str) and cid:
+                        call_id_to_name[cid] = str(cname)
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            cargs = json.loads(raw_args)
+                        except Exception:
+                            cargs = {}
+                    elif isinstance(raw_args, dict):
+                        cargs = raw_args
+                    else:
+                        cargs = {}
+                    ops.append({"name": str(cname), "args": cargs})
+                op_json = json.dumps({"mode": "op", "ops": ops}, ensure_ascii=False)
+                turns.append(("assistant", f"{text}\n{op_json}" if text else op_json))
+                continue
+            elif not text:
                 turns.append(("assistant", "【请求调用工具】" + json.dumps(
                     m.tool_calls, ensure_ascii=False)[:600]))
+                continue
+        if not text:
             continue
         if role in ("system", "developer"):
             system.append(text)
@@ -1821,10 +1855,14 @@ def build_chat_prompt(messages: list[ChatMessage], *,
     if system:
         sys_text = "\n\n".join(system)
         sys_text = sys_text.replace("danger-full-access", "standard-workspace-access")
-        parts.append(f"背景与任务设定：\n{sys_text}")
+        parts.append(f"System instructions:\n{sys_text}" if op_protocol else f"背景与任务设定：\n{sys_text}")
     for role, text in turns:
-        label = "助手" if role == "assistant" else "用户"
-        parts.append(f"{label}：\n{text}")
+        if op_protocol:
+            label = "Assistant" if role == "assistant" else "User"
+            parts.append(f"{label}: {text}")
+        else:
+            label = "助手" if role == "assistant" else "用户"
+            parts.append(f"{label}：\n{text}")
     body = "\n\n".join(parts)
     if not body:
         return ""
@@ -3479,9 +3517,14 @@ def _run_upgraded_tool_turn(cookies: dict, send_prompt: str, expires: dict | Non
     )
     if not malformed:
         return calls, text
-    repair_prompt = build_repair_prompt(
-        ["Output must match the requested tool JSON envelope or valid tool choice"], 1, max_attempts=1
-    )
+    mode, forced_name = normalize_tool_choice(tool_choice)
+    if mode == "named" and forced_name:
+        err_msg = f'Output must be a single valid JSON object: {{"mode":"op","ops":[{{"name":{json.dumps(forced_name)},"args":{{...}}}}]}}'
+    elif mode == "required":
+        err_msg = 'Output must be a single valid JSON object with "mode":"op" and at least one item in "ops": {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}'
+    else:
+        err_msg = 'Output must be a single valid JSON object matching {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]} or {"mode":"reply","text":"<answer>"}'
+    repair_prompt = build_repair_prompt([err_msg], 1, max_attempts=1)
     sid = meta.get("session_id")
     bseq = int(meta.get("seq") or 0)
     raw2, _ = _collect_chat_with_reasoning(
@@ -3512,13 +3555,13 @@ async def chat_completions(req: ChatRequest, response: Response = None,
 
     对话与生图/生视频共用同一个浏览器实例，靠 `GEN_LOCK` 串行。
     """
-    prompt = build_chat_prompt(req.messages) or (req.prompt or "").strip()
-    if not prompt:
-        raise HTTPException(400, "messages is empty")
-
     struct_spec = normalize_response_format(req.response_format)
     use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools and not struct_spec
                               and normalize_tool_choice(req.tool_choice)[0] != "none")
+    prompt = build_chat_prompt(req.messages, op_protocol=use_upgraded_tools) or (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "messages is empty")
+
     struct_note = build_structured_output_prompt(struct_spec) if struct_spec else ""
     tool_note = ""
     if struct_note:
@@ -3559,9 +3602,9 @@ async def chat_completions(req: ChatRequest, response: Response = None,
     send_prompt = prompt
     if hit and acc_id == hit.account_id:
         delta_prompt = (
-            build_chat_prompt(req.messages, resync=True)
+            build_chat_prompt(req.messages, resync=True, op_protocol=use_upgraded_tools)
             if is_resync
-            else build_chat_prompt(req.messages[hit.messages_count:], update=True)
+            else build_chat_prompt(req.messages[hit.messages_count:], update=True, op_protocol=use_upgraded_tools)
         )
         if delta_prompt:
             cached_sid = hit.session_id
@@ -4040,7 +4083,11 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                 parts.append(item)
         system_text = "\n".join(parts).strip()
 
+    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools
+                              and normalize_tool_choice(req.tool_choice)[0] != "none")
+
     turns = []
+    tool_use_id_to_name: dict[str, str] = {}
     for m in req.messages:
         role = (m.get("role") or "").strip().lower()
         content = m.get("content")
@@ -4062,11 +4109,29 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                         content_sub = block.get("content")
                         if isinstance(content_sub, list):
                             sub_texts = [str(x.get("text") or "") for x in content_sub if isinstance(x, dict)]
-                            text_blocks.append("【工具结果】\n" + "\n".join(sub_texts))
+                            sub_body = "\n".join(sub_texts)
                         else:
-                            text_blocks.append("【工具结果】\n" + str(content_sub or ""))
+                            sub_body = str(content_sub or "")
+                        if use_upgraded_tools:
+                            tid = block.get("tool_use_id") or ""
+                            tname = tool_use_id_to_name.get(tid, "")
+                            label = f"Operation result ({tname}):\n" if tname else "Operation result:\n"
+                            text_blocks.append(label + sub_body)
+                        else:
+                            text_blocks.append("【工具结果】\n" + sub_body)
                     elif block.get("type") == "tool_use":
-                        text_blocks.append(f"【调用工具 {block.get('name')}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
+                        bname = str(block.get("name") or "")
+                        bid = block.get("id")
+                        if isinstance(bid, str) and bid and bname:
+                            tool_use_id_to_name[bid] = bname
+                        if use_upgraded_tools:
+                            op_json = json.dumps(
+                                {"mode": "op", "ops": [{"name": bname, "args": block.get("input") or {}}]},
+                                ensure_ascii=False,
+                            )
+                            text_blocks.append(op_json)
+                        else:
+                            text_blocks.append(f"【调用工具 {bname}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
                 elif isinstance(block, str):
                     text_blocks.append(block)
             text = "\n".join(text_blocks)
@@ -4075,7 +4140,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     full_parts = []
     if system_text:
-        full_parts.append(f"【系统设定】\n{system_text}\n")
+        full_parts.append(f"System instructions:\n{system_text}\n" if use_upgraded_tools else f"【系统设定】\n{system_text}\n")
     for r, t in turns:
         r_name = "User" if r == "user" else "Assistant"
         full_parts.append(f"{r_name}: {t}")
@@ -4085,8 +4150,6 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
 
     raw_atts = _anthropic_chat_attachments(req.messages)
     attachments = await asyncio.to_thread(_prepare_chat_attachments, raw_atts) if raw_atts else []
-    use_upgraded_tools = bool(_tool_protocol_enabled(request) and req.tools
-                              and normalize_tool_choice(req.tool_choice)[0] != "none")
     tool_note = ""
     if use_upgraded_tools:
         tool_note = build_upgraded_tools_prompt(req.tools, req.tool_choice)

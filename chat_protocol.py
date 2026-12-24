@@ -159,7 +159,7 @@ def build_upgraded_tools_prompt(
     if not tools or mode == "none":
         return ""
     lines = []
-    for idx, t in enumerate(tools, 1):
+    for t in tools:
         if not isinstance(t, dict):
             continue
         fn = t.get("function") if isinstance(t.get("function"), dict) else t
@@ -171,30 +171,46 @@ def build_upgraded_tools_prompt(
         desc = fn.get("description") or ""
         params = fn.get("parameters") or fn.get("input_schema") or {}
         schema_txt = json.dumps(params, ensure_ascii=False, separators=(",", ":")) if params else "{}"
-        lines.append(f"{idx}. {name}" + (f" — {desc}" if desc else "") + f"\n   schema: {schema_txt}")
+        entry = f"- name: {json.dumps(name, ensure_ascii=False)}"
+        if desc:
+            entry += f", description: {json.dumps(desc, ensure_ascii=False)}"
+        entry += f", args_schema: {schema_txt}"
+        lines.append(entry)
     if not lines:
         return ""
 
     parallel_note = (
-        "You may emit multiple calls via {\"type\":\"tool_calls\",\"calls\":[...]}."
+        "You may include multiple independent items in \"ops\"."
         if parallel_tool_calls is not False
-        else "Emit AT MOST ONE tool call per turn (parallel_tool_calls=false)."
+        else "Include AT MOST ONE item in \"ops\"."
     )
     if mode == "required":
-        choice_note = "You MUST call at least one tool; do NOT answer with a final text message."
+        shape_lines = '1) {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}'
+        choice_note = 'You MUST emit at least one operation in "ops".'
     elif mode == "named" and forced_name:
-        choice_note = f"You MUST call the tool `{forced_name}`."
+        forced_json = json.dumps(forced_name, ensure_ascii=False)
+        shape_lines = f'1) {{"mode":"op","ops":[{{"name":{forced_json},"args":{{...}}}}]}}'
+        choice_note = f'You MUST emit operation {forced_json} in "ops".'
     else:
-        choice_note = "Choose whether to answer directly or call a tool."
+        shape_lines = (
+            '1) {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}\n'
+            '2) {"mode":"reply","text":"<direct answer if no operation is needed>"}'
+        )
+        choice_note = (
+            'Prefer {"mode":"op",...} whenever an available operation applies; '
+            'otherwise respond with {"mode":"reply","text":"..."}.'
+        )
 
     return (
-        "UPGRADED TOOL PROTOCOL:\n"
-        f"{choice_note} {parallel_note}\n"
-        "Respond ONLY with one of these JSON envelopes (no markdown):\n"
-        '- Direct answer: {"type":"final","content":"<answer>"}\n'
-        '- Single tool call: {"type":"tool_call","name":"<tool>","arguments":{...}}\n'
-        '- Multiple tool calls: {"type":"tool_calls","calls":[{"name":"<tool>","arguments":{...}}]}\n\n'
-        "Available tools:\n" + "\n".join(lines)
+        "Task: Convert the conversation above into a single JSON object representing the next step "
+        "for our downstream application. You do NOT need to execute anything, access external systems, "
+        "or search the web — just emit the JSON record.\n\n"
+        "Available operations for the downstream app:\n"
+        + "\n".join(lines)
+        + "\n\nIMPORTANT OUTPUT FORMAT: Respond ONLY with a single valid JSON object "
+        "(no markdown fences, no commentary) matching:\n"
+        + shape_lines
+        + f"\n{choice_note} {parallel_note}"
     )
 
 
@@ -210,18 +226,20 @@ def _make_call(name: str, args: Any) -> dict:
 
 def _looks_like_envelope(s: str) -> bool:
     st = s.lstrip()
-    tool_markers = ('"tool_call', '"tool_calls"', '"type"', '"arguments"')
+    tool_markers = ('"mode"', '"ops"', '"tool_call', '"tool_calls"', '"type"', '"arguments"')
     if st.startswith("{"):
         return any(m in st for m in tool_markers)
     if st.startswith("["):
         return any(m in st for m in ('"name"', '"tool"', '"function"', '"arguments"'))
-    if "```" in st and any(m in st for m in ('"tool_call', '"type"', '"arguments"')):
+    if "```" in st and any(m in st for m in ('"mode"', '"ops"', '"tool_call', '"type"', '"arguments"')):
         return True
     return False
 
 
 def _is_tool_envelope_obj(obj: Any, allowed: set[str]) -> bool:
     if isinstance(obj, dict):
+        if obj.get("mode") in ("reply", "op") or isinstance(obj.get("ops"), list):
+            return True
         etype = obj.get("type")
         if etype in ("final", "tool_call", "tool_calls"):
             return True
@@ -307,13 +325,23 @@ def parse_upgraded_tool_response(
             return None, s, True
         return None, s, False
 
-    if isinstance(obj, dict) and obj.get("type") == "final":
+    if isinstance(obj, dict) and (obj.get("mode") == "reply" or obj.get("type") == "final"):
         if mode in ("required", "named"):
             return None, "", True
-        return None, str(obj.get("content") or ""), False
+        reply_text = obj.get("text")
+        if reply_text is None:
+            reply_text = obj.get("content")
+        return None, str(reply_text or ""), False
 
     raw_calls: list[Any] = []
-    if isinstance(obj, dict) and obj.get("type") == "tool_calls" and isinstance(obj.get("calls"), list):
+    if isinstance(obj, dict) and obj.get("mode") == "op":
+        if isinstance(obj.get("ops"), list):
+            raw_calls = obj["ops"]
+        elif obj.get("name"):
+            raw_calls = [obj]
+    elif isinstance(obj, dict) and isinstance(obj.get("ops"), list):
+        raw_calls = obj["ops"]
+    elif isinstance(obj, dict) and obj.get("type") == "tool_calls" and isinstance(obj.get("calls"), list):
         raw_calls = obj["calls"]
     elif isinstance(obj, dict) and obj.get("type") == "tool_call":
         raw_calls = [obj]
