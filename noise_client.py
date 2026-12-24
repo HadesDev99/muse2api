@@ -1316,6 +1316,32 @@ class NoiseClient:
             raise
 
     @staticmethod
+    def _is_commentary_payload(pl: dict) -> bool:
+        """Return True if a Noise chat payload represents internal commentary/narration."""
+        if not isinstance(pl, dict):
+            return False
+        meta = pl.get("metadata")
+        if isinstance(meta, dict):
+            if meta.get("message_kind") == "commentary" or meta.get("recipient") == "commentary":
+                return True
+        return False
+
+    @staticmethod
+    def _extract_status_text(pl: dict) -> str:
+        """Extract non-generic activity_text from an agent.status payload."""
+        if not isinstance(pl, dict):
+            return ""
+        text = str(pl.get("activity_text") or "").strip()
+        code = str(pl.get("activity_code") or "").strip().lower()
+        if not text:
+            return ""
+        if text.lower() in {"is working", "is responding", "working", "responding", "thinking"}:
+            return ""
+        if code in {"online", "idle"}:
+            return ""
+        return text
+
+    @staticmethod
     def _extract_done_text(pl: dict) -> str:
         """Extract assistant text from a delta.message_done payload."""
         if not isinstance(pl, dict):
@@ -1325,6 +1351,8 @@ class NoiseClient:
             parts: list[str] = []
             for m in (tr.get("messages") or []):
                 if not isinstance(m, dict):
+                    continue
+                if NoiseClient._is_commentary_payload(m):
                     continue
                 for c in (m.get("content") or []):
                     if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
@@ -1750,7 +1778,8 @@ class NoiseClient:
                 self.close()
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    emit_events: bool = False):
         from engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
@@ -1761,10 +1790,11 @@ class NoiseClient:
             if rust_bridge.is_running(self.engine.cfg):
                 creds = self._fetch_credentials(force_refresh=False)
                 yielded = False
+                rust_kwargs = {"emit_events": True} if emit_events else {}
                 try:
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yielded = True
                         yield piece
@@ -1776,7 +1806,7 @@ class NoiseClient:
                     creds = self._fetch_credentials(force_refresh=True)
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kwargs,
                     ):
                         yield piece
                     return
@@ -1799,6 +1829,9 @@ class NoiseClient:
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
 
             sent = ""
+            skipped_ids: set[str] = set()
+            commentary_buf: dict[str, str] = {}
+            last_status = ""
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
@@ -1824,21 +1857,50 @@ class NoiseClient:
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
+                        if evn == "agent.status":
+                            if emit_events:
+                                st_txt = self._extract_status_text(pl)
+                                if st_txt and st_txt != last_status:
+                                    last_status = st_txt
+                                    yield ("reasoning", st_txt)
+                            continue
+                        mid = str(pl.get("message_id") or "")
+                        is_comm = self._is_commentary_payload(pl)
+                        if evn == "delta.message_start":
+                            if mid and (is_comm or str(pl.get("role") or "").strip().lower() == "user"):
+                                skipped_ids.add(mid)
+                            continue
                         if evn == "delta.text_append":
                             txt_piece = pl.get("text")
-                            mid = str(pl.get("message_id") or "")
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and isinstance(txt_piece, str) and txt_piece:
+                                    if mid:
+                                        commentary_buf[mid] = commentary_buf.get(mid, "") + txt_piece
+                                    yield ("reasoning", txt_piece)
+                                continue
                             if isinstance(txt_piece, str) and txt_piece:
                                 if current_mid and mid and mid != current_mid:
-                                    yield "\n\n"
-                                    sent += "\n\n"
+                                    sep = "\n\n"
+                                    sent += sep
+                                    yield ("text", sep) if emit_events else sep
                                 current_mid = mid or current_mid
                                 sent += txt_piece
-                                yield txt_piece
-                        elif evn == "delta.message_done":
+                                yield ("text", txt_piece) if emit_events else txt_piece
+                        elif evn in ("delta.message_done", "message.assistant"):
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and not commentary_buf.get(mid):
+                                    comm_txt = str(pl.get("display_text") or pl.get("content") or "").strip()
+                                    if comm_txt:
+                                        yield ("reasoning", comm_txt)
+                                continue
                             full_txt = self._extract_done_text(pl)
                             if full_txt and not sent:
                                 sent = full_txt
-                                yield full_txt
+                                yield ("text", full_txt) if emit_events else full_txt
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
                             sub_cnt = int(pl.get("active_subagent_count") or 0)
@@ -1925,7 +1987,12 @@ class NoiseClient:
                     events = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
                 except Exception:
                     continue
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
+                asst_msgs = [
+                    e for e in events
+                    if e.get("event_name") == "message.assistant"
+                    and not self._is_commentary_payload(e.get("payload") or {})
+                    and not self._is_commentary_payload(e)
+                ]
                 if not asst_msgs:
                     continue
                 cur = "\n\n".join(
@@ -1939,7 +2006,7 @@ class NoiseClient:
                     sent = cur
                     stable = 0
                     if delta:
-                        yield delta
+                        yield ("text", delta) if emit_events else delta
                 elif sent:
                     stable += 1
                     if all_ready and stable >= 3 and self._is_daemon_turn_idle():

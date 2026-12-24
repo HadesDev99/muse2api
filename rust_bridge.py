@@ -295,8 +295,9 @@ def chat_stream_via_rust(
     timeout: float,
     reference_images: list[str],
     stop_event=None,
+    emit_events: bool = False,
 ):
-    """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text."""
+    """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text or (kind, text)."""
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
@@ -330,7 +331,11 @@ def chat_stream_via_rust(
             if etype == "delta":
                 txt = ev.get("text")
                 if txt:
-                    yield txt
+                    yield ("text", txt) if emit_events else txt
+            elif etype == "reasoning":
+                txt = ev.get("text")
+                if txt and emit_events:
+                    yield ("reasoning", txt)
             elif etype == "done":
                 return
             elif etype == "error":

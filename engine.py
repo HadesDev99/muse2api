@@ -3025,7 +3025,8 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    emit_events: bool = False):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -3043,8 +3044,10 @@ class MuseEngine:
                     self, cookies, expires=expires, account_id=account_id,
                     proxy=self._resolve_proxy(account_id),
                 )
+                stream_kwargs = {"emit_events": True} if emit_events else {}
                 for chunk in client.chat_stream(
-                    prompt, timeout=timeout, stop_event=stop_event, reference_images=refs,
+                    prompt, timeout=timeout, stop_event=stop_event,
+                    reference_images=refs, **stream_kwargs,
                 ):
                     yielded = True
                     yield chunk
@@ -3064,7 +3067,8 @@ class MuseEngine:
         self.reset_thread(for_chat=True)
         upload = self._attach_images(refs) if refs else None
         try:
-            yield from self._chat_stream_turn(prompt, timeout, stop_event)
+            for chunk in self._chat_stream_turn(prompt, timeout, stop_event):
+                yield ("text", chunk) if emit_events else chunk
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)

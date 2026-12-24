@@ -1065,6 +1065,30 @@ async fn send_ndjson(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, val: Valu
     tx.send(Ok(Bytes::from(line))).await.is_ok()
 }
 
+fn is_commentary_payload(pl: &Value) -> bool {
+    let Some(meta) = pl.get("metadata").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    meta.get("message_kind").and_then(|v| v.as_str()) == Some("commentary")
+        || meta.get("recipient").and_then(|v| v.as_str()) == Some("commentary")
+}
+
+fn extract_status_text(pl: &Value) -> Option<String> {
+    let text = pl.get("activity_text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if text.is_empty() {
+        return None;
+    }
+    let low = text.to_ascii_lowercase();
+    if matches!(low.as_str(), "is working" | "is responding" | "working" | "responding" | "thinking") {
+        return None;
+    }
+    let code = pl.get("activity_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(code.as_str(), "online" | "idle") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 async fn run_chat_stream(
     st: Arc<AppState>,
     req: ChatReq,
@@ -1125,6 +1149,8 @@ async fn run_chat_stream(
     if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
         sub_sid = Some(sid);
         let mut current_mid = String::new();
+        let mut skipped_ids: HashSet<String> = HashSet::new();
+        let mut last_status = String::new();
         let mut last_probe_at = Instant::now();
         'push: while Instant::now() < deadline {
             if tx.is_closed() {
@@ -1145,8 +1171,38 @@ async fn run_chat_stream(
                 };
                 let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if evn == "agent.status" {
+                    if let Some(st_txt) = extract_status_text(pl) {
+                        if st_txt != last_status {
+                            last_status = st_txt.clone();
+                            let _ = send_ndjson(&tx, json!({"type": "reasoning", "text": st_txt})).await;
+                        }
+                    }
+                    continue;
+                }
+                let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                let is_comm = is_commentary_payload(pl);
+                if evn == "delta.message_start" {
+                    let role = pl.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    if !mid.is_empty() && (is_comm || role.eq_ignore_ascii_case("user")) {
+                        skipped_ids.insert(mid.to_string());
+                    }
+                    continue;
+                }
                 if evn == "delta.text_append" {
-                    let mid = pl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_comm || (!mid.is_empty() && skipped_ids.contains(mid)) {
+                        if !mid.is_empty() {
+                            skipped_ids.insert(mid.to_string());
+                        }
+                        if is_comm {
+                            if let Some(piece) = pl.get("text").and_then(|v| v.as_str()) {
+                                if !piece.is_empty() {
+                                    let _ = send_ndjson(&tx, json!({"type": "reasoning", "text": piece})).await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(piece) = pl.get("text").and_then(|v| v.as_str()) {
                         if !piece.is_empty() {
                             if !current_mid.is_empty() && !mid.is_empty() && mid != current_mid {
@@ -1166,7 +1222,13 @@ async fn run_chat_stream(
                             }
                         }
                     }
-                } else if evn == "delta.message_done" {
+                } else if evn == "delta.message_done" || evn == "message.assistant" {
+                    if is_comm || (!mid.is_empty() && skipped_ids.contains(mid)) {
+                        if !mid.is_empty() {
+                            skipped_ids.insert(mid.to_string());
+                        }
+                        continue;
+                    }
                     let full = extract_done_text(pl);
                     if !full.is_empty() && sent.is_empty() {
                         sent = full.clone();
@@ -1368,5 +1430,22 @@ mod tests {
             }
         });
         assert!(is_health_payload_idle(&truly_idle));
+    }
+
+    #[test]
+    fn test_commentary_and_status_filtering() {
+        let comm_kind = json!({"metadata": {"message_kind": "commentary"}});
+        let comm_rec = json!({"metadata": {"recipient": "commentary"}});
+        let normal = json!({"metadata": {"message_kind": "assistant"}});
+        assert!(is_commentary_payload(&comm_kind));
+        assert!(is_commentary_payload(&comm_rec));
+        assert!(!is_commentary_payload(&normal));
+
+        assert_eq!(extract_status_text(&json!({"activity_text": "is working"})), None);
+        assert_eq!(extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "online"})), None);
+        assert_eq!(
+            extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "search"})),
+            Some("Searching the web".to_string())
+        );
     }
 }

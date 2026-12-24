@@ -1031,7 +1031,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
-                     reference_images: list[str] | None = None):
+                     reference_images: list[str] | None = None,
+                     emit_events: bool = False):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -1104,10 +1105,11 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         return
                     if getattr(CFG, "transport", "auto") == "browser":
                         engine.start()
+                    stream_kwargs = {"emit_events": True} if emit_events else {}
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
                         account_id=cur_id, stop_event=stop_event,
-                        reference_images=reference_images
+                        reference_images=reference_images, **stream_kwargs
                     ):
                         yielded = True
                         if not _put(("data", chunk)):
@@ -1240,6 +1242,8 @@ class ChatRequest(BaseModel):
     tool_choice: object | None = None
     response_format: object | None = None
     stream_options: object | None = None
+    reasoning_effort: str | None = None
+    reasoning: dict | None = None
 
 
 class ResponsesRequest(BaseModel):
@@ -1252,6 +1256,7 @@ class ResponsesRequest(BaseModel):
     timeout: int | None = None
     tools: list | None = None
     store: bool | None = None
+    reasoning: dict | None = None
 
 
 class AccountProxy(BaseModel):
@@ -2907,6 +2912,54 @@ def _pick_chat_account() -> dict | None:
     return store.pick_account(rotate=True, record_use=False)
 
 
+def _reasoning_enabled(req) -> bool:
+    if not getattr(CFG, "stream_reasoning", True):
+        return False
+    effort = getattr(req, "reasoning_effort", None)
+    if not effort and isinstance(getattr(req, "reasoning", None), dict):
+        effort = req.reasoning.get("effort")
+    if isinstance(effort, str) and effort.strip().lower() in ("none", "minimal", "off"):
+        return False
+    return True
+
+
+def _iter_chat_stream_events(cookies: dict, prompt: str, expires: dict | None,
+                             timeout: int, account_id: str | None,
+                             reference_images: list[str] | None = None):
+    """Yield normalized (kind, text) events from safe_chat_stream(emit_events=True)."""
+    kwargs: dict[str, Any] = {"account_id": account_id}
+    if reference_images is not None:
+        kwargs["reference_images"] = reference_images
+    try:
+        gen = safe_chat_stream(
+            cookies, prompt, expires, timeout, emit_events=True, **kwargs,
+        )
+    except TypeError as exc:
+        if "emit_events" not in str(exc):
+            raise
+        gen = safe_chat_stream(cookies, prompt, expires, timeout, **kwargs)
+    for item in gen:
+        if isinstance(item, tuple) and len(item) == 2:
+            yield item[0], item[1]
+        elif isinstance(item, str) and item:
+            yield "text", item
+
+
+def _collect_chat_with_reasoning(cookies: dict, prompt: str, expires: dict | None,
+                               timeout: int, account_id: str | None,
+                               reference_images: list[str] | None = None) -> tuple[str, str]:
+    text_parts: list[str] = []
+    reason_parts: list[str] = []
+    for kind, chunk in _iter_chat_stream_events(
+        cookies, prompt, expires, timeout, account_id, reference_images
+    ):
+        if kind == "reasoning":
+            reason_parts.append(chunk)
+        else:
+            text_parts.append(chunk)
+    return "".join(text_parts), "".join(reason_parts)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, response: Response = None, _=Depends(auth)):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
@@ -2957,6 +3010,8 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
                 for i, c in enumerate(calls)]
         return [head, body]
 
+    want_reasoning = _reasoning_enabled(req)
+
     if req.stream:
         def sync_stream():
             try:
@@ -2965,22 +3020,33 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
 
                 raw_out: list[str] = []
 
-                def _tee(gen):
-                    for piece in gen:
+                def _text_only_tee():
+                    for kind, piece in _iter_chat_stream_events(
+                        cookies, prompt, expires, timeout, acc_id, images
+                    ):
+                        if kind == "reasoning":
+                            if want_reasoning and piece:
+                                yield ("reasoning", piece)
+                            continue
                         raw_out.append(piece)
-                        yield piece
+                        yield ("text", piece)
 
-                stream_gen = _tee(safe_chat_stream(
-                    cookies, prompt, expires, timeout, account_id=acc_id,
-                    reference_images=images))
                 if not tool_note:
-                    for chunk in stream_gen:
-                        for piece in _pace_text(chunk):
-                            yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                        else:
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
                     yield _sse(_chat_chunk(cid, created, model, {}, finish="stop"))
                 else:
                     buf, mode = "", None
-                    for chunk in stream_gen:
+                    for kind, chunk in _text_only_tee():
+                        if kind == "reasoning":
+                            for piece in _pace_text(chunk):
+                                yield _sse(_chat_chunk(cid, created, model, {"reasoning_content": piece}))
+                            continue
                         if mode == "text":
                             for piece in _pace_text(chunk):
                                 yield _sse(_chat_chunk(cid, created, model, {"content": piece}))
@@ -3031,13 +3097,11 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
         return StreamingResponse(sync_stream(), media_type="text/event-stream",
                                  headers=_usage_headers(_SSE_HEADERS))
 
-    def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+    def run() -> tuple[str, str]:
+        return _collect_chat_with_reasoning(cookies, prompt, expires, timeout, acc_id, images)
 
     try:
-        text = await asyncio.to_thread(run)
+        text, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
@@ -3049,17 +3113,19 @@ async def chat_completions(req: ChatRequest, response: Response = None, _=Depend
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
+            msg_obj = {"role": "assistant", "content": rest or None, "tool_calls": calls}
+            if want_reasoning and reasoning_text:
+                msg_obj["reasoning_content"] = reasoning_text
             return {"id": cid, "object": "chat.completion", "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "finish_reason": "tool_calls",
-                                 "message": {"role": "assistant",
-                                             "content": rest or None,
-                                             "tool_calls": calls}}],
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg_obj}],
                     "usage": usage}
+    msg_obj = {"role": "assistant", "content": text}
+    if want_reasoning and reasoning_text:
+        msg_obj["reasoning_content"] = reasoning_text
     return {"id": cid, "object": "chat.completion", "created": created,
             "model": model,
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": text}}],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": msg_obj}],
             "usage": usage}
 
 
@@ -3156,9 +3222,15 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(
-                        cookies, prompt, expires, timeout, account_id=acc_id,
-                        reference_images=images):
+                want_reasoning = _reasoning_enabled(req)
+                for kind, chunk in _iter_chat_stream_events(
+                        cookies, prompt, expires, timeout, acc_id, images):
+                    if kind == "reasoning":
+                        if want_reasoning and chunk:
+                            yield _sse_event("response.reasoning_summary_text.delta", {
+                                "type": "response.reasoning_summary_text.delta", "item_id": mid,
+                                "output_index": 0, "summary_index": 0, "delta": chunk})
+                        continue
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -3184,9 +3256,8 @@ async def responses_api(req: ResponsesRequest, response: Response = None, _=Depe
                                  headers=_usage_headers(_SSE_HEADERS))
 
     def run() -> str:
-        return "".join(safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=acc_id,
-            reference_images=images))
+        text, _ = _collect_chat_with_reasoning(cookies, prompt, expires, timeout, acc_id, images)
+        return text
 
     try:
         text = await asyncio.to_thread(run)
@@ -3278,6 +3349,8 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
     timeout = int(CFG.chat_timeout)
 
+    want_reasoning = _reasoning_enabled(req)
+
     if req.stream:
         def sync_stream():
             try:
@@ -3298,21 +3371,58 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
                         },
                     },
                 })
-                yield _sse_event("content_block_start", {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                })
+                block_idx = 0
+                thinking_open = False
+                text_open = False
                 raw_out: list[str] = []
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id):
+                for kind, chunk in _iter_chat_stream_events(cookies, prompt, expires, timeout, acc_id):
+                    if kind == "reasoning":
+                        if not want_reasoning or not chunk:
+                            continue
+                        if text_open:
+                            continue
+                        if not thinking_open:
+                            thinking_open = True
+                            yield _sse_event("content_block_start", {
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            })
+                        for piece in _pace_text(chunk):
+                            yield _sse_event("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {"type": "thinking_delta", "thinking": piece},
+                            })
+                        continue
+                    if thinking_open and not text_open:
+                        yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        block_idx += 1
+                        thinking_open = False
+                    if not text_open:
+                        text_open = True
+                        yield _sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
                     raw_out.append(chunk)
                     for piece in _pace_text(chunk):
                         yield _sse_event("content_block_delta", {
                             "type": "content_block_delta",
-                            "index": 0,
+                            "index": block_idx,
                             "delta": {"type": "text_delta", "text": piece},
                         })
-                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                if thinking_open:
+                    yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                    block_idx += 1
+                if not text_open:
+                    yield _sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                 final_usage = _chat_usage(prompt, "".join(raw_out))
                 yield _sse_event("message_delta", {
                     "type": "message_delta",
@@ -3334,11 +3444,11 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
             headers=_usage_headers(_SSE_HEADERS),
         )
 
-    def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout, account_id=acc_id))
+    def run() -> tuple[str, str]:
+        return _collect_chat_with_reasoning(cookies, prompt, expires, timeout, acc_id)
 
     try:
-        text = await asyncio.to_thread(run)
+        text, reasoning_text = await asyncio.to_thread(run)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc))
     except MuseGenerationError as exc:
@@ -3347,12 +3457,16 @@ async def anthropic_messages(req: AnthropicMessagesRequest, response: Response =
     usage = _chat_usage(prompt, text)
     if response is not None:
         response.headers.update(_usage_headers())
+    blocks = []
+    if want_reasoning and reasoning_text:
+        blocks.append({"type": "thinking", "thinking": reasoning_text})
+    blocks.append({"type": "text", "text": text})
     return {
         "id": msg_id,
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
+        "content": blocks,
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {
