@@ -295,6 +295,8 @@ def chat_stream_via_rust(
     timeout: float,
     reference_images: list[str],
     stop_event=None,
+    session_id: str | None = None,
+    turn_meta: dict | None = None,
 ):
     """Delegate Noise chat NDJSON push stream to Rust worker and yield incremental text."""
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
@@ -310,6 +312,8 @@ def chat_stream_via_rust(
         "timeout": max(5.0, float(timeout)),
         "refs": refs_payload,
     }
+    if session_id:
+        payload["session_id"] = session_id
     with _get_session().post(
         f"{worker_url(client.engine.cfg)}/v1/chat/stream",
         json=payload,
@@ -332,6 +336,8 @@ def chat_stream_via_rust(
                 if txt:
                     yield txt
             elif etype == "done":
+                if turn_meta is not None and ev.get("session_id"):
+                    turn_meta["session_id"] = ev["session_id"]
                 return
             elif etype == "error":
                 _raise_worker_error(

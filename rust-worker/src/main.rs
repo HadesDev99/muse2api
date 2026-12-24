@@ -105,6 +105,8 @@ struct ChatReq {
     timeout: f64,
     #[serde(default)]
     refs: Vec<RefInput>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1093,7 +1095,13 @@ async fn run_chat_stream(
         }
     };
 
-    let init_sid = Uuid::new_v4().to_string();
+    let init_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let session_id = match post_chat_stream(
         &st,
         &mut conn,
@@ -1282,7 +1290,7 @@ async fn run_chat_stream(
         )
         .await;
     } else if !tx.is_closed() {
-        let _ = send_ndjson(&tx, json!({"type": "done"})).await;
+        let _ = send_ndjson(&tx, json!({"type": "done", "session_id": session_id})).await;
     }
 
     if let Some(s) = sub_sid {

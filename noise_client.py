@@ -1750,7 +1750,8 @@ class NoiseClient:
                 self.close()
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    session_id: str | None = None, turn_meta: dict | None = None):
         from engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
@@ -1761,10 +1762,15 @@ class NoiseClient:
             if rust_bridge.is_running(self.engine.cfg):
                 creds = self._fetch_credentials(force_refresh=False)
                 yielded = False
+                rust_kw = {}
+                if session_id:
+                    rust_kw["session_id"] = session_id
+                if turn_meta is not None:
+                    rust_kw["turn_meta"] = turn_meta
                 try:
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kw,
                     ):
                         yielded = True
                         yield piece
@@ -1776,7 +1782,7 @@ class NoiseClient:
                     creds = self._fetch_credentials(force_refresh=True)
                     for piece in rust_bridge.chat_stream_via_rust(
                         self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
+                        refs_list, stop_event=stop_event, **rust_kw,
                     ):
                         yield piece
                     return
@@ -1791,12 +1797,14 @@ class NoiseClient:
         self.connect(reuse_pool=True)
 
         uploaded_paths: list[str] = []
-        session_id = str(uuid.uuid4())
+        session_id = (session_id or "").strip() or str(uuid.uuid4())
         sub_sid: int | None = None
         can_reuse = False
         try:
             items, _, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id
 
             sent = ""
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))

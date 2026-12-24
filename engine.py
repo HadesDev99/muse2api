@@ -3025,7 +3025,8 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, reference_images: list[str] | None = None):
+                    stop_event=None, reference_images: list[str] | None = None,
+                    session_id: str | None = None, turn_meta: dict | None = None):
         """发一条消息，流式 yield 增量文本。
 
         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
@@ -3043,8 +3044,13 @@ class MuseEngine:
                     self, cookies, expires=expires, account_id=account_id,
                     proxy=self._resolve_proxy(account_id),
                 )
+                extra = {}
+                if session_id:
+                    extra["session_id"] = session_id
+                if turn_meta is not None:
+                    extra["turn_meta"] = turn_meta
                 for chunk in client.chat_stream(
-                    prompt, timeout=timeout, stop_event=stop_event, reference_images=refs,
+                    prompt, timeout=timeout, stop_event=stop_event, reference_images=refs, **extra,
                 ):
                     yielded = True
                     yield chunk
