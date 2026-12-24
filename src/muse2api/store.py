@@ -382,6 +382,7 @@ class Store:
             snap = self._small_pool_snap.get(aid)
             cur = (
                 bool(acc.get("enabled", True)),
+                bool(acc.get("video_enabled", True)),
                 bool(acc.get("cookies")),
                 acc.get("ok"),
                 float(acc.get("last_used") or 0.0),
@@ -585,6 +586,9 @@ class Store:
         if dq7:
             heapq.heappush(self._video_7d_expiry_heap, (dq7[0] + self.VIDEO_7D_WINDOW_SEC, aid))
 
+        if not acc.get("video_enabled", True):
+            return
+
         cool_until = int(acc.get("video_cooldown_until") or 0)
         if cool_until > cur:
             self._video_cooling_until[aid] = cool_until
@@ -630,7 +634,7 @@ class Store:
                 heapq.heappush(self._video_cooling_heap, (actual_until, aid))
                 continue
             self._video_cooling_until.pop(aid, None)
-            if aid in self._healthy_ids:
+            if aid in self._healthy_ids and acc.get("video_enabled", True):
                 cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
                 cutoff_7d = cur_int - self.VIDEO_7D_WINDOW_SEC
                 dq7 = self._video_7d_deque.get(aid)
@@ -1019,6 +1023,7 @@ class Store:
                 cutoff_24h = now - self.VIDEO_WINDOW_SEC
                 vts = [t for t in vts_7d if t > cutoff_24h]
                 v_until = int(a.get("video_cooldown_until") or 0)
+                item["video_enabled"] = bool(a.get("video_enabled", True))
                 item["video_24h_count"] = len(vts)
                 item["video_7d_count"] = len(vts_7d)
                 item["video_next_slot_at"] = (min(vts) + 86400) if vts else None

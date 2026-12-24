@@ -2010,7 +2010,7 @@ class NoiseClient:
         sub_sid: int | None = None
         can_reuse = False
         try:
-            items, _, uploaded_paths = self._prepare_items(
+            items, upload_hashes, uploaded_paths = self._prepare_items(
                 prompt, list(reference_images or ()), attachments=atts_list or None
             )
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
@@ -2022,6 +2022,85 @@ class NoiseClient:
             skipped_ids: set[str] = set()
             commentary_buf: dict[str, str] = {}
             last_status = ""
+            seen_media_paths: set[str] = set()
+            pending_media: list[tuple[str, dict]] = []
+
+            def _collect_media(ev_list: list[dict]):
+                if not emit_events:
+                    return
+                for exp in ("video", "image"):
+                    for cand in _extract_presentation_candidates(ev_list, exp):
+                        if cand["path"] not in seen_media_paths:
+                            seen_media_paths.add(cand["path"])
+                            pending_media.append((exp, cand))
+
+            def _flush_chat_media():
+                if not emit_events:
+                    return
+                nonlocal max_seq, sub_sid, can_reuse
+                if sub_sid is not None:
+                    self._send_reset(sub_sid)
+                    sub_sid = None
+                    can_reuse = False
+                if not pending_media and self.engine._media_status_pending(sent):
+                    idle_polls = 0
+                    hist_fail = 0
+                    while time.monotonic() < deadline:
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        try:
+                            hc, _, hb = self.request(
+                                "GET", f"/chat/history?limit=25&session_id={urllib.parse.quote(session_id)}",
+                                timeout=10.0,
+                            )
+                            if hc == 200:
+                                hist_fail = 0
+                                evs = (json.loads(hb.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
+                                fresh = []
+                                for e in evs:
+                                    try:
+                                        es = int(e.get("seq") or 0)
+                                        if es > max_seq:
+                                            max_seq = es
+                                            if turn_meta is not None:
+                                                turn_meta["seq"] = max_seq
+                                        if baseline_seq > 0 and 0 < es <= baseline_seq:
+                                            continue
+                                    except (TypeError, ValueError):
+                                        pass
+                                    fresh.append(e)
+                                _collect_media(fresh)
+                            else:
+                                hist_fail += 1
+                        except Exception:
+                            hist_fail += 1
+                        if pending_media or hist_fail >= 3:
+                            break
+                        if self._is_daemon_turn_idle():
+                            idle_polls += 1
+                            if idle_polls >= 2:
+                                break
+                        else:
+                            idle_polls = 0
+                        if self._sleep_cancelable(2.0, stop_event):
+                            return
+                if not pending_media:
+                    return
+                os.makedirs(self.engine.cfg.media_dir, exist_ok=True)
+                for exp, cand in pending_media:
+                    if time.monotonic() >= deadline or (stop_event is not None and stop_event.is_set()):
+                        break
+                    try:
+                        out = self._download_candidate(cand, exp, upload_hashes, deadline)
+                        if out:
+                            yield ("media", {
+                                "filename": out["filename"],
+                                "kind": out["kind"],
+                                "mime": out.get("mime") or "",
+                                "size": int(out.get("size") or 0),
+                            })
+                    except Exception:
+                        pass
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
@@ -2056,6 +2135,9 @@ class NoiseClient:
                             pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
+                            continue
+                        if evn == "delta.presentation":
+                            _collect_media([{"event_name": "delta.presentation", "payload": pl}])
                             continue
                         if evn == "agent.status":
                             if emit_events:
@@ -2098,16 +2180,21 @@ class NoiseClient:
                                         yield ("reasoning", comm_txt)
                                 continue
                             full_txt = self._extract_done_text(pl)
+                            _collect_media([{"event_name": "message.assistant", "display_text": full_txt, "payload": pl}])
                             if full_txt and not sent:
                                 sent = full_txt
                                 yield ("text", full_txt) if emit_events else full_txt
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
                             sub_cnt = int(pl.get("active_subagent_count") or 0)
-                            if st_val in ("completed", "failed", "idle") and sub_cnt == 0:
+                            ag_id = str(pl.get("agent_id") or "")
+                            root_id = str(pl.get("root_agent_id") or "")
+                            is_subagent_ev = bool(ag_id and root_id and ag_id != root_id)
+                            if not is_subagent_ev and st_val in ("completed", "failed", "idle") and sub_cnt == 0:
                                 self._send_reset(sub_sid)
                                 sub_sid = None
-                                if sent:
+                                if sent or pending_media:
+                                    yield from _flush_chat_media()
                                     can_reuse = True
                                     return
                                 break
@@ -2141,13 +2228,15 @@ class NoiseClient:
                             nd_buf += bc["data"].decode("utf-8", "replace")
                         if bc["end_body"]:
                             sub_sid = None
-                            if sent:
+                            if sent or pending_media:
+                                yield from _flush_chat_media()
                                 can_reuse = True
                                 return
                             break
                     elif ev["kind"] == "reset":
                         sub_sid = None
-                        if sent:
+                        if sent or pending_media:
+                            yield from _flush_chat_media()
                             return
                         break
 
@@ -2203,7 +2292,16 @@ class NoiseClient:
                                 turn_meta["seq"] = max_seq
                     except (TypeError, ValueError):
                         pass
-                if not asst_msgs:
+                fresh_evs = []
+                for e in events:
+                    try:
+                        es = int(e.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        es = 0
+                    if not baseline_seq or es == 0 or es > baseline_seq:
+                        fresh_evs.append(e)
+                _collect_media(fresh_evs)
+                if not asst_msgs and not pending_media:
                     continue
                 cur = "\n\n".join(
                     (e.get("display_text") or (e.get("payload") or {}).get("display_text") or "").strip()
@@ -2217,15 +2315,17 @@ class NoiseClient:
                     stable = 0
                     if delta:
                         yield ("text", delta) if emit_events else delta
-                elif sent:
+                elif sent or pending_media:
                     stable += 1
                     if all_ready and stable >= 3 and self._is_daemon_turn_idle():
+                        yield from _flush_chat_media()
                         can_reuse = True
                         return
                     if all_ready and stable >= 12:
+                        yield from _flush_chat_media()
                         can_reuse = True
                         return
-            if not sent:
+            if not sent and not pending_media:
                 raise MuseGenerationError("Timed out waiting for Muse reply")
         finally:
             if sub_sid is not None:

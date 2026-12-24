@@ -66,7 +66,9 @@ export interface Account {
   one_tap_ready?: boolean
   quota?: AccountQuota | null
   invite?: AccountInviteInfo | null
+  video_enabled?: boolean
   video_24h_count?: number | null
+  video_7d_count?: number | null
   video_next_slot_at?: number | null
   video_cooldown_until?: number | null
   video_cooldown_left?: number | null
@@ -95,6 +97,7 @@ export interface RuntimeSettings {
   thread_cache_enabled: boolean
   auto_delete_threads: boolean
   mcp_enabled: boolean
+  rtk_compress_enabled?: boolean
   estimate_usage: boolean
   queue_timeout: number
   image_timeout: number
@@ -325,4 +328,20 @@ export interface InviteRow {
   invite_link?: string | null
   checked_at?: number | null
   error?: string | null
+}
+
+export interface CliToolEntry {
+  id: string
+  name: string
+  protocol: string
+  config_path: string
+  installed: boolean
+  connected: boolean
+  has_backup: boolean
+  snippet: string
+}
+
+export interface CliToolsResponse {
+  local_supported: boolean
+  tools: CliToolEntry[]
 }

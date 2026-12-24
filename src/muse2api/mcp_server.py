@@ -58,6 +58,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "muse_generate_video",
+        "description": "Generate a video (4 to 30s) with Muse Video from text or reference media.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["prompt"],
+            "properties": {
+                "prompt": {"type": "string", "description": "Video generation prompt"},
+                "duration": {"type": "integer", "description": "Video duration in seconds (4 to 30, default 5)"},
+                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio (16:9, 9:16, 1:1, 4:3, 3:4, 21:9)"},
+                "reference_images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of reference image/video URLs or data URLs",
+                },
+                "video_mode": {"type": "string", "description": "Optional mode: edit or extend"},
+            },
+        },
+    },
+    {
         "name": "muse_quota",
         "description": "Inspect Muse2API account pool status and cached quota summary.",
         "inputSchema": {
@@ -141,7 +160,7 @@ def forward_mcp_http(
     line: str,
     url: str | None = None,
     api_key: str | None = None,
-    timeout: float = 300.0,
+    timeout: float = 600.0,
 ) -> str | None:
     """Forward one JSON-RPC line to Muse2API POST /mcp and return response JSON line (or None for 202)."""
     req_id: Any = None
@@ -151,7 +170,12 @@ def forward_mcp_http(
             req_id = parsed_req.get("id")
     except Exception:
         pass
-    target = (url or os.environ.get("MUSE2API_URL") or "http://127.0.0.1:18610/mcp").rstrip("/")
+    target = (
+        url
+        or os.environ.get("MUSE2API_URL")
+        or os.environ.get("MUSE2API_BASE_URL")
+        or "http://127.0.0.1:18610/mcp"
+    ).rstrip("/")
     if not target.endswith("/mcp"):
         target = f"{target}/mcp"
     headers = {"Content-Type": "application/json"}

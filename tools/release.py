@@ -60,6 +60,7 @@ RELEASE_PYTHON_TESTS = (
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
+    "test_agent_compat.py",
     "test_runtime_settings.py",
     "test_release_tooling.py",
 )

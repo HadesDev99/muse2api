@@ -2975,7 +2975,8 @@ class MuseEngine:
             r"\b(?:video|clip|image|picture|animation)\b|"
             r"(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|"
             r"(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|"
-            r"(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi", text, re.I))
+            r"(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi|"
+            r"(?:đã\s*gửi\s*tạo|khi\s*có\s*file\s*(?:mình|tôi)?\s*sẽ\s*gửi|xong\s*(?:mình|tôi)?\s*(?:sẽ\s*)?gửi)", text, re.I))
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
@@ -3003,10 +3004,10 @@ class MuseEngine:
         """True only when the reply blames a temporary outage of Muse's media service."""
         if cls._parse_err_tag(text) == "BUSY":
             return True
-        clean = cls._clean_model_text(text, limit=2000)
-        if not clean or cls._media_quota_exhausted(clean) or cls._media_region_blocked(clean):
+        if cls._media_quota_exhausted(text) or cls._media_region_blocked(text):
             return False
-        if cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
             return False
         return bool(cls._SERVICE_BUSY_RE.search(clean))
 

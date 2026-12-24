@@ -1009,6 +1009,7 @@ export function App() {
                   toolProtocolEnabled={Boolean(runtimeSettings?.tool_protocol)}
                   repoUrl={repoStatus?.repo_url}
                   repoRef={repoStatus?.repo_ref}
+                  api={api}
                   tr={tr}
                 />
               </div>

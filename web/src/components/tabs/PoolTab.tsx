@@ -21,6 +21,8 @@ import {
   Trash2,
   Upload,
   Users,
+  Video,
+  VideoOff,
   XCircle,
   Zap,
 } from "lucide-react"
@@ -309,6 +311,20 @@ export function PoolTab({
     }
   }
 
+  const handleToggleVideo = async (a: Account) => {
+    const next = a.video_enabled === false
+    try {
+      await api(`/admin/accounts/${encodeURIComponent(a.id)}`, {
+        method: "PATCH",
+        body: { video_enabled: next },
+      })
+      toast.success(tr(next ? "toast_video_enabled" : "toast_video_disabled"))
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    }
+  }
+
   const handleResetVm = async (a: Account) => {
     setResetVmBusyId(a.id)
     toast.info(tr("toast_resetting_vm", { name: a.label }))
@@ -375,6 +391,7 @@ export function PoolTab({
   const renderQuota = (a: Account) => {
     const q = a.quota
     const vCount = a.video_24h_count
+    const v7Count = a.video_7d_count
     const vCls =
       vCount != null && vCount >= 30
         ? "text-red-500"
@@ -385,7 +402,9 @@ export function PoolTab({
     const vLine =
       vCount != null ? (
         <div className={`font-mono text-[10px] ${vCls}`}>
-          {tr("quota_video_24h", { n: vCount })}
+          {v7Count != null
+            ? tr("quota_video_counts", { n: vCount, w: v7Count })
+            : tr("quota_video_24h", { n: vCount })}
         </div>
       ) : null
 
@@ -640,6 +659,12 @@ export function PoolTab({
                           </Tooltip>
                         )}
 
+                        {a.enabled && a.video_enabled === false && (
+                          <Badge variant="secondary" className="cursor-default">
+                            {tr("status_video_off")}
+                          </Badge>
+                        )}
+
                         {a.essential_ok === false && (
                           <Badge variant="destructive">{tr("status_missing_core")}</Badge>
                         )}
@@ -822,6 +847,10 @@ export function PoolTab({
                             >
                               <RefreshCw />
                               <span>{tr("btn_reset_vm")}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onSelect={() => void handleToggleVideo(a)}>
+                              {a.video_enabled === false ? <Video /> : <VideoOff />}
+                              <span>{tr(a.video_enabled === false ? "btn_enable_video" : "btn_disable_video")}</span>
                             </DropdownMenuItem>
                             {(a.video_cooldown_left || 0) > 0 && (
                               <DropdownMenuItem onSelect={() => void handleClearCooldown(a)}>

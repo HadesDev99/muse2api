@@ -448,4 +448,19 @@ with tempfile.TemporaryDirectory() as home:
     mock_chat_q.assert_called_once()
     print("PASS: rolling 7d video cooldown, single-counted chat, and non-interfering async HTTP quota refresh")
 
+    # 13. Per-account video_enabled=False excludes account from Video while keeping Image & Chat active.
+    app.store.update_account(a1["id"], video_enabled=False)
+    app.store.update_account(a2["id"], video_enabled=False)
+    app.store.update_account(a3["id"], video_enabled=False)
+    app.store.update_account(a4["id"], video_enabled=False)
+    assert app.store.pick_account(kind="video", record_use=False) is None
+    assert not app.store.has_non_cooling_video_account()
+    assert app.store.pick_account(kind="image", record_use=False) is not None
+    assert app.store.pick_account(kind="chat", record_use=False) is not None
+    app.store.update_account(a2["id"], video_enabled=True)
+    app.store.clear_video_cooldown(a2["id"])
+    picked_vid = app.store.pick_account(kind="video", record_use=False)
+    assert picked_vid and picked_vid["id"] == a2["id"]
+    print("PASS: per-account video_enabled=False isolates Video without blocking Image/Chat")
+
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

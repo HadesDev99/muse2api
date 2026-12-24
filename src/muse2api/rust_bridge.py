@@ -362,6 +362,7 @@ def chat_stream_via_rust(
         "prompt": prompt,
         "timeout": max(5.0, float(timeout)),
         "refs": refs_payload,
+        "media_dir": str(getattr(client.engine.cfg, "media_dir", "") or ""),
     }
     if emit_events:
         payload["emit_events"] = True
@@ -394,6 +395,14 @@ def chat_stream_via_rust(
                 txt = ev.get("text")
                 if txt and emit_events:
                     yield ("reasoning", txt)
+            elif etype == "media":
+                if emit_events and ev.get("filename"):
+                    yield ("media", {
+                        "filename": str(ev["filename"]),
+                        "kind": str(ev.get("kind") or "image"),
+                        "mime": str(ev.get("mime") or ""),
+                        "size": int(ev.get("size") or 0),
+                    })
             elif etype == "done":
                 if turn_meta is not None:
                     if ev.get("session_id"):

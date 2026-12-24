@@ -43,7 +43,7 @@ function formatTaskErrorReport(
 ): string {
   const errText = translateServerMessage(item.error, lang)
   const rawErr = (item.error || "").trim()
-  const netLabel = acc?.proxy?.server ? maskProxyServer(acc.proxy.server) : tr("proxy_default")
+  const netLabel = acc ? (acc.proxy?.server ? maskProxyServer(acc.proxy.server) : tr("proxy_default")) : "unknown"
   const quotaPct =
     acc?.quota?.found && acc.quota.weekly_used_pct != null ? `, Quota: ${acc.quota.weekly_used_pct}%` : ""
   const elapsed = item.total_elapsed != null ? ` (${Number(item.total_elapsed).toFixed(1)}s)` : ""

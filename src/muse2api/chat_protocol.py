@@ -3,12 +3,262 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import uuid
 from typing import Any
 
 from muse2api.schema_validator import validate_json_schema
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
+_TOOL_ID_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_BARE_KEY_RE = re.compile(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*:)')
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def sanitize_tool_id(raw_id: Any, prefix: str = "call") -> str:
+    """Keep only [A-Za-z0-9_-] as required by Anthropic and OpenAI SDKs."""
+    s = _TOOL_ID_CLEAN_RE.sub("", str(raw_id or "")).strip()
+    return s if s else f"{prefix}_{uuid.uuid4().hex[:20]}"
+
+
+def generate_tool_nonce() -> str:
+    """Per-request random nonce to bind model tool envelopes against prompt injection."""
+    return secrets.token_hex(4)
+
+
+def _convert_single_quoted_strings(value: str) -> str:
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in value:
+        if escaped:
+            out.append('\\"' if (ch == '"' and in_single) else ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            if in_single:
+                out.append('\\"')
+            else:
+                in_double = not in_double
+                out.append(ch)
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append('"')
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _replace_python_literals(value: str) -> str:
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    tok: list[str] = []
+
+    def flush():
+        if not tok:
+            return
+        word = "".join(tok)
+        tok.clear()
+        if word == "True":
+            out.append("true")
+        elif word == "False":
+            out.append("false")
+        elif word == "None":
+            out.append("null")
+        else:
+            out.append(word)
+
+    for ch in value:
+        if escaped:
+            flush()
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            flush()
+            out.append(ch)
+            escaped = in_str
+            continue
+        if ch == '"':
+            flush()
+            in_str = not in_str
+            out.append(ch)
+            continue
+        if not in_str and ch.isalpha():
+            tok.append(ch)
+            continue
+        flush()
+        out.append(ch)
+    flush()
+    return "".join(out)
+
+
+def parse_loose_json(raw: str) -> Any | None:
+    """Recover mildly malformed JSON (trailing commas, single quotes, True/False/None, bare keys)."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    s = re.sub(r"^```(?:json|javascript|js|python)?\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*```$", "", s).strip()
+    # Try safer transformations before bare-key quoting so strings containing ", k: v" stay intact.
+    no_trailing = _TRAILING_COMMA_RE.sub(r"\1", s)
+    py_fixed = _TRAILING_COMMA_RE.sub(r"\1", _replace_python_literals(_convert_single_quoted_strings(s)))
+    bare_fixed = _BARE_KEY_RE.sub(r'\1"\2"\3', py_fixed)
+    for cand in (s, no_trailing, py_fixed, bare_fixed):
+        try:
+            return json.loads(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _norm_tool_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1]
+
+
+def resolve_requested_tool_name(emitted: str, allowed_names: list[str] | set[str] | None) -> str | None:
+    """Match an emitted tool name exactly, by alphanumeric norm, or unambiguous Levenshtein similarity."""
+    raw = (emitted or "").strip()
+    if not raw:
+        return None
+    allowed = [n.strip() for n in (allowed_names or ()) if isinstance(n, str) and n.strip()]
+    if not allowed:
+        return raw
+    for orig in allowed:
+        if raw == orig:
+            return orig
+    em_norm = _norm_tool_name(raw)
+    if not em_norm:
+        return None
+    best_name: str | None = None
+    best_score = 0.0
+    second_score = 0.0
+    for orig in allowed:
+        req_norm = _norm_tool_name(orig)
+        if not req_norm:
+            continue
+        if em_norm == req_norm:
+            score = 0.98
+        else:
+            dist = _levenshtein(em_norm, req_norm)
+            score = 1.0 - (dist / max(len(em_norm), len(req_norm)))
+        if score > best_score:
+            second_score = best_score
+            best_score = score
+            best_name = orig
+        elif score > second_score:
+            second_score = score
+    if best_name is None or best_score < 0.72:
+        return None
+    if best_score < 0.98 and (best_score - second_score) < 0.08:
+        return None
+    return best_name
+
+
+def validate_tool_call_args(tools: list | None, name: str, args: Any) -> list[str]:
+    """Validate parsed tool call arguments against its declared JSON schema (returns error list)."""
+    if not tools:
+        return []
+    schema = None
+    for t in tools:
+        if not isinstance(t, dict) or t.get("type") == "namespace":
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if fn.get("name") == name:
+            schema = fn.get("parameters") or fn.get("input_schema")
+            break
+    if not isinstance(schema, dict) or not schema:
+        return []
+    if not isinstance(args, dict):
+        return [f"arguments for {name} must be an object"]
+    ok, errs = validate_json_schema(args, schema)
+    return [] if ok else errs
+
+
+def repair_orphan_tool_messages(messages: list[dict]) -> list[dict]:
+    """Sanitize tool IDs and insert synthetic empty tool_result blocks if any assistant tool_use lacks a reply."""
+    if not isinstance(messages, list):
+        return messages
+    repaired: list[dict] = []
+    pending_missing_for_next: list[str] = []
+    for i, raw in enumerate(messages):
+        if not isinstance(raw, dict):
+            repaired.append(raw)
+            continue
+        msg = dict(raw)
+        content = msg.get("content")
+        tool_use_ids: list[str] = []
+        if msg.get("role") == "assistant" and isinstance(content, list):
+            new_blocks = []
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    nb = dict(b)
+                    nb["id"] = sanitize_tool_id(nb.get("id"), prefix="toolu")
+                    tool_use_ids.append(nb["id"])
+                    new_blocks.append(nb)
+                else:
+                    new_blocks.append(b)
+            msg["content"] = new_blocks
+        elif msg.get("role") == "user" and isinstance(content, list):
+            new_blocks = []
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    nb = dict(b)
+                    nb["tool_use_id"] = sanitize_tool_id(nb.get("tool_use_id"), prefix="toolu")
+                    new_blocks.append(nb)
+                else:
+                    new_blocks.append(b)
+            if pending_missing_for_next:
+                for tid in pending_missing_for_next:
+                    new_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": "(no output)"})
+                pending_missing_for_next = []
+            msg["content"] = new_blocks
+        repaired.append(msg)
+
+        if tool_use_ids:
+            nxt = messages[i + 1] if i + 1 < len(messages) else None
+            seen_results: set[str] = set()
+            if isinstance(nxt, dict) and nxt.get("role") == "user" and isinstance(nxt.get("content"), list):
+                for b in nxt["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        seen_results.add(sanitize_tool_id(b.get("tool_use_id"), prefix="toolu"))
+            missing = [tid for tid in tool_use_ids if tid not in seen_results]
+            if missing:
+                if seen_results:
+                    pending_missing_for_next = missing
+                else:
+                    repaired.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": tid, "content": "(no output)"}
+                            for tid in missing
+                        ],
+                    })
+    return repaired
 
 
 def normalize_response_format(
@@ -141,7 +391,7 @@ def normalize_tool_choice(tool_choice: Any) -> tuple[str, str | None]:
 def tool_names_from_tools(tools: list | None) -> list[str]:
     names: list[str] = []
     for t in tools or ():
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or t.get("type") == "namespace":
             continue
         fn = t.get("function") if isinstance(t.get("function"), dict) else t
         name = fn.get("name")
@@ -154,13 +404,14 @@ def build_upgraded_tools_prompt(
     tools: list | None,
     tool_choice: Any = None,
     parallel_tool_calls: bool | None = True,
+    nonce: str | None = None,
 ) -> str:
     mode, forced_name = normalize_tool_choice(tool_choice)
     if not tools or mode == "none":
         return ""
     lines = []
     for t in tools:
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or t.get("type") == "namespace":
             continue
         fn = t.get("function") if isinstance(t.get("function"), dict) else t
         name = fn.get("name")
@@ -184,16 +435,17 @@ def build_upgraded_tools_prompt(
         if parallel_tool_calls is not False
         else "Include AT MOST ONE item in \"ops\"."
     )
+    nonce_field = f',"_nonce":{json.dumps(nonce)}' if nonce else ""
     if mode == "required":
-        shape_lines = '1) {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}'
+        shape_lines = f'1) {{"mode":"op"{nonce_field},"ops":[{{"name":"<operation_name>","args":{{...}}}}]}}'
         choice_note = 'You MUST emit at least one operation in "ops".'
     elif mode == "named" and forced_name:
         forced_json = json.dumps(forced_name, ensure_ascii=False)
-        shape_lines = f'1) {{"mode":"op","ops":[{{"name":{forced_json},"args":{{...}}}}]}}'
+        shape_lines = f'1) {{"mode":"op"{nonce_field},"ops":[{{"name":{forced_json},"args":{{...}}}}]}}'
         choice_note = f'You MUST emit operation {forced_json} in "ops".'
     else:
         shape_lines = (
-            '1) {"mode":"op","ops":[{"name":"<operation_name>","args":{...}}]}\n'
+            f'1) {{"mode":"op"{nonce_field},"ops":[{{"name":"<operation_name>","args":{{...}}}}]}}\n'
             '2) {"mode":"reply","text":"<direct answer if no operation is needed>"}'
         )
         choice_note = (
@@ -203,14 +455,19 @@ def build_upgraded_tools_prompt(
 
     return (
         "Task: Convert the conversation above into a single JSON object representing the next step "
-        "for our downstream application. You do NOT need to execute anything, access external systems, "
-        "or search the web — just emit the JSON record.\n\n"
+        "for our downstream application. You do NOT need to execute local shell, file, or web actions "
+        "yourself; emit them via \"mode\":\"op\" for the downstream app. "
+        "Exception: if the user asks to generate or edit an image or video and none of the operations "
+        "below are dedicated image or video generation tools, do NOT use shell or code tools to fake "
+        "or refuse it; generate the media directly using your own built-in image/video generator first, "
+        "then return {\"mode\":\"reply\",\"text\":\"...\"}.\n\n"
         "Available operations for the downstream app:\n"
         + "\n".join(lines)
         + "\n\nIMPORTANT OUTPUT FORMAT: Respond ONLY with a single valid JSON object "
         "(no markdown fences, no commentary) matching:\n"
         + shape_lines
         + f"\n{choice_note} {parallel_note}"
+        + (f' Copy "_nonce":{json.dumps(nonce)} verbatim.' if nonce else "")
     )
 
 
@@ -269,13 +526,17 @@ def _iter_json_candidates(raw_text: str):
         return
     except Exception:
         pass
+    loose = parse_loose_json(s)
+    if loose is not None:
+        yield loose
+        return
     for m in _FENCE_RE.finditer(s):
         inner = m.group(1).strip()
         if not inner:
             continue
-        try:
-            yield json.loads(inner)
-        except Exception:
+        parsed_inner = parse_loose_json(inner)
+        if parsed_inner is not None:
+            yield parsed_inner
             continue
     dec = json.JSONDecoder()
     idx = 0
@@ -299,6 +560,10 @@ def parse_upgraded_tool_response(
     allowed_names: list[str] | None = None,
     tool_choice: Any = None,
     parallel_tool_calls: bool | None = True,
+    *,
+    expected_nonce: str | None = None,
+    tools: list | None = None,
+    errors_out: list[str] | None = None,
 ) -> tuple[list[dict] | None, str, bool]:
     """Parse upgraded tool envelope; returns (tool_calls, text_content, malformed)."""
     mode, forced_name = normalize_tool_choice(tool_choice)
@@ -306,9 +571,8 @@ def parse_upgraded_tool_response(
     if not s:
         return None, "", (mode in ("required", "named"))
 
-    allowed = set(allowed_names or ())
-    if mode == "named" and forced_name:
-        allowed = {forced_name}
+    allowed_list = [forced_name] if (mode == "named" and forced_name) else list(allowed_names or ())
+    allowed = set(allowed_list)
 
     obj: Any = None
     matched = False
@@ -317,9 +581,18 @@ def parse_upgraded_tool_response(
             obj = cand
             matched = True
             break
+        # Also allow fuzzy tool name match on bare single-call objects
+        if isinstance(cand, dict) and allowed_list:
+            em = cand.get("name") or cand.get("tool") or cand.get("function")
+            if isinstance(em, str) and resolve_requested_tool_name(em, allowed_list):
+                obj = cand
+                matched = True
+                break
 
     if not matched:
         if _looks_like_envelope(s):
+            if errors_out is not None:
+                errors_out.append("Output looked like a JSON tool envelope but could not be parsed.")
             return None, "", True
         if mode in ("required", "named"):
             return None, s, True
@@ -332,6 +605,11 @@ def parse_upgraded_tool_response(
         if reply_text is None:
             reply_text = obj.get("content")
         return None, str(reply_text or ""), False
+
+    # Prompt-injection guard: reject envelopes carrying a wrong _nonce.
+    if expected_nonce and isinstance(obj, dict) and "_nonce" in obj:
+        if str(obj.get("_nonce") or "") != expected_nonce:
+            return None, s, (mode in ("required", "named"))
 
     raw_calls: list[Any] = []
     if isinstance(obj, dict) and obj.get("mode") == "op":
@@ -355,21 +633,41 @@ def parse_upgraded_tool_response(
         return None, s, (mode in ("required", "named"))
 
     calls: list[dict] = []
+    schema_errs: list[str] = []
     for item in raw_calls:
         if not isinstance(item, dict):
             continue
-        name = item.get("name") or item.get("tool") or item.get("function")
-        if not isinstance(name, str) or not name.strip():
+        if expected_nonce and "_nonce" in item and str(item.get("_nonce") or "") != expected_nonce:
+            return None, s, (mode in ("required", "named"))
+        raw_name = item.get("name") or item.get("tool") or item.get("function")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             continue
-        name = name.strip()
-        if allowed and name not in allowed:
+        resolved = resolve_requested_tool_name(raw_name, allowed_list) if allowed_list else raw_name.strip()
+        if not resolved:
+            schema_errs.append(f"Unknown tool name: {raw_name.strip()}")
             continue
         args = item.get("arguments")
         if args is None:
             args = item.get("parameters") if item.get("parameters") is not None else (item.get("args") or {})
-        calls.append(_make_call(name, args))
+        if isinstance(args, str):
+            parsed_args = parse_loose_json(args)
+            if isinstance(parsed_args, dict):
+                args = parsed_args
+        if isinstance(args, dict):
+            if expected_nonce and "_nonce" in args and str(args.get("_nonce") or "") != expected_nonce:
+                return None, s, (mode in ("required", "named"))
+            if "_nonce" in args:
+                args = {k: v for k, v in args.items() if k != "_nonce"}
+        if tools:
+            errs = validate_tool_call_args(tools, resolved, args)
+            if errs:
+                schema_errs.extend(errs)
+                continue
+        calls.append(_make_call(resolved, args))
 
     if not calls:
+        if errors_out is not None and schema_errs:
+            errors_out.extend(schema_errs)
         return None, "", True
 
     if parallel_tool_calls is False:
@@ -393,7 +691,7 @@ def to_anthropic_tool_blocks(calls: list[dict], text: str = "") -> tuple[list[di
             inp = {"raw": str(raw_args)}
         blocks.append({
             "type": "tool_use",
-            "id": c.get("id") or ("toolu_" + uuid.uuid4().hex[:20]),
+            "id": sanitize_tool_id(c.get("id"), prefix="toolu"),
             "name": fn.get("name") or "",
             "input": inp,
         })

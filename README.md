@@ -24,7 +24,7 @@ Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium n
 - **SQLite WAL và bộ lập lịch chỉ mục tốc độ cao**: Toàn bộ pool tài khoản và lịch sử tác vụ lưu trong `data/muse2api.db` (tự động di chuyển dữ liệu từ `accounts.json` / `tasks.json` cũ khi nâng cấp). Tra cứu tài khoản `O(1)`, chọn tài khoản ảnh/video theo ưu tiên LRU + hạn mức video 24 giờ trong `O(log N)`, ghi đĩa gom lô theo nhóm bản ghi thay đổi.
 - **Kho Proxy tích hợp (WireGuard + HTTP/SOCKS5)**: Nhập tệp WireGuard `.conf` (tự chuẩn hóa về IPv4 + DNS `1.1.1.1`, chặn trùng `PrivateKey`, chạy qua `wireproxy` gọn nhẹ) hoặc danh sách HTTP/SOCKS5, đo độ trễ IP đầu ra và gán tự động 1:1 vào từng tài khoản ngay trên giao diện quản trị.
 - **Muse Video 2 và Muse Image 2**: Hỗ trợ `muse-video-2.0` và `muse-image-2.0` (cùng bí danh `-2`), tạo clip đơn dài **4 đến 30 giây** (720p, 24fps, có âm thanh gốc đồng bộ), đủ **6 tỉ lệ khung hình** (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`), thẻ tham chiếu `@Image1` / `@Video1` / `@Audio1`, chế độ `video_mode` (`edit` / `extend`), cơ chế tạm nghỉ 24 giờ cho tài khoản hết lượt video và đổi tài khoản tức thì ngay trong cùng tác vụ.
-- **Tương thích cả OpenAI lẫn Anthropic**: Hỗ trợ `/v1/chat/completions`, `/v1/responses`, `/v1/messages` (Anthropic, chấp nhận cả `Authorization: Bearer` và `x-api-key`), `/v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` (+ `/content`) và `/v1/videos` (+ `/content`).
+- **Tương thích đa chuẩn AI Agent (OpenAI, Anthropic, Gemini & MCP)**: Hỗ trợ `/v1/chat/completions`, `/v1/responses` (+ `/compact`), `/v1/messages` (+ `/count_tokens`, chấp nhận cả `Authorization: Bearer` và `x-api-key`), Gemini gốc `/v1beta/models` (`:generateContent`, `:streamGenerateContent`), MCP Server `/mcp` (+ Stdio CLI), `/v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` (+ `/content`) và `/v1/videos` (+ `/content`). Xem kết quả kiểm thử thực tế trên 13 AI Coding Agent, 5 SDK/Framework, Claude Desktop MCP và Cloudflare Tunnel tại [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md).
 - **Giao diện quản trị mô đun hóa & Công cụ nhập tài khoản đa dạng**: Bảng quản trị thanh bên mới (React + shadcn/ui) hỗ trợ Tiếng Việt / English, hiển thị trực tiếp trạng thái Rust Engine, tích hợp Đăng nhập có hướng dẫn qua luồng màn hình web, Tự động nhập tài khoản hàng loạt, Xuất mã mời, Cài đặt runtime lưu bền vững, Tài liệu Skill 1 chạm và Thư viện media tự dọn tệp cũ theo ngày.
 - **Gia cố bảo mật mặc định**: So khớp API Key thời gian hằng số (`hmac.compare_digest`), header `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` trên `/v1/media/*` (chặn XSS từ SVG/HTML), giới hạn `timeout` an toàn (`10` đến `600` giây), yêu cầu xác thực cho `/admin/update/check`, khóa quyền `chmod 600` khi ghi `.env`, và mặc định Docker chỉ mở trên `127.0.0.1`.
 
@@ -50,7 +50,7 @@ FastAPI Gateway (:18610) + SQLite WAL (data/muse2api.db)
 ├── web/                 # Mã nguồn giao diện quản trị (React + Vite + shadcn/ui)
 ├── desktop/             # Ứng dụng Desktop Tauri v2 cho macOS và Windows
 ├── skills/muse2api/     # Bộ Agent Skill công khai (SKILL.md dùng qua curl)
-├── docs/                # Tài liệu kỹ thuật chi tiết (hàng đợi, báo cáo phiên bản)
+├── docs/                # Tài liệu kỹ thuật chi tiết (hàng đợi, báo cáo phiên bản, báo cáo tương thích Agent)
 ├── deploy/              # Cấu hình triển khai systemd và Nginx
 ├── tools/               # Công cụ build giao diện, đóng gói và quy trình release qua PR
 └── tests/               # Bộ kiểm thử offline (Python, Node.js, Chromium layout)
@@ -362,7 +362,7 @@ Các tùy chọn nâng cao trên `/v1/videos`: `video_mode` (`edit` hoặc `exte
 | `MUSE2API_CHROMIUM` | Tự tìm | Đường dẫn tệp thực thi Chromium/Chrome |
 | `MUSE2API_CDP_PORT` | `19210` | Cổng giao tiếp CDP nội bộ |
 
-Xem thêm tài liệu chi tiết về hàng đợi tại [docs/GENERATION_QUEUE.md](docs/GENERATION_QUEUE.md), báo cáo phiên bản tại [docs/VERSION_REPORTING.md](docs/VERSION_REPORTING.md), quy trình đóng góp tại [CONTRIBUTING.md](CONTRIBUTING.md) và chính sách bảo mật tại [SECURITY.md](SECURITY.md).
+Xem thêm tài liệu chi tiết về báo cáo tương thích 13 AI Coding Agent & 5 SDK/Framework tại [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md), hàng đợi tại [docs/GENERATION_QUEUE.md](docs/GENERATION_QUEUE.md), báo cáo phiên bản tại [docs/VERSION_REPORTING.md](docs/VERSION_REPORTING.md), quy trình đóng góp tại [CONTRIBUTING.md](CONTRIBUTING.md) và chính sách bảo mật tại [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -381,6 +381,8 @@ PYTHONPATH=src python tests/test_noise_client.py
 PYTHONPATH=src python tests/test_proxy_pool.py
 PYTHONPATH=src python tests/test_muse_v2_models.py
 PYTHONPATH=src python tests/test_ref_image_safety.py
+PYTHONPATH=src python tests/test_agent_compat.py
+PYTHONPATH=src python tests/test_mcp_server.py
 
 # Kiểm thử giao diện Việt hóa & Xử lý lỗi Admin UI
 node tests/test_vi_localization.mjs

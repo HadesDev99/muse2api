@@ -164,6 +164,7 @@ export function SettingsTab({
     thread_cache_enabled: runtimeSettings?.thread_cache_enabled ?? true,
     auto_delete_threads: runtimeSettings?.auto_delete_threads ?? true,
     mcp_enabled: runtimeSettings?.mcp_enabled ?? true,
+    rtk_compress_enabled: runtimeSettings?.rtk_compress_enabled ?? true,
     estimate_usage: runtimeSettings?.estimate_usage ?? false,
     queue_timeout: runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout ?? 3600,
     image_timeout: runtimeSettings?.image_timeout ?? statusConfig?.image_timeout ?? 240,
@@ -377,6 +378,7 @@ export function SettingsTab({
       | "thread_cache_enabled"
       | "auto_delete_threads"
       | "mcp_enabled"
+      | "rtk_compress_enabled"
       | "estimate_usage"
     >
     labelKey: TextKey
@@ -412,6 +414,12 @@ export function SettingsTab({
       labelKey: "opt_mcp_label",
       descKey: "opt_mcp_desc",
       testId: "switch-mcp-enabled",
+    },
+    {
+      field: "rtk_compress_enabled",
+      labelKey: "opt_rtk_label",
+      descKey: "opt_rtk_desc",
+      testId: "switch-rtk-compress",
     },
     {
       field: "estimate_usage",

@@ -115,6 +115,8 @@ struct ChatReq {
     session_id: Option<String>,
     #[serde(default)]
     baseline_seq: i64,
+    #[serde(default)]
+    media_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -1108,6 +1110,25 @@ fn extract_status_text(pl: &Value) -> Option<String> {
     Some(text.to_string())
 }
 
+fn collect_chat_media(
+    ev_wrap: &Value,
+    enabled: bool,
+    seen_media: &mut HashSet<String>,
+    pending_media: &mut Vec<(&'static str, Candidate)>,
+) {
+    if !enabled {
+        return;
+    }
+    let slice = std::slice::from_ref(ev_wrap);
+    for expect in ["video", "image"] {
+        for cand in extract_candidates(slice, expect) {
+            if seen_media.insert(cand.path.clone()) {
+                pending_media.push((expect, cand));
+            }
+        }
+    }
+}
+
 async fn run_chat_stream(
     st: Arc<AppState>,
     req: ChatReq,
@@ -1127,7 +1148,7 @@ async fn run_chat_stream(
         }
     };
 
-    let (items, _, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
+    let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
         Err(e) => {
             conn.close().await;
@@ -1163,6 +1184,18 @@ async fn run_chat_stream(
             return;
         }
     };
+
+    let media_dir_opt: Option<PathBuf> = {
+        let trimmed = req.media_dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    };
+    let collect_enabled = media_dir_opt.is_some();
+    let mut seen_media: HashSet<String> = HashSet::new();
+    let mut pending_media: Vec<(&'static str, Candidate)> = Vec::new();
 
     let mut sent = String::new();
     let mut sub_sid: Option<u64> = None;
@@ -1205,6 +1238,11 @@ async fn run_chat_stream(
                     }
                 }
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if evn == "delta.presentation" {
+                    let ev_wrap = json!({"event_name": "delta.presentation", "payload": pl});
+                    collect_chat_media(&ev_wrap, collect_enabled, &mut seen_media, &mut pending_media);
+                    continue;
+                }
                 if evn == "agent.status" {
                     if let Some(st_txt) = extract_status_text(pl) {
                         if st_txt != last_status {
@@ -1264,6 +1302,8 @@ async fn run_chat_stream(
                         continue;
                     }
                     let full = extract_done_text(pl);
+                    let ev_wrap = json!({"event_name": "message.assistant", "display_text": full, "payload": pl});
+                    collect_chat_media(&ev_wrap, collect_enabled, &mut seen_media, &mut pending_media);
                     if !full.is_empty() && sent.is_empty() {
                         sent = full.clone();
                         let _ = send_ndjson(&tx, json!({"type": "delta", "text": full})).await;
@@ -1271,11 +1311,14 @@ async fn run_chat_stream(
                 } else if evn == "task.status" {
                     let st_val = pl.get("status").and_then(|v| v.as_str()).unwrap_or("");
                     let sub_cnt = pl.get("active_subagent_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
+                    let agent_id = pl.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let root_id = pl.get("root_agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_subagent_ev = !agent_id.is_empty() && !root_id.is_empty() && agent_id != root_id;
+                    if !is_subagent_ev && matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
                         if let Some(s) = sub_sid.take() {
                             conn.send_reset(s).await;
                         }
-                        if !sent.is_empty() {
+                        if !sent.is_empty() || !pending_media.is_empty() {
                             can_reuse = true;
                             finished = true;
                         }
@@ -1300,7 +1343,7 @@ async fn run_chat_stream(
                             }
                             if bc.end_body {
                                 sub_sid = None;
-                                if !sent.is_empty() {
+                                if !sent.is_empty() || !pending_media.is_empty() {
                                     can_reuse = true;
                                     finished = true;
                                 }
@@ -1309,7 +1352,7 @@ async fn run_chat_stream(
                         }
                         ServiceEventKind::Reset(_) => {
                             sub_sid = None;
-                            if !sent.is_empty() {
+                            if !sent.is_empty() || !pending_media.is_empty() {
                                 finished = true;
                             }
                             break 'push;
@@ -1330,7 +1373,7 @@ async fn run_chat_stream(
                                             }
                                             if bc.end_body {
                                                 sub_sid = None;
-                                                if !sent.is_empty() {
+                                                if !sent.is_empty() || !pending_media.is_empty() {
                                                     can_reuse = true;
                                                     finished = true;
                                                 }
@@ -1339,7 +1382,7 @@ async fn run_chat_stream(
                                         }
                                         ServiceEventKind::Reset(_) => {
                                             sub_sid = None;
-                                            if !sent.is_empty() {
+                                            if !sent.is_empty() || !pending_media.is_empty() {
                                                 finished = true;
                                             }
                                             break 'push;
@@ -1351,7 +1394,7 @@ async fn run_chat_stream(
                             Ok(None) => continue,
                             Err(_) => {
                                 sub_sid = None;
-                                if !sent.is_empty() {
+                                if !sent.is_empty() || !pending_media.is_empty() {
                                     finished = true;
                                 }
                                 break 'push;
@@ -1362,10 +1405,97 @@ async fn run_chat_stream(
                 }
                 Err(_) => {
                     sub_sid = None;
-                    if !sent.is_empty() {
+                    if !sent.is_empty() || !pending_media.is_empty() {
                         finished = true;
                     }
                     break 'push;
+                }
+            }
+        }
+    }
+
+    // If Muse said media generation is in progress inside chat, wait while daemon is still working
+    // and collect any late delta.presentation / assistant media from history before closing.
+    if let Some(ref mdir) = media_dir_opt {
+        if let Some(s) = sub_sid.take() {
+            conn.send_reset(s).await;
+            can_reuse = false;
+        }
+        if pending_media.is_empty() && is_media_status_pending(&sent) && !tx.is_closed() {
+            let hist_path = format!(
+                "/chat/history?limit=25&session_id={}",
+                utf8_percent_encode(&session_id, PATH_ENCODE_SET)
+            );
+            let mut idle_polls = 0u32;
+            let mut hist_fail = 0u32;
+            while Instant::now() < deadline && !tx.is_closed() {
+                if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
+                    hist_fail = 0;
+                    if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
+                        if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                            for ev in evs {
+                                let eseq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if eseq > max_seq {
+                                    max_seq = eseq;
+                                }
+                                if req.baseline_seq > 0 && eseq > 0 && eseq <= req.baseline_seq {
+                                    continue;
+                                }
+                                collect_chat_media(ev, collect_enabled, &mut seen_media, &mut pending_media);
+                            }
+                        }
+                    }
+                } else {
+                    hist_fail += 1;
+                    if hist_fail >= 3 {
+                        break;
+                    }
+                }
+                if !pending_media.is_empty() {
+                    break;
+                }
+                if is_daemon_idle(&mut conn).await {
+                    idle_polls += 1;
+                    if idle_polls >= 2 {
+                        break;
+                    }
+                } else {
+                    idle_polls = 0;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        if !pending_media.is_empty() && !tx.is_closed() && tokio::fs::create_dir_all(mdir).await.is_ok() {
+            for (expect, cand) in &pending_media {
+                if tx.is_closed() || Instant::now() >= deadline {
+                    break;
+                }
+                if let Ok(Some(v)) = download_candidate(
+                    &st,
+                    &mut conn,
+                    &req.account_id,
+                    &req.creds,
+                    req.proxy.as_ref(),
+                    cand,
+                    expect,
+                    &upload_hashes,
+                    mdir,
+                    deadline,
+                )
+                .await
+                {
+                    let _ = send_ndjson(
+                        &tx,
+                        json!({
+                            "type": "media",
+                            "filename": v["filename"],
+                            "kind": v["kind"],
+                            "mime": v["mime"],
+                            "size": v["size"],
+                        }),
+                    )
+                    .await;
+                    finished = true;
                 }
             }
         }
