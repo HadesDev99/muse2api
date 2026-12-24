@@ -6561,6 +6561,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "auto_import.py", "engine.py", "noise_client.py", "rust_bridge.py", "store.py", "cdp.py", "config.py", "proxy.py", "proxy_pool.py", "tunnel.py",
+    "chat_protocol.py", "mcp_server.py", "schema_validator.py", "thread_cache.py",
     "guided_login.py", "guided_login.html",
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
