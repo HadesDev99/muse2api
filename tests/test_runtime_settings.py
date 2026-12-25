@@ -88,6 +88,7 @@ class RuntimeSettingsTests(unittest.TestCase):
                     "auto_delete_threads": False,
                     "mcp_enabled": False,
                     "estimate_usage": True,
+                    "max_concurrency": 12,
                     "queue_timeout": 1800,
                     "image_timeout": 180,
                     "video_timeout": 720,
@@ -111,6 +112,9 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertFalse(app.CFG.stream_reasoning)
         self.assertFalse(app.CFG.mcp_enabled)
         self.assertTrue(app.CFG.estimate_usage)
+        self.assertEqual(s["max_concurrency"], 12)
+        self.assertEqual(app.CFG.max_concurrency, 12)
+        self.assertEqual(app.GEN_LOCK.limit, 12)
         self.assertEqual(app.QUEUE_POLICY.settings()["queue_timeout"], 1800)
         self.assertEqual(app.CFG.image_timeout, 180)
         self.assertEqual(app.CFG.video_timeout, 720)
@@ -155,9 +159,20 @@ class RuntimeSettingsTests(unittest.TestCase):
 
         # Verify disk persistence reloads into a fresh RuntimeSettingsManager instance
         app.CFG.tool_protocol = False
+        app.CFG.max_concurrency = 2
+        app.GEN_LOCK.set_limit(2)
         reloaded = app.RuntimeSettingsManager(app.RUNTIME_SETTINGS.path)
         self.assertTrue(reloaded.snapshot()["tool_protocol"])
         self.assertTrue(app.CFG.tool_protocol)
+        self.assertEqual(reloaded.snapshot()["max_concurrency"], 12)
+        self.assertEqual(app.CFG.max_concurrency, 12)
+        self.assertEqual(app.GEN_LOCK.limit, 12)
+
+        for bad_conc in (0, 1001):
+            st_bad_c, _ = asyncio.run(
+                _asgi_req("PUT", "/admin/runtime-settings", {"max_concurrency": bad_conc})
+            )
+            self.assertEqual(st_bad_c, 422, f"Expected 422 for max_concurrency={bad_conc}")
 
         # Reject invalid URL, invalid port, embedded credentials, or query strings
         for bad_url in (

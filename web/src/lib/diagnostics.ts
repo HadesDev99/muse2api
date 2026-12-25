@@ -95,7 +95,7 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): string {
     `Accounts: total=${input.poolStats?.total ?? accounts.length}, healthy=${input.poolStats?.healthy ?? 0}, error=${input.poolStats?.error ?? 0}, disabled=${input.poolStats?.disabled ?? 0}`,
     `Proxies: total=${input.proxyStats?.total ?? proxies.length}, enabled=${input.proxyStats?.enabled ?? 0}, healthy=${input.proxyStats?.healthy ?? 0}, error=${badProxies.length}`,
     rt
-      ? `Runtime: tool_protocol=${rt.tool_protocol}, stream_reasoning=${rt.stream_reasoning}, thread_cache=${rt.thread_cache_enabled}, mcp=${rt.mcp_enabled}, video_hedge=${rt.video_hedge}, queue_timeout=${rt.queue_timeout}s, busy_retries=${rt.busy_retries}`
+      ? `Runtime: tool_protocol=${rt.tool_protocol}, stream_reasoning=${rt.stream_reasoning}, thread_cache=${rt.thread_cache_enabled}, mcp=${rt.mcp_enabled}, video_hedge=${rt.video_hedge}, max_concurrency=${rt.max_concurrency ?? "?"}, queue_timeout=${rt.queue_timeout}s, busy_retries=${rt.busy_retries}`
       : "Runtime: (unavailable)",
     "",
     `Problem Accounts (${badAccounts.length}):`,

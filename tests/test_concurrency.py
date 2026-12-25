@@ -149,8 +149,49 @@ def test_parallel_generation_simulation():
     print("PASS: test_parallel_generation_simulation")
 
 
+def test_concurrency_lock_dynamic_limit():
+    lock = app.ConcurrencyLock(limit=1)
+    assert lock.acquire(timeout=0.1)
+    assert not lock.acquire(blocking=False)
+
+    woke = threading.Event()
+    def waiter():
+        if lock.acquire(timeout=2.0):
+            woke.set()
+            time.sleep(0.05)
+            lock.release()
+
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    assert not woke.is_set()
+
+    # Raising limit wakes blocked waiters immediately
+    lock.set_limit(3)
+    assert woke.wait(timeout=1.0)
+    t.join(timeout=1.0)
+
+    # Acquire 2 more slots while 1 is held, then shrink limit below active count
+    assert lock.acquire(blocking=False)
+    assert lock.acquire(blocking=False)
+    assert not lock.acquire(blocking=False)
+
+    lock.set_limit(1)
+    assert not lock.acquire(blocking=False)
+    lock.release()
+    assert not lock.acquire(blocking=False)
+    lock.release()
+    assert not lock.acquire(blocking=False)
+    lock.release()
+    assert not lock.locked()
+    assert lock.acquire(blocking=False)
+    lock.release()
+    print("PASS: test_concurrency_lock_dynamic_limit")
+
+
 if __name__ == "__main__":
     test_concurrency_lock()
+    test_concurrency_lock_dynamic_limit()
     test_account_pool_manager()
     test_parallel_generation_simulation()
     print("ALL CONCURRENCY TESTS PASSED!")

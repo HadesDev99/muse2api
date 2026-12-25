@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   FileText,
   Film,
   Image as ImageIcon,
+  Layers,
   Link2,
   Loader2,
   Music,
@@ -21,8 +24,10 @@ import {
   Video,
   Wand2,
   X,
+  XCircle,
 } from "lucide-react"
 import { toast } from "sonner"
+import { InfoHint } from "@/components/InfoHint"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -30,19 +35,22 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
+import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { formatPlaygroundErrorReport } from "@/lib/diagnostics"
 import { translate, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { readPersisted, usePersistedState, writePersisted } from "@/lib/storage"
-import type { Lang, MediaItem } from "@/lib/types"
+import type { Account, Lang, MediaItem } from "@/lib/types"
 import { cn, copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
 
 interface PlaygroundTabProps {
   api: ApiFn
   lang: Lang
   media: MediaItem[]
+  accounts: Account[]
+  serverMaxConcurrency?: number
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onMediaCreated: () => Promise<void> | void
   onRefreshMedia: () => Promise<void> | void
@@ -52,6 +60,7 @@ type StudioMode = "video" | "image"
 type VideoMode = "auto" | "edit" | "extend"
 type RefKind = "image" | "video" | "audio" | "document"
 type ResponseFormat = "url" | "b64_json"
+type StudioJobStatus = "waiting" | "queued" | "processing" | "completed" | "failed"
 
 interface RefItem {
   id: string
@@ -74,6 +83,21 @@ interface StageItem {
   prompt?: string
 }
 
+interface StudioJob {
+  id: string
+  seq: number
+  kind: StudioMode
+  prompt: string
+  status: StudioJobStatus
+  startedAt?: number
+  elapsedSec?: string
+  url?: string
+  bytes?: number
+  error?: string
+  request?: Record<string, unknown>
+  raw?: unknown
+}
+
 interface PollResponse {
   id?: string
   status?: string
@@ -86,6 +110,11 @@ interface PollResponse {
 const MAX_REFS = 10
 const MAX_REF_BYTES = 40 * 1024 * 1024
 const MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+const MAX_STUDIO_PARALLEL = 20
+const MAX_BATCH_PROMPTS = 50
+const MAX_SESSION_JOBS = 30
+const IMAGE_429_RETRY_MS = 2500
+const MAX_IMAGE_429_RETRIES = 60
 
 const REF_ACCEPT =
   "image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,.mp3,.wav,.m4a,.ogg,.flac,.aac,application/pdf,.pdf"
@@ -156,21 +185,21 @@ function summarizeJsonValue(val: unknown): unknown {
   return val
 }
 
-function useElapsedSeconds(startedAt: number | null): number {
-  const [sec, setSec] = useState(0)
-
-  useEffect(() => {
-    if (startedAt == null) {
-      setSec(0)
-      return
+function trimSessionJobs(list: StudioJob[]): StudioJob[] {
+  if (list.length <= MAX_SESSION_JOBS) return list
+  const out: StudioJob[] = []
+  let finishedKept = 0
+  const maxFinished = Math.max(8, MAX_SESSION_JOBS - list.filter((j) => j.status === "waiting" || j.status === "queued" || j.status === "processing").length)
+  for (const job of list) {
+    const active = job.status === "waiting" || job.status === "queued" || job.status === "processing"
+    if (active) {
+      out.push(job)
+    } else if (finishedKept < maxFinished) {
+      out.push(job)
+      finishedKept += 1
     }
-    const tick = () => setSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
-    tick()
-    const id = window.setInterval(tick, 250)
-    return () => window.clearInterval(id)
-  }, [startedAt])
-
-  return sec
+  }
+  return out
 }
 
 async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; bytes: number; mime: string }> {
@@ -223,6 +252,8 @@ export function PlaygroundTab({
   api,
   lang,
   media,
+  accounts,
+  serverMaxConcurrency,
   tr,
   onMediaCreated,
   onRefreshMedia,
@@ -310,6 +341,22 @@ export function PlaygroundTab({
     "",
     (v): v is string => typeof v === "string"
   )
+  const [parallelLimit, setParallelLimit] = usePersistedState<number>(
+    "muse2api_studio_parallel",
+    3,
+    (v): v is number =>
+      typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_STUDIO_PARALLEL
+  )
+  const [parallelInput, setParallelInput] = useState(String(parallelLimit))
+  const [batchLines, setBatchLines] = usePersistedState<boolean>(
+    "muse2api_studio_batch_lines",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
+
+  useEffect(() => {
+    setParallelInput(String(parallelLimit))
+  }, [parallelLimit])
 
   useEffect(() => {
     const remoteOnly = refs.filter((r) => /^https?:\/\//i.test(r.url))
@@ -329,21 +376,98 @@ export function PlaygroundTab({
     }
   }, [lang, mode, prompt, setPrompt, tr])
 
-  const [busy, setBusy] = useState(false)
-  const [startedAt, setStartedAt] = useState<number | null>(null)
-  const [phase, setPhase] = useState("")
-  const [stage, setStage] = useState<StageItem | null>(null)
+  const [jobs, setJobs] = useState<StudioJob[]>([])
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const [previewStage, setPreviewStage] = useState<StageItem | null>(null)
   const [rawOpen, setRawOpen] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
-  const elapsed = useElapsedSeconds(startedAt)
+  const jobsRef = useRef<StudioJob[]>([])
+  const pendingPayloadsRef = useRef<Map<string, { payload: Record<string, unknown>; retries: number }>>(
+    new Map()
+  )
+  const inFlightIdsRef = useRef<Set<string>>(new Set())
+  const retryTimerRef = useRef<number | null>(null)
+  const backoffUntilRef = useRef<number>(0)
+  const jobSeqRef = useRef(0)
+  const selectedJobIdRef = useRef<string | null>(null)
+  const langRef = useRef(lang)
+  const onMediaCreatedRef = useRef(onMediaCreated)
+  const effectiveParallelRef = useRef(parallelLimit)
+
+  selectedJobIdRef.current = selectedJobId
+  langRef.current = lang
+  onMediaCreatedRef.current = onMediaCreated
+
+  const effectiveParallel = useMemo(() => {
+    if (typeof serverMaxConcurrency === "number" && serverMaxConcurrency > 0) {
+      return Math.max(1, Math.min(parallelLimit, serverMaxConcurrency))
+    }
+    return parallelLimit
+  }, [parallelLimit, serverMaxConcurrency])
+  effectiveParallelRef.current = effectiveParallel
+
+  const readyAccounts = useMemo(() => {
+    let count = 0
+    if (mode === "video") {
+      for (const a of accounts) {
+        if (
+          a.enabled &&
+          a.ok !== false &&
+          a.video_enabled !== false &&
+          (a.video_cooldown_left || 0) <= 0
+        ) {
+          count += 1
+        }
+      }
+      return count
+    }
+    for (const a of accounts) {
+      if (a.enabled && a.ok !== false) count += 1
+    }
+    return count
+  }, [accounts, mode])
+
+  const promptItems = useMemo(() => {
+    if (!batchLines) {
+      const single = prompt.trim()
+      return single ? [single] : []
+    }
+    return prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+  }, [prompt, batchLines])
+
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => j.status === "queued" || j.status === "processing"),
+    [jobs]
+  )
+
+  useEffect(() => {
+    if (!hasActiveJobs) return
+    setNowMs(Date.now())
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [hasActiveJobs])
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
     }
+  }, [])
+
+  const setJobsSync = useCallback((updater: (prev: StudioJob[]) => StudioJob[]) => {
+    const next = updater(jobsRef.current)
+    jobsRef.current = next
+    setJobs(next)
   }, [])
 
   // Compute per-kind indices (@Image1, @Video1, @Audio1) matching backend _reference_legend order.
@@ -547,87 +671,117 @@ export function PlaygroundTab({
     }
   }
 
-  const formatWait = (ph: string, sec: number) =>
-    ph === "queued" || ph === "pending"
+  const formatWait = (ph: string, sec: number) => {
+    if (ph === "waiting") return tr("studio_job_waiting_slot")
+    return ph === "queued" || ph === "pending"
       ? `${tr("status_queued")} (${sec}s)...`
       : tr("play_waiting", { s: sec })
+  }
 
-  const handleGenerate = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    const cleanPrompt = prompt.trim()
-    if (!cleanPrompt || busy) return
+  const runJobRef = useRef<
+    (job: StudioJob, payload: Record<string, unknown>, retries: number) => Promise<void>
+  >(async () => {})
 
+  const drainQueue = useCallback(() => {
+    if (!mountedRef.current) return
+    const cap = effectiveParallelRef.current
+    if (inFlightIdsRef.current.size >= cap) return
+
+    const waitMs = backoffUntilRef.current - Date.now()
+    if (waitMs > 0) {
+      if (retryTimerRef.current === null) {
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null
+          drainQueue()
+        }, waitMs)
+      }
+      return
+    }
+
+    const waiting = jobsRef.current
+      .filter((j) => j.status === "waiting" && !inFlightIdsRef.current.has(j.id))
+      .sort((a, b) => a.seq - b.seq)
+
+    if (!waiting.length) return
+
+    const toLaunch: Array<{ job: StudioJob; payload: Record<string, unknown>; retries: number }> = []
+    const launchedIds = new Set<string>()
+    const startedAtMap = new Map<string, number>()
+
+    for (const job of waiting) {
+      if (inFlightIdsRef.current.size >= cap) break
+      const entry = pendingPayloadsRef.current.get(job.id)
+      pendingPayloadsRef.current.delete(job.id)
+      if (!entry) continue
+      inFlightIdsRef.current.add(job.id)
+      launchedIds.add(job.id)
+      startedAtMap.set(job.id, Date.now())
+      toLaunch.push({ job, payload: entry.payload, retries: entry.retries })
+    }
+
+    if (!toLaunch.length) return
+
+    setJobsSync((prev) =>
+      prev.map((j) =>
+        launchedIds.has(j.id)
+          ? { ...j, status: "queued", startedAt: startedAtMap.get(j.id) ?? Date.now() }
+          : j
+      )
+    )
+
+    for (const item of toLaunch) {
+      void runJobRef.current(item.job, item.payload, item.retries)
+    }
+  }, [setJobsSync])
+
+  runJobRef.current = async (job: StudioJob, payload: Record<string, unknown>, retries: number) => {
     const t0 = Date.now()
-    const runMode = mode
-    const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
-    const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
-    const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
-    const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+    const runMode = job.kind
+    let taskCreated = false
+    const updatePhase = (ph: string) => {
+      if (!mountedRef.current) return
+      const nextStatus: StudioJobStatus =
+        ph === "queued" || ph === "pending" ? "queued" : "processing"
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id && (j.status === "queued" || j.status === "processing")
+            ? { ...j, status: nextStatus }
+            : j
+        )
+      )
+    }
 
-    const parsedTimeout = timeoutSec.trim()
-      ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
-      : null
-    const cleanExtra = extraText.trim()
-
-    setBusy(true)
-    setStartedAt(t0)
-    setPhase("processing")
-    setStage(null)
-    setRawOpen(false)
-
-    let requestBody: Record<string, unknown> = {}
     try {
       let finalRes: PollResponse | null
       if (runMode === "image") {
-        requestBody = {
-          model: imageModel,
-          prompt: cleanPrompt,
-          size: ratio,
-          response_format: responseFormat,
-        }
-        if (imagesPayload.length) requestBody.images = imagesPayload
-        if (videosPayload.length) requestBody.videos = videosPayload
-        if (audiosPayload.length) requestBody.audios = audiosPayload
-        if (filesPayload.length) requestBody.files = filesPayload
-        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
-        if (cleanExtra) requestBody.extra = cleanExtra
-
-        const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body: requestBody })
+        const created = await api<PollResponse>("/v1/images/tasks", {
+          method: "POST",
+          body: payload,
+        })
         if (!created.id) throw new Error("Missing image task ID")
+        taskCreated = true
         finalRes = await pollTask(
           api,
           `/v1/images/tasks/${encodeURIComponent(created.id)}`,
           3000,
           created,
           () => mountedRef.current,
-          setPhase
+          updatePhase
         )
       } else {
-        const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
-        requestBody = {
-          model: videoModel,
-          prompt: cleanPrompt,
-          duration: parsedDur,
-          size: ratio,
-        }
-        if (videoMode !== "auto") requestBody.video_mode = videoMode
-        if (resolution !== "auto") requestBody.resolution = resolution
-        if (imagesPayload.length) requestBody.images = imagesPayload
-        if (videosPayload.length) requestBody.videos = videosPayload
-        if (audiosPayload.length) requestBody.audios = audiosPayload
-        if (filesPayload.length) requestBody.files = filesPayload
-        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
-        if (cleanExtra) requestBody.extra = cleanExtra
-
-        const created = await api<{ id?: string }>("/v1/videos", { method: "POST", body: requestBody })
+        const created = await api<{ id?: string }>("/v1/videos", {
+          method: "POST",
+          body: payload,
+        })
         if (!created.id) throw new Error("Missing video task ID")
+        taskCreated = true
         finalRes = await pollTask(
           api,
           `/v1/videos/${encodeURIComponent(created.id)}`,
           4000,
           null,
           () => mountedRef.current,
-          setPhase
+          updatePhase
         )
       }
 
@@ -638,31 +792,248 @@ export function PlaygroundTab({
         runMode === "image"
           ? imgItem?.url || (imgItem?.b64_json ? b64ToImageDataUrl(imgItem.b64_json) : finalRes.url)
           : vidItem?.url || finalRes.url
-      setStage({
-        kind: runMode,
-        ok: true,
-        url: resolvedUrl,
-        bytes: runMode === "image" ? imgItem?.bytes : vidItem?.bytes,
-        elapsedSec: ((Date.now() - t0) / 1000).toFixed(1),
-        request: requestBody,
-        raw: finalRes,
-        prompt: cleanPrompt,
-      })
-      void onMediaCreated()
+      const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
+      const bytes = runMode === "image" ? imgItem?.bytes : vidItem?.bytes
+      const summarizedRaw = summarizeJsonValue(finalRes)
+
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                status: "completed",
+                url: resolvedUrl,
+                bytes,
+                elapsedSec,
+                raw: summarizedRaw,
+              }
+            : j
+        )
+      )
+      if (selectedJobIdRef.current !== job.id) {
+        toast.success(
+          translate(langRef.current, "studio_toast_job_done", {
+            kind: translate(langRef.current, runMode === "video" ? "kind_video" : "kind_image"),
+            s: elapsedSec,
+          })
+        )
+      }
+      void onMediaCreatedRef.current()
     } catch (err) {
       if (!mountedRef.current) return
+      const errStatus = (err as { status?: number })?.status
+      if (runMode === "image" && !taskCreated && errStatus === 429 && retries < MAX_IMAGE_429_RETRIES) {
+        if (jobsRef.current.some((j) => j.id === job.id)) {
+          pendingPayloadsRef.current.set(job.id, { payload, retries: retries + 1 })
+          setJobsSync((prev) =>
+            prev.map((j) =>
+              j.id === job.id ? { ...j, status: "waiting", startedAt: undefined } : j
+            )
+          )
+          backoffUntilRef.current = Date.now() + IMAGE_429_RETRY_MS
+        }
+        return
+      }
       const rawMsg = err instanceof Error ? err.message : "Error"
-      const msg = translateServerMessage(rawMsg, lang) || rawMsg
-      setStage({ kind: runMode, ok: false, error: msg, request: requestBody, prompt: cleanPrompt })
+      const msg = translateServerMessage(rawMsg, langRef.current) || rawMsg
+      const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                status: "failed",
+                error: msg,
+                elapsedSec,
+              }
+            : j
+        )
+      )
       toast.error(msg)
     } finally {
+      inFlightIdsRef.current.delete(job.id)
       if (mountedRef.current) {
-        setBusy(false)
-        setStartedAt(null)
-        setPhase("")
+        drainQueue()
       }
     }
   }
+
+  useEffect(() => {
+    drainQueue()
+  }, [effectiveParallel, drainQueue])
+
+  const handleGenerate = (e?: React.FormEvent) => {
+    e?.preventDefault()
+    if (!promptItems.length) return
+    if (promptItems.length > MAX_BATCH_PROMPTS) {
+      toast.error(tr("studio_toast_batch_limit", { n: MAX_BATCH_PROMPTS }))
+      return
+    }
+
+    const runMode = mode
+    const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
+    const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+
+    const parsedTimeout = timeoutSec.trim()
+      ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
+      : null
+    const cleanExtra = extraText.trim()
+    const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+    const now = Date.now()
+
+    const newJobs: StudioJob[] = promptItems.map((itemPrompt) => {
+      const seq = ++jobSeqRef.current
+      const id = `job-${now}-${seq}`
+      let requestBody: Record<string, unknown>
+      if (runMode === "image") {
+        requestBody = {
+          model: imageModel,
+          prompt: itemPrompt,
+          size: ratio,
+          response_format: responseFormat,
+        }
+      } else {
+        requestBody = {
+          model: videoModel,
+          prompt: itemPrompt,
+          duration: parsedDur,
+          size: ratio,
+        }
+        if (videoMode !== "auto") requestBody.video_mode = videoMode
+        if (resolution !== "auto") requestBody.resolution = resolution
+      }
+      if (imagesPayload.length) requestBody.images = imagesPayload
+      if (videosPayload.length) requestBody.videos = videosPayload
+      if (audiosPayload.length) requestBody.audios = audiosPayload
+      if (filesPayload.length) requestBody.files = filesPayload
+      if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
+      if (cleanExtra) requestBody.extra = cleanExtra
+
+      pendingPayloadsRef.current.set(id, { payload: requestBody, retries: 0 })
+      return {
+        id,
+        seq,
+        kind: runMode,
+        prompt: itemPrompt,
+        status: "waiting",
+        request: summarizeJsonValue(requestBody) as Record<string, unknown>,
+      }
+    })
+
+    // Place the new batch at the top in submission order, matching FIFO execution via seq.
+    setJobsSync((prev) => trimSessionJobs([...newJobs, ...prev]))
+    setPreviewStage(null)
+    setSelectedJobId(newJobs[0].id)
+    setRawOpen(false)
+    drainQueue()
+
+    if (newJobs.length > 1) {
+      toast.info(tr("studio_toast_queued_many", { n: newJobs.length }))
+    }
+  }
+
+  const handleRemoveJob = (jobId: string) => {
+    if (inFlightIdsRef.current.has(jobId)) return
+    pendingPayloadsRef.current.delete(jobId)
+    let fallbackId: string | null = null
+    setJobsSync((prev) => {
+      const next = prev.filter((j) => j.id !== jobId)
+      if (selectedJobIdRef.current === jobId) {
+        fallbackId = next[0]?.id ?? null
+      }
+      return next
+    })
+    if (selectedJobIdRef.current === jobId) {
+      setSelectedJobId(fallbackId)
+    }
+  }
+
+  const handleClearFinished = () => {
+    let keepSelected = true
+    let fallbackId: string | null = null
+    setJobsSync((prev) => {
+      const next = prev.filter(
+        (j) => j.status === "waiting" || j.status === "queued" || j.status === "processing"
+      )
+      if (selectedJobIdRef.current && !next.some((j) => j.id === selectedJobIdRef.current)) {
+        keepSelected = false
+        fallbackId = next[0]?.id ?? null
+      }
+      return next
+    })
+    if (!keepSelected) {
+      setSelectedJobId(fallbackId)
+    }
+  }
+
+  const selectedJob = useMemo(
+    () => (selectedJobId ? jobs.find((j) => j.id === selectedJobId) ?? null : null),
+    [jobs, selectedJobId]
+  )
+
+  const runningCount = useMemo(
+    () => jobs.filter((j) => j.status === "queued" || j.status === "processing").length,
+    [jobs]
+  )
+  const waitingCount = useMemo(() => jobs.filter((j) => j.status === "waiting").length, [jobs])
+  const finishedCount = useMemo(
+    () => jobs.filter((j) => j.status === "completed" || j.status === "failed").length,
+    [jobs]
+  )
+
+  const stageBusy =
+    !previewStage &&
+    Boolean(
+      selectedJob &&
+        (selectedJob.status === "waiting" ||
+          selectedJob.status === "queued" ||
+          selectedJob.status === "processing")
+    )
+
+  const stagePhase = !previewStage && selectedJob ? selectedJob.status : ""
+  const stageElapsed =
+    !previewStage && selectedJob && selectedJob.startedAt
+      ? Math.max(0, Math.floor((nowMs - selectedJob.startedAt) / 1000))
+      : 0
+
+  const stage: StageItem | null = useMemo(() => {
+    if (previewStage) return previewStage
+    if (!selectedJob) return null
+    if (selectedJob.status === "completed") {
+      return {
+        kind: selectedJob.kind,
+        ok: true,
+        url: selectedJob.url,
+        elapsedSec: selectedJob.elapsedSec,
+        bytes: selectedJob.bytes,
+        request: selectedJob.request,
+        raw: selectedJob.raw,
+        prompt: selectedJob.prompt,
+      }
+    }
+    if (selectedJob.status === "failed") {
+      return {
+        kind: selectedJob.kind,
+        ok: false,
+        error: selectedJob.error,
+        elapsedSec: selectedJob.elapsedSec,
+        request: selectedJob.request,
+        prompt: selectedJob.prompt,
+      }
+    }
+    return null
+  }, [previewStage, selectedJob])
+
+  const stageJsonText = useMemo(() => {
+    if (!rawOpen || (!stage?.raw && !stage?.request)) return ""
+    return JSON.stringify(
+      stage.raw ? { request: stage.request, response: stage.raw } : { request: stage.request },
+      null,
+      2
+    )
+  }, [rawOpen, stage])
 
   const ratios = mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
   const recentItems = media.slice(0, 8)
@@ -674,7 +1045,7 @@ export function PlaygroundTab({
         {/* Left Studio Control Deck */}
         <Card className="flex flex-col">
           <CardContent className="flex-1">
-            <form onSubmit={(e) => void handleGenerate(e)} className="space-y-4">
+            <form onSubmit={handleGenerate} className="space-y-4">
               <Tabs
                 value={mode}
                 onValueChange={(v) => switchMode(v as StudioMode)}
@@ -693,25 +1064,46 @@ export function PlaygroundTab({
               </Tabs>
 
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label htmlFor="studio-prompt">{tr("label_prompt")}</Label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor="studio-prompt">{tr("label_prompt")}</Label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                      <Switch
+                        checked={batchLines}
+                        onCheckedChange={setBatchLines}
+                        data-testid="studio-batch-toggle"
+                        aria-label={tr("studio_batch_lines_label")}
+                        className="scale-75 origin-left"
+                      />
+                      <span>{tr("studio_batch_lines_label")}</span>
+                    </label>
+                  </div>
                   <span className="font-mono text-[10px] text-muted-foreground">
                     {mode === "video" ? "POST /v1/videos" : "POST /v1/images/tasks"}
                   </span>
                 </div>
                 <Textarea
                   id="studio-prompt"
-                  rows={4}
+                  rows={batchLines ? 5 : 4}
                   value={prompt}
+                  placeholder={batchLines ? tr("studio_batch_placeholder") : undefined}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !busy) {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && promptItems.length > 0) {
                       e.preventDefault()
-                      void handleGenerate()
+                      handleGenerate()
                     }
                   }}
                   className="resize-none text-xs leading-relaxed"
                 />
+                {batchLines && (
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span>{tr("studio_batch_hint")}</span>
+                    <span className="font-mono tabular-nums">
+                      {tr("studio_batch_count", { n: promptItems.length })}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -1110,18 +1502,72 @@ export function PlaygroundTab({
 
               <Separator />
 
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Layers className="size-3.5 text-muted-foreground shrink-0" />
+                  <Label htmlFor="studio-parallel" className="text-xs font-medium cursor-pointer">
+                    {tr("studio_parallel_label")}
+                  </Label>
+                  <InfoHint text={tr("studio_parallel_hint")} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {tr("studio_ready_accounts", { n: readyAccounts })}
+                  </span>
+                  {typeof serverMaxConcurrency === "number" &&
+                    serverMaxConcurrency > 0 &&
+                    parallelLimit > serverMaxConcurrency && (
+                      <span
+                        data-testid="studio-server-cap-note"
+                        className="font-mono text-[10px] text-amber-600 dark:text-amber-400 tabular-nums"
+                      >
+                        {tr("studio_parallel_capped", { cap: serverMaxConcurrency })}
+                      </span>
+                    )}
+                  <Input
+                    id="studio-parallel"
+                    data-testid="studio-parallel-input"
+                    type="number"
+                    min={1}
+                    max={MAX_STUDIO_PARALLEL}
+                    value={parallelInput}
+                    onChange={(e) => {
+                      const raw = e.target.value
+                      setParallelInput(raw)
+                      const n = Number(raw)
+                      if (Number.isInteger(n) && n >= 1 && n <= MAX_STUDIO_PARALLEL) {
+                        setParallelLimit(n)
+                      }
+                    }}
+                    onBlur={() => {
+                      const raw = parallelInput.trim()
+                      const parsed = Number(raw)
+                      const n =
+                        raw !== "" && Number.isFinite(parsed)
+                          ? Math.max(1, Math.min(MAX_STUDIO_PARALLEL, Math.round(parsed)))
+                          : 3
+                      setParallelLimit(n)
+                      setParallelInput(String(n))
+                    }}
+                    className="h-7 w-14 bg-background px-1.5 text-center font-mono text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+
               <Button
                 type="submit"
                 size="lg"
                 className="w-full justify-between"
-                disabled={busy || !prompt.trim()}
+                disabled={promptItems.length === 0}
                 data-testid="studio-generate-btn"
               >
                 <span className="inline-flex items-center gap-2">
-                  {busy ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
+                  <Sparkles className="size-4" />
                   <span>
-                    {busy
-                      ? formatWait(phase, elapsed)
+                    {promptItems.length > 1
+                      ? tr(mode === "video" ? "studio_btn_gen_video_many" : "studio_btn_gen_image_many", {
+                          n: promptItems.length,
+                        })
                       : mode === "video"
                         ? tr("btn_gen_video")
                         : tr("btn_gen_image")}
@@ -1142,7 +1588,7 @@ export function PlaygroundTab({
               <CardTitle className="text-sm">{tr("studio_stage_title")}</CardTitle>
               <Badge
                 variant={
-                  busy
+                  stageBusy
                     ? "warning"
                     : stage?.ok
                       ? "success"
@@ -1151,8 +1597,8 @@ export function PlaygroundTab({
                         : "secondary"
                 }
               >
-                {busy
-                  ? formatWait(phase, elapsed)
+                {stageBusy
+                  ? formatWait(stagePhase, stageElapsed)
                   : stage?.ok
                     ? tr("play_ok")
                     : stage && !stage.ok
@@ -1247,15 +1693,125 @@ export function PlaygroundTab({
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-3 pt-4">
+            {jobs.length > 0 && (
+              <div
+                data-testid="studio-job-queue"
+                className="rounded-lg border bg-muted/20 p-2.5 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="font-medium text-foreground">{tr("studio_queue_title")}</span>
+                    {runningCount > 0 && (
+                      <Badge variant="warning" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                        {tr("studio_queue_running", { n: runningCount })}
+                      </Badge>
+                    )}
+                    {waitingCount > 0 && (
+                      <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                        {tr("studio_queue_waiting", { n: waitingCount })}
+                      </Badge>
+                    )}
+                  </div>
+                  {finishedCount > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      data-testid="studio-clear-finished"
+                      onClick={handleClearFinished}
+                    >
+                      {tr("studio_queue_clear_done")}
+                    </Button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 max-h-[136px] overflow-y-auto pr-0.5">
+                  {jobs.map((job) => {
+                    const isSelected = !previewStage && selectedJobId === job.id
+                    const isRunning = job.status === "queued" || job.status === "processing"
+                    const isWaiting = job.status === "waiting"
+                    const canDismiss = isWaiting || job.status === "completed" || job.status === "failed"
+                    const liveSec =
+                      isRunning && job.startedAt
+                        ? Math.max(0, Math.floor((nowMs - job.startedAt) / 1000))
+                        : null
+
+                    return (
+                      <div
+                        key={job.id}
+                        data-testid="studio-job-item"
+                        data-job-status={job.status}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors",
+                          isSelected
+                            ? "border-foreground/70 bg-accent text-foreground"
+                            : "border-border bg-background/80 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewStage(null)
+                            setSelectedJobId(job.id)
+                            setRawOpen(false)
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
+                        >
+                          {isRunning ? (
+                            <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-500" />
+                          ) : isWaiting ? (
+                            <Clock className="size-3.5 shrink-0 text-muted-foreground" />
+                          ) : job.status === "completed" ? (
+                            <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />
+                          ) : (
+                            <XCircle className="size-3.5 shrink-0 text-red-500" />
+                          )}
+                          {job.kind === "video" ? (
+                            <Film className="size-3 shrink-0 opacity-70" />
+                          ) : (
+                            <ImageIcon className="size-3 shrink-0 opacity-70" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-[11px] font-medium">
+                            {job.prompt}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
+                            {liveSec !== null
+                              ? `${liveSec}s`
+                              : isWaiting
+                                ? tr("studio_job_waiting_short")
+                                : job.elapsedSec
+                                  ? `${job.elapsedSec}s`
+                                  : ""}
+                          </span>
+                        </button>
+                        {canDismiss && (
+                          <button
+                            type="button"
+                            data-testid="studio-job-remove"
+                            onClick={() => handleRemoveJob(job.id)}
+                            title={isWaiting ? tr("btn_cancel") : tr("btn_close")}
+                            aria-label={isWaiting ? tr("btn_cancel") : tr("btn_close")}
+                            className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             <div
               data-testid="studio-stage-canvas"
               className="studio-stage-grid relative flex flex-1 flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border bg-muted/20 p-5 text-center"
             >
-              {busy ? (
+              {stageBusy ? (
                 <div className="flex flex-col items-center gap-3">
                   <Loader2 className="size-8 animate-spin text-foreground" />
                   <div className="rounded-full border bg-background/90 px-3.5 py-1.5 font-mono text-xs text-muted-foreground tabular-nums">
-                    {formatWait(phase, elapsed)}
+                    {formatWait(stagePhase, stageElapsed)}
                   </div>
                 </div>
               ) : stage?.ok && stage.url ? (
@@ -1333,13 +1889,7 @@ export function PlaygroundTab({
                 </button>
                 {rawOpen && (
                   <pre className="mt-1.5 max-h-48 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-[11px]">
-                    {JSON.stringify(
-                      summarizeJsonValue(
-                        stage?.raw ? { request: stage.request, response: stage.raw } : { request: stage?.request }
-                      ),
-                      null,
-                      2
-                    )}
+                    {stageJsonText}
                   </pre>
                 )}
               </div>
@@ -1379,13 +1929,15 @@ export function PlaygroundTab({
                     <button
                       type="button"
                       onClick={() => {
-                        setStage({
+                        setSelectedJobId(null)
+                        setPreviewStage({
                           kind: isVideo ? "video" : "image",
                           ok: true,
                           url: m.url,
                           bytes: m.bytes,
                           prompt: m.name,
                         })
+                        setRawOpen(false)
                         window.scrollTo({ top: 0, behavior: "smooth" })
                       }}
                       className="relative block aspect-video w-full overflow-hidden bg-muted/40 cursor-pointer"

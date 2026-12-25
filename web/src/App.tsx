@@ -137,6 +137,7 @@ export function App() {
     noiseAvailable?: boolean
     browserRunning?: boolean
     browserFallbackCount?: number
+    maxConcurrency?: number
   }>({})
 
   const [proxies, setProxies] = useState<ProxyPoolEntry[]>([])
@@ -306,6 +307,7 @@ export function App() {
         noiseAvailable: Boolean(d.noise_available),
         browserRunning: Boolean(d.browser_running),
         browserFallbackCount: Number(d.browser_fallback_count || 0),
+        maxConcurrency: typeof d.max_concurrency === "number" && d.max_concurrency > 0 ? d.max_concurrency : undefined,
       })
       setMediaCount(d.media_count ?? 0)
       if (typeof d.base_url === "string") setBaseUrl(d.base_url)
@@ -994,6 +996,8 @@ export function App() {
                 api={api}
                 lang={lang}
                 media={media}
+                accounts={accounts}
+                serverMaxConcurrency={runtimeSettings?.max_concurrency ?? statusMeta.maxConcurrency}
                 tr={tr}
                 onRefreshMedia={loadMedia}
                 onMediaCreated={async () => {
@@ -1024,6 +1028,7 @@ export function App() {
                   queueSettings={queueSettings}
                   runtimeSettings={runtimeSettings}
                   statusConfig={statusConfig}
+                  maxConcurrency={statusMeta.maxConcurrency}
                   tunnel={tunnelStatus}
                   lang={lang}
                   api={api}

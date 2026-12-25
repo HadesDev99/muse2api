@@ -30,6 +30,9 @@ accounts = [
         "note": "会话有效 \u00b7 自动保活 (VM: RUNNING)" if i % 2 == 0 else "Session valid, auto keep-alive (VM standby)",
         "last_used": now - 43200,
         "expires_at": now + 172800,
+        "video_enabled": True,
+        "video_24h_count": 2 if i == 0 else (3 if i == 1 else (1 if i == 2 else 0)),
+        "video_7d_count": 5 if i == 0 else (6 if i == 1 else (2 if i == 2 else 0)),
         "quota": {
             "found": True,
             "plan": "免費計劃" if i % 2 == 0 else "Free plan",
@@ -50,6 +53,7 @@ runtime_settings = {
     "auto_delete_threads": True,
     "mcp_enabled": True,
     "estimate_usage": False,
+    "max_concurrency": 12,
     "queue_timeout": 3600,
     "image_timeout": 240,
     "video_timeout": 600,
@@ -61,7 +65,13 @@ runtime_settings = {
     "max_tasks": 2000,
     "public_base": "",
 }
-server_state = {"mode": "update", "max_accounts_per_proxy": 5}
+server_state = {
+    "mode": "update",
+    "max_accounts_per_proxy": 5,
+    "slow_seq": 0,
+    "slow_release": False,
+    "retry_429_hits": 0,
+}
 feature_errors = []
 
 
@@ -160,6 +170,17 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/videos/fixture-fail-vid":
             data = {"id": "fixture-fail-vid", "status": "failed", "error": "ProxyError: upstream dropped"}
             kind = "application/json"
+        elif path.startswith("/v1/images/tasks/slow-img-"):
+            tid = path.rsplit("/", 1)[-1]
+            if server_state["slow_release"]:
+                tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+                data = {"id": tid, "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
+            else:
+                data = {"id": tid, "status": "processing"}
+            kind = "application/json"
+        elif path == "/admin/cli-tools":
+            data = {"local_supported": False, "tools": []}
+            kind = "application/json"
         elif path == "/admin/tasks":
             data = {
                 "tasks": [
@@ -218,9 +239,22 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/images/tasks":
             # 1x1 transparent PNG in base64 to exercise Studio's b64_json image rendering path
             tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
-            data = json.dumps(
-                {"id": "fixture-img-1", "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
-            ).encode()
+            prompt_txt = str(body.get("prompt") or "")
+            if prompt_txt.startswith("RETRY_429:") and server_state["retry_429_hits"] == 0:
+                server_state["retry_429_hits"] += 1
+                data = json.dumps({"detail": "Image queue is full; retry later"}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if prompt_txt.startswith("SLOW_CAP:"):
+                server_state["slow_seq"] += 1
+                data = json.dumps({"id": f"slow-img-{server_state['slow_seq']}", "status": "queued"}).encode()
+            else:
+                data = json.dumps(
+                    {"id": "fixture-img-1", "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
+                ).encode()
         elif path == "/admin/tunnel/start":
             data = json.dumps({
                 "status": "running",
@@ -544,6 +578,61 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     f"Studio POST /v1/images/tasks payload mismatch: {img_posts}",
                 )
 
+                # Verify Studio parallel batch-lines execution, job queue chips, and clear done
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]')?.click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+                page.js("document.querySelector('[data-testid=\"studio-batch-toggle\"]').click()")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-parallel-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '2'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'Batch scene one\\nBatch scene two\\nBatch scene three'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"completed\"]').length === 3")
+                batch_posts = [e for e in events if e["path"] == "/v1/images/tasks"]
+                check(
+                    len(batch_posts) == 3
+                    and [p["body"].get("prompt") for p in batch_posts] == ["Batch scene one", "Batch scene two", "Batch scene three"],
+                    f"Studio batch parallel dispatch mismatch: {batch_posts}",
+                )
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+
+                # Verify parallel cap (2 running, 1 waiting), waiting-job cancel, and HTTP 429 retry recovery
+                server_state["slow_seq"] = 0
+                server_state["slow_release"] = False
+                server_state["retry_429_hits"] = 0
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'SLOW_CAP: one\\nSLOW_CAP: two\\nSLOW_CAP: three'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"waiting\"]').length === 1 && document.querySelectorAll('[data-testid=\"studio-job-item\"]').length === 3")
+                end = time.monotonic() + 3
+                while len([e for e in events if e["path"] == "/v1/images/tasks"]) < 2 and time.monotonic() < end:
+                    time.sleep(0.05)
+                slow_posts = [e for e in events if e["path"] == "/v1/images/tasks"]
+                check(len(slow_posts) == 2, f"Expected parallel cap=2 to dispatch 2 POSTs, got {len(slow_posts)}")
+                page.js("document.querySelector('[data-testid=\"studio-job-item\"][data-job-status=\"waiting\"] [data-testid=\"studio-job-remove\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"]').length === 2")
+                server_state["slow_release"] = True
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"completed\"]').length === 2")
+                slow_posts_after = [e for e in events if e["path"] == "/v1/images/tasks"]
+                check(len(slow_posts_after) == 2, f"Cancelled waiting job should never dispatch, got {len(slow_posts_after)} POSTs")
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+
+                page.js("document.querySelector('[data-testid=\"studio-batch-toggle\"]').click()")
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'RETRY_429: recover'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"completed\"]').length === 1")
+                retry_posts = [e for e in events if e["path"] == "/v1/images/tasks" and e["body"].get("prompt") == "RETRY_429: recover"]
+                check(
+                    server_state["retry_429_hits"] == 1
+                    and len(retry_posts) == 2
+                    and page.js("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"failed\"]').length === 0"),
+                    f"Expected 429 retry recovery without failure: hits={server_state['retry_429_hits']}, posts={len(retry_posts)}",
+                )
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+
             # Proxies tab: max accounts per proxy setting + balanced auto-assign
             page.js("document.querySelector('[data-nav=\"proxies\"]').click()")
             wait("!!document.querySelector('[data-testid=\"proxy-max-limit-input\"]')")
@@ -616,6 +705,18 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 rt_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
                 check(len(rt_puts) == 1 and rt_puts[0]["body"] == {"tool_protocol": True}, f"Tool protocol PUT mismatch: {rt_puts}")
 
+                # Verify live max_concurrency field updates via PUT /admin/runtime-settings
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"input-max-concurrency\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '6'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
+                wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                conc_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
+                check(len(conc_puts) == 1 and conc_puts[0]["body"] == {"max_concurrency": 6}, f"Max concurrency PUT mismatch: {conc_puts}")
+
                 for sw in [1440, 390]:
                     page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
                     time.sleep(0.1)
@@ -641,9 +742,26 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'"), "Collapse state did not persist across reload")
                 check(page.js("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')"), "Tool Call badge state lost after reload")
 
-            # Return to pool and check responsive viewports
+            # Return to pool and check 7d video near-limit warnings, filter, and responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")
             wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
+            if lang == "vi":
+                check(
+                    page.js("document.querySelectorAll('[data-testid=\"badge-video-near-limit\"]').length === 2"),
+                    "Expected 2 near-video-limit badges for default 7d threshold 4",
+                )
+                page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===2")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-warn-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '6'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===1")
+                check(
+                    page.js("document.querySelector('[data-testid=\"pool-tbody\"]').innerText.includes('Fixture-1')"),
+                    "Threshold 6 filter should match Fixture-1",
+                )
+                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-warn-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '4'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===2")
+                page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
 
             for width in ([1440] if args.probe_only else [1920, 1440, 1280, 768, 390]):
                 page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False})

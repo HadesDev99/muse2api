@@ -311,36 +311,46 @@ app.add_middleware(_TunnelAccessGuardMiddleware, manager=tunnel_mgr)
 
 
 class ConcurrencyLock:
-    """多账号并发调度锁。
-    由 CFG.max_concurrency 限制最大并发槽位；
-    同时提供与标准 Lock 兼容的 acquire / release / locked 接口，
-    确保向下兼容历史单锁断言与管理端操作。"""
+    """Multi-account concurrency scheduler lock with live-adjustable slot cap.
+    Bounded by CFG.max_concurrency and compatible with standard Lock acquire/release/locked."""
     def __init__(self, limit: int = 2):
-        self.limit = max(1, limit)
-        self._sem = threading.Semaphore(self.limit)
-        self._count_lock = threading.Lock()
+        self.limit = max(1, int(limit))
+        self._cond = threading.Condition()
         self._active_count = 0
+
+    def set_limit(self, limit: int) -> None:
+        with self._cond:
+            self.limit = max(1, int(limit))
+            if self._active_count < self.limit:
+                self._cond.notify_all()
 
     def acquire(self, blocking: bool = True, timeout: float | None = -1) -> bool:
         if timeout is None:
             timeout = -1
-        if timeout < 0:
-            ok = self._sem.acquire(blocking=blocking)
-        else:
-            ok = self._sem.acquire(blocking=blocking, timeout=timeout)
-        if ok:
-            with self._count_lock:
-                self._active_count += 1
-        return ok
+        deadline = None if timeout < 0 else (time.monotonic() + timeout)
+        with self._cond:
+            while self._active_count >= self.limit:
+                if not blocking:
+                    return False
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
+            self._active_count += 1
+            return True
 
     def release(self):
-        with self._count_lock:
+        with self._cond:
             if self._active_count > 0:
                 self._active_count -= 1
-        self._sem.release()
+            if self._active_count < self.limit:
+                self._cond.notify()
 
     def locked(self) -> bool:
-        with self._count_lock:
+        with self._cond:
             return self._active_count > 0
 
     def __enter__(self):
@@ -481,6 +491,7 @@ class RuntimeSettingsPatch(BaseModel):
     rtk_compress_enabled: bool | None = None
     estimate_usage: bool | None = None
     queue_timeout: int | None = Field(default=None, ge=0, le=86400)
+    max_concurrency: int | None = Field(default=None, ge=1, le=1000)
     image_timeout: int | None = Field(default=None, ge=10, le=600)
     video_timeout: int | None = Field(default=None, ge=10, le=1800)
     chat_timeout: int | None = Field(default=None, ge=10, le=900)
@@ -530,6 +541,7 @@ class RuntimeSettingsManager:
         "mcp_enabled",
         "rtk_compress_enabled",
         "estimate_usage",
+        "max_concurrency",
         "image_timeout",
         "video_timeout",
         "chat_timeout",
@@ -566,6 +578,8 @@ class RuntimeSettingsManager:
         for field_name in self._CFG_FIELDS:
             if field_name in values:
                 setattr(CFG, field_name, values[field_name])
+        if "max_concurrency" in values:
+            GEN_LOCK.set_limit(int(values["max_concurrency"]))
         if "video_hedge" in values:
             VIDEO_HEDGE = bool(values["video_hedge"])
         if "busy_retries" in values:
@@ -619,6 +633,7 @@ class RuntimeSettingsManager:
                 "rtk_compress_enabled": bool(getattr(CFG, "rtk_compress_enabled", True)),
                 "estimate_usage": bool(getattr(CFG, "estimate_usage", False)),
                 "queue_timeout": int(QUEUE_POLICY.settings()["queue_timeout"]),
+                "max_concurrency": int(getattr(CFG, "max_concurrency", 8)),
                 "image_timeout": int(getattr(CFG, "image_timeout", 240)),
                 "video_timeout": int(getattr(CFG, "video_timeout", 600)),
                 "chat_timeout": int(getattr(CFG, "chat_timeout", 300)),
@@ -7990,7 +8005,7 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
 async def _startup():
     from concurrent.futures import ThreadPoolExecutor
     loop = asyncio.get_running_loop()
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=min(1024, max(32, CFG.max_concurrency + 16))))
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1024))
     try:
         await asyncio.to_thread(rust_bridge.start, CFG)
     except Exception as exc:  # noqa: BLE001
