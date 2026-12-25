@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "muse-noise-worker"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "axum",
  "base64",
