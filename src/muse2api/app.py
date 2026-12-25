@@ -7611,6 +7611,16 @@ async def run_keepalive_all(force: bool = False) -> dict:
                          a.get("ok") is not True))
                 )
                 if not needs_run:
+                    # Lightweight hourly HTTP quota probe (no VM wake) for weekly-cooling accounts
+                    # so early server-side resets restore availability automatically.
+                    if (
+                        a.get("enabled", True)
+                        and a.get("ok") is True
+                        and (a.get("video_cooldown_left") or 0) > 0
+                        and (a.get("video_cooldown_reason") or "")
+                        in ("", "7-day video limit reached", "Video quota reached")
+                    ):
+                        _schedule_quota_refresh(aid, min_interval=3600.0)
                     skipped.append({"id": aid, "label": label, "reason": "Session valid and recently kept alive"})
                     continue
 

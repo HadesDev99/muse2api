@@ -176,9 +176,11 @@ export function PoolTab({
     let eligible = 0
     let cooling = 0
     let availableSec = 0
+    let used24hSec = 0
     let recovering24hSec = 0
     let nearLimitCount = 0
     for (const a of accounts) {
+      used24hSec += accountVideo24hSec(a)
       if (!a.enabled || a.video_enabled === false) continue
       const usedSec = accountVideo7dSec(a)
       if (usedSec >= videoWarn7dSec) {
@@ -207,7 +209,7 @@ export function PoolTab({
     }
     const maxSec = eligible * videoLimit7dSec
     const pct = maxSec > 0 ? Math.round((availableSec / maxSec) * 100) : 0
-    return { eligible, cooling, availableSec, maxSec, recovering24hSec, nearLimitCount, pct }
+    return { eligible, cooling, availableSec, maxSec, used24hSec, recovering24hSec, nearLimitCount, pct }
   }, [accounts, videoLimit7dSec, videoWarn7dSec, nowSec])
 
   const activeVideoWarnSec = statusFilter === "near_video_limit" ? videoWarn7dSec : 0
@@ -611,7 +613,7 @@ export function PoolTab({
               data-testid="pool-capacity-sec"
               className="font-mono text-sm font-semibold tabular-nums text-foreground"
             >
-              {`${videoCapacity.availableSec.toLocaleString()}s / ${videoCapacity.maxSec.toLocaleString()}s`}
+              {`~${videoCapacity.availableSec.toLocaleString()}s / ${videoCapacity.maxSec.toLocaleString()}s`}
             </span>
             <Badge
               variant={
@@ -635,6 +637,16 @@ export function PoolTab({
                 ? tr("pool_cap_accounts_cool", { n: videoCapacity.eligible, c: videoCapacity.cooling })
                 : tr("pool_cap_accounts", { n: videoCapacity.eligible })}
             </span>
+
+            {videoCapacity.used24hSec > 0 && (
+              <Badge
+                variant="secondary"
+                data-testid="pool-capacity-used-24h"
+                className="font-mono text-[10px] tabular-nums font-normal"
+              >
+                {tr("pool_cap_used_24h", { s: videoCapacity.used24hSec.toLocaleString() })}
+              </Badge>
+            )}
 
             {videoCapacity.recovering24hSec > 0 && (
               <Tooltip>

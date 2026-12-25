@@ -802,6 +802,28 @@ with tempfile.TemporaryDirectory() as home:
         (a3["id"], {"quota": {"found": True, "weekly_used_pct": 0, "weekly_reset_at": now + 4 * 86400, "checked_at": now}})
     ])
     assert not app.store.is_video_cooling(a3_ref), "bulk_update_accounts must run quota reset detection"
+
+    # (vii) Keep-alive skip branch schedules hourly lightweight HTTP quota probe ONLY for weekly-cooling accounts,
+    # and ignores non-cooling, region-cooling, and timeout-cooling accounts.
+    import asyncio as _asyncio
+    now = int(time.time())
+    for acc_x in (a1, a2, a3, a4):
+        app.store.clear_video_cooldown(acc_x["id"])
+        ref = app.store.get_account(acc_x["id"])
+        ref["enabled"] = True
+        ref["ok"] = True
+        ref["last_keepalive"] = now - 300
+        ref["expires_at"] = now + 48 * 3600
+        ref["cookies_exp"] = {"hatch_vml": now + 48 * 3600}
+        ref["quota"] = {"found": True, "weekly_used_pct": 63, "weekly_reset_at": now + 4 * 86400, "checked_at": now - 7200}
+    app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
+    app.store.mark_video_cooldown(a2["id"], "Region or IP not supported by Muse", mode="region")
+    app.store.mark_video_cooldown(a3["id"], "等待生成超时，未出现新的生成结果", mode="timeout")
+    # a4 remains healthy and non-cooling.
+    scheduled_q: list[tuple[str, float]] = []
+    with patch.object(app, "_schedule_quota_refresh", side_effect=lambda aid, min_interval=60.0: scheduled_q.append((aid, min_interval))):
+        _asyncio.run(app.run_keepalive_all(force=False))
+    assert scheduled_q == [(a1["id"], 3600.0)], f"expected hourly quota probe only for weekly-cooling a1, got {scheduled_q}"
     print("PASS: weekly-cycle tracking, offline rollover, early server-reset detection, and exact reset cooldowns")
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")
