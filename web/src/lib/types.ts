@@ -100,6 +100,7 @@ export interface RuntimeSettings {
   rtk_compress_enabled?: boolean
   estimate_usage: boolean
   queue_timeout: number
+  max_concurrency?: number
   image_timeout: number
   video_timeout: number
   chat_timeout: number

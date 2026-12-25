@@ -262,7 +262,7 @@ print(img.data[0].url)`,
         </CardContent>
       </Card>
 
-      {cliData && cliData.tools.length > 0 && (
+      {cliData && Array.isArray(cliData.tools) && cliData.tools.length > 0 && (
         <Card data-testid="docs-cli-tools-card">
           <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2 min-w-0">

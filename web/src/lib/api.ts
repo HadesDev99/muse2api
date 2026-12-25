@@ -108,7 +108,11 @@ export function createApiClient(deps: ApiClientDeps) {
         typeof (data as Record<string, unknown>).detail === "string"
           ? String((data as Record<string, unknown>).detail)
           : ""
-      throw new Error(authDetail ? translateServerMessage(authDetail, lang) : AUTH_401_MSG[lang])
+      const err = new Error(authDetail ? translateServerMessage(authDetail, lang) : AUTH_401_MSG[lang]) as Error & {
+        status?: number
+      }
+      err.status = res.status
+      throw err
     }
 
     if (!res.ok) {
@@ -139,7 +143,11 @@ export function createApiClient(deps: ApiClientDeps) {
         msg = HTTP_STATUS_HINTS[lang][res.status] || UNKNOWN_NON_JSON[lang](res.status)
       }
 
-      throw new Error(translateServerMessage(msg || `HTTP ${res.status}`, lang))
+      const err = new Error(translateServerMessage(msg || `HTTP ${res.status}`, lang)) as Error & {
+        status?: number
+      }
+      err.status = res.status
+      throw err
     }
 
     return data as T

@@ -40,6 +40,7 @@ interface SettingsTabProps {
   queueSettings: GenerationQueueSettings | null
   runtimeSettings: RuntimeSettings | null
   statusConfig: StatusConfig | null
+  maxConcurrency?: number
   tunnel: TunnelStatus | null
   lang: Lang
   api: ApiFn
@@ -136,6 +137,7 @@ export function SettingsTab({
   queueSettings,
   runtimeSettings,
   statusConfig,
+  maxConcurrency,
   tunnel,
   lang,
   api,
@@ -158,7 +160,7 @@ export function SettingsTab({
   const [savingRuntimeForm, setSavingRuntimeForm] = useState(false)
   const [savingPublicBase, setSavingPublicBase] = useState(false)
 
-  const eff: RuntimeSettings = {
+  const eff: RuntimeSettings & { max_concurrency: number } = {
     tool_protocol: runtimeSettings?.tool_protocol ?? false,
     stream_reasoning: runtimeSettings?.stream_reasoning ?? true,
     thread_cache_enabled: runtimeSettings?.thread_cache_enabled ?? true,
@@ -167,6 +169,7 @@ export function SettingsTab({
     rtk_compress_enabled: runtimeSettings?.rtk_compress_enabled ?? true,
     estimate_usage: runtimeSettings?.estimate_usage ?? false,
     queue_timeout: runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout ?? 3600,
+    max_concurrency: runtimeSettings?.max_concurrency ?? maxConcurrency ?? 8,
     image_timeout: runtimeSettings?.image_timeout ?? statusConfig?.image_timeout ?? 240,
     video_timeout: runtimeSettings?.video_timeout ?? statusConfig?.video_timeout ?? 600,
     chat_timeout: runtimeSettings?.chat_timeout ?? statusConfig?.chat_timeout ?? 300,
@@ -180,6 +183,7 @@ export function SettingsTab({
 
   const [publicBaseInput, setPublicBaseInput] = useState(eff.public_base)
   const [queueTimeout, setQueueTimeout] = useState(String(eff.queue_timeout))
+  const [maxConcurrencyInput, setMaxConcurrencyInput] = useState(String(eff.max_concurrency))
   const [imageTimeout, setImageTimeout] = useState(String(eff.image_timeout))
   const [videoTimeout, setVideoTimeout] = useState(String(eff.video_timeout))
   const [chatTimeout, setChatTimeout] = useState(String(eff.chat_timeout))
@@ -201,6 +205,7 @@ export function SettingsTab({
   }, [eff.queue_timeout])
 
   useEffect(() => {
+    setMaxConcurrencyInput(String(eff.max_concurrency))
     setImageTimeout(String(eff.image_timeout))
     setVideoTimeout(String(eff.video_timeout))
     setChatTimeout(String(eff.chat_timeout))
@@ -208,6 +213,7 @@ export function SettingsTab({
     setMaxTasksInput(String(eff.max_tasks))
     setBusyRetriesInput(String(eff.busy_retries))
   }, [
+    eff.max_concurrency,
     eff.image_timeout,
     eff.video_timeout,
     eff.chat_timeout,
@@ -296,19 +302,27 @@ export function SettingsTab({
     try {
       const nextQueue = Number(queueTimeout)
       if (runtimeSettings) {
+        const body: Partial<RuntimeSettings> = {}
+        if (nextQueue !== eff.queue_timeout) body.queue_timeout = nextQueue
+        if (Number(maxConcurrencyInput) !== eff.max_concurrency) {
+          body.max_concurrency = Number(maxConcurrencyInput)
+        }
+        if (Number(imageTimeout) !== eff.image_timeout) body.image_timeout = Number(imageTimeout)
+        if (Number(videoTimeout) !== eff.video_timeout) body.video_timeout = Number(videoTimeout)
+        if (Number(chatTimeout) !== eff.chat_timeout) body.chat_timeout = Number(chatTimeout)
+        if (Number(mediaRetention) !== eff.media_retention_days) {
+          body.media_retention_days = Number(mediaRetention)
+        }
+        if (Number(maxTasksInput) !== eff.max_tasks) body.max_tasks = Number(maxTasksInput)
+        if (Number(busyRetriesInput) !== eff.busy_retries) {
+          body.busy_retries = Number(busyRetriesInput)
+        }
+        if (Object.keys(body).length === 0) return
         const r = await api<{ settings?: RuntimeSettings; base_url?: string }>(
           "/admin/runtime-settings",
           {
             method: "PUT",
-            body: {
-              queue_timeout: nextQueue,
-              image_timeout: Number(imageTimeout),
-              video_timeout: Number(videoTimeout),
-              chat_timeout: Number(chatTimeout),
-              media_retention_days: Number(mediaRetention),
-              max_tasks: Number(maxTasksInput),
-              busy_retries: Number(busyRetriesInput),
-            },
+            body,
           }
         )
         if (r.settings) onRuntimeSaved(r.settings, r.base_url)
@@ -363,6 +377,7 @@ export function SettingsTab({
   const publicBaseDirty = publicBaseInput.trim().replace(/\/+$/, "") !== eff.public_base
   const runtimeNumbersDirty =
     Number(queueTimeout) !== eff.queue_timeout ||
+    Number(maxConcurrencyInput) !== eff.max_concurrency ||
     Number(imageTimeout) !== eff.image_timeout ||
     Number(videoTimeout) !== eff.video_timeout ||
     Number(chatTimeout) !== eff.chat_timeout ||
@@ -698,6 +713,9 @@ export function SettingsTab({
         className="lg:col-span-2"
         badges={
           <>
+            <Badge variant="info" className="font-mono font-normal">
+              {tr("summary_concurrency", { n: eff.max_concurrency })}
+            </Badge>
             <Badge variant="secondary" className="font-mono font-normal">
               {tr("summary_timeouts", {
                 i: eff.image_timeout,
@@ -716,6 +734,24 @@ export function SettingsTab({
         <div className="flex flex-col gap-4">
           <form onSubmit={(e) => void handleSaveRuntimeNumbers(e)} className="flex flex-col gap-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-max-concurrency">{tr("label_max_concurrency")}</Label>
+                  <InfoHint text={tr("max_concurrency_hint")} />
+                </div>
+                <Input
+                  id="settings-max-concurrency"
+                  data-testid="input-max-concurrency"
+                  type="number"
+                  min={1}
+                  max={Math.max(1000, eff.max_concurrency)}
+                  required
+                  value={maxConcurrencyInput}
+                  onChange={(e) => setMaxConcurrencyInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
               <div className="grid gap-1.5">
                 <div className="flex items-center gap-1.5">
                   <Label htmlFor="settings-queue-timeout">{tr("label_queue_timeout")}</Label>
@@ -819,17 +855,17 @@ export function SettingsTab({
                   className="font-mono"
                 />
               </div>
+            </div>
 
-              <div className="flex items-end">
-                <Button
-                  type="submit"
-                  size="sm"
-                  disabled={savingRuntimeForm || (Boolean(runtimeSettings) && !runtimeNumbersDirty)}
-                  data-testid="runtime-numbers-save"
-                >
-                  {tr("btn_save")}
-                </Button>
-              </div>
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                size="sm"
+                disabled={savingRuntimeForm || (Boolean(runtimeSettings) && !runtimeNumbersDirty)}
+                data-testid="runtime-numbers-save"
+              >
+                {tr("btn_save")}
+              </Button>
             </div>
           </form>
 
