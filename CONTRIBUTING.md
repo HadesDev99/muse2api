@@ -48,7 +48,8 @@ python3 tools/release.py check --skip-layout --use-current-python
    - **Major (`X.Y.Z` to `(X+1).0.0`, `bump major`)**: breaking storage/DB migrations, removed or incompatible APIs, or core runtime/architecture changes (do not downgrade across a major version without restoring a matching `data/` backup).
 4. For releases, follow the PR-first flow in [desktop/README.md](desktop/README.md):
    - `git checkout -b release/vX.Y.Z`
-   - `python3 tools/release.py bump patch|minor|major` (or explicit `X.Y.Z`)
+   - `python3 tools/release.py bump patch|minor|major` (syncs all 6 version files, `README.md` badge/heading, `.env.example` header, and rebuilds `admin.html`)
    - Update `version.json` highlights (`highlights`, `highlights_en`, `highlights_vi`)
+   - Review and update `README.md`, `skills/muse2api/SKILL.md`, `docs/`, and `.env.example` for any new APIs, settings, or behavior (rebuild `admin.html` via `python3 tools/build_admin.py` if `SKILL.md` changed; enforced automatically on minor/major releases by `tools/release.py pr`)
    - Commit, push, and open the PR via `python3 tools/release.py pr X.Y.Z`
    - Merge once CI is green, pull `main`, and run `python3 tools/release.py publish X.Y.Z`

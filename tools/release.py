@@ -30,6 +30,27 @@ DEFAULT_SIGNING_KEY = Path.home() / ".config" / "muse2api" / "tauri-updater.key"
 MAC_TARGET = "aarch64-apple-darwin"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 FORBIDDEN_PUNCT_RE = re.compile(r"[\u00b7\u2014\u2013]| - ")
+DOC_FORBIDDEN_CHAR_RE = re.compile(r"[\u00b7\u2014\u2013]")
+DOC_SYNC_FILES = (
+    "README.md",
+    "skills/muse2api/SKILL.md",
+    "desktop/README.md",
+    "CONTRIBUTING.md",
+    "docs/GENERATION_QUEUE.md",
+    "docs/VERSION_REPORTING.md",
+)
+README_BADGE_RE = re.compile(r"(badge/Version-)(\d+\.\d+\.\d+)(-brightgreen)")
+README_ALT_RE = re.compile(r'(alt="Version )(\d+\.\d+\.\d+)(")')
+README_HEADING_RE = re.compile(r"(## Tính năng nổi bật \(v)(\d+\.\d+\.\d+)(\))")
+ENV_HEADER_RE = re.compile(r"(# Mẫu cấu hình biến môi trường MUSE2API v)(\d+\.\d+\.\d+)")
+FEATURE_CODE_PREFIXES = (
+    "src/muse2api/app.py",
+    "src/muse2api/config.py",
+    "src/muse2api/mcp_server.py",
+    "src/muse2api/store.py",
+    "web/src/components/tabs/",
+    "rust-worker/src/",
+)
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 
 VERSION_JSON = ROOT / "version.json"
@@ -180,6 +201,131 @@ def resolve_bump_target(spec: str, root: Path = ROOT) -> str:
     return clean
 
 
+def sync_doc_versions(version: str, root: Path = ROOT) -> list[str]:
+    """Keep version markers in README.md and .env.example aligned with bumped version."""
+    updated: list[str] = []
+    readme = root / "README.md"
+    if readme.is_file():
+        orig = readme.read_text(encoding="utf-8")
+        txt = README_BADGE_RE.sub(rf"\g<1>{version}\g<3>", orig, count=1)
+        txt = README_ALT_RE.sub(rf"\g<1>{version}\g<3>", txt, count=1)
+        txt = README_HEADING_RE.sub(rf"\g<1>{version}\g<3>", txt, count=1)
+        if txt != orig:
+            readme.write_text(txt, encoding="utf-8")
+            updated.append("README.md")
+    env_ex = root / ".env.example"
+    if env_ex.is_file():
+        orig = env_ex.read_text(encoding="utf-8")
+        txt = ENV_HEADER_RE.sub(rf"\g<1>{version}", orig, count=1)
+        if txt != orig:
+            env_ex.write_text(txt, encoding="utf-8")
+            updated.append(".env.example")
+    return updated
+
+
+def check_docs_sync(version: str, root: Path = ROOT) -> None:
+    """Verify docs version markers stay synced and free of CJK or forbidden punctuation."""
+    readme = root / "README.md"
+    if readme.is_file():
+        txt = readme.read_text(encoding="utf-8")
+        for label, pat in (
+            ("README.md badge", README_BADGE_RE),
+            ("README.md badge alt", README_ALT_RE),
+            ("README.md feature heading", README_HEADING_RE),
+        ):
+            m = pat.search(txt)
+            if m and m.group(2) != version:
+                raise SystemExit(
+                    f"{label} version mismatch: found {m.group(2)}, expected {version} "
+                    "(run tools/release.py bump or sync README.md)"
+                )
+    env_ex = root / ".env.example"
+    if env_ex.is_file():
+        m = ENV_HEADER_RE.search(env_ex.read_text(encoding="utf-8"))
+        if m and m.group(2) != version:
+            raise SystemExit(
+                f".env.example header version mismatch: found {m.group(2)}, expected {version}"
+            )
+    skill = root / "skills" / "muse2api" / "SKILL.md"
+    if (root / "skills" / "muse2api").is_dir() and (not skill.is_file() or not skill.read_text(encoding="utf-8").strip()):
+        raise SystemExit("skills/muse2api/SKILL.md is missing or empty")
+
+    for rel in DOC_SYNC_FILES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        in_fence = False
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if CJK_RE.search(line):
+                raise SystemExit(f"{rel}:{lineno} contains Chinese characters")
+            if DOC_FORBIDDEN_CHAR_RE.search(line):
+                raise SystemExit(f"{rel}:{lineno} contains forbidden middot or dash punctuation")
+            # Strip leading Markdown list marker before checking for spaced prose dash separators.
+            body = re.sub(r"^\s*[-*]\s+", "", line)
+            if " - " in body:
+                raise SystemExit(f"{rel}:{lineno} contains forbidden spaced dash separator")
+
+
+def _readme_has_non_version_changes(diff_text: str) -> bool:
+    for line in diff_text.splitlines():
+        if not line or line.startswith(("+++", "---", "@@", "diff ", "index ")):
+            continue
+        if line[0] not in ("+", "-"):
+            continue
+        content = line[1:]
+        if (
+            README_BADGE_RE.search(content)
+            or README_ALT_RE.search(content)
+            or README_HEADING_RE.search(content)
+        ):
+            continue
+        if content.strip():
+            return True
+    return False
+
+
+def check_release_docs_coverage(
+    changed_files: list[str],
+    version: str,
+    *,
+    readme_content_changed: bool = False,
+    skip_gate: bool = False,
+) -> None:
+    """Require doc/skill updates on minor/major feature releases; remind on patch releases."""
+    feature_changes = [
+        f for f in changed_files
+        if any(f == pref or f.startswith(pref) for pref in FEATURE_CODE_PREFIXES)
+    ]
+    if not feature_changes:
+        return
+    substantive_docs = [
+        f for f in changed_files
+        if f in ("skills/muse2api/SKILL.md", "desktop/README.md", "CONTRIBUTING.md")
+        or f.startswith("docs/")
+    ]
+    if readme_content_changed:
+        substantive_docs.append("README.md")
+    if substantive_docs:
+        return
+
+    is_minor_or_major = version.endswith(".0")
+    msg = (
+        f"Release {version} changes core code ({', '.join(feature_changes[:4])}) "
+        "without updating README.md content, skills/muse2api/SKILL.md, or docs/. "
+        "Review and sync docs + SKILL.md (and rebuild admin.html if SKILL.md changes), "
+        "or pass --skip-docs-gate if docs need no update."
+    )
+    if is_minor_or_major and not skip_gate:
+        raise SystemExit(msg)
+    print(f"[release] Reminder: {msg}", flush=True)
+
+
 def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -> str:
     version = resolve_bump_target(version, root=root)
 
@@ -204,6 +350,7 @@ def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -
     _write_toml_version(root / "pyproject.toml", version, "[project]")
     _write_toml_version(root / "rust-worker" / "Cargo.toml", version, "[package]")
     _write_toml_version(root / "desktop" / "src-tauri" / "Cargo.toml", version, "[package]")
+    doc_updates = sync_doc_versions(version, root=root)
 
     cargo = shutil.which("cargo")
     if cargo and rebuild_admin:
@@ -217,7 +364,8 @@ def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -
                     check=False,
                 )
 
-    print(f"[release] Synced all 6 version files to {version} (updated_at={today})", flush=True)
+    extra_docs = f" + {', '.join(doc_updates)}" if doc_updates else ""
+    print(f"[release] Synced all 6 version files{extra_docs} to {version} (updated_at={today})", flush=True)
     if rebuild_admin:
         run([sys.executable, str(root / "tools" / "build_admin.py")], cwd=root)
 
@@ -273,7 +421,8 @@ def run_checks(
     check_no_tracked_secrets()
     version = check_versions(expected_version)
     check_version_highlights(version)
-    print(f"[release] Version files and highlights verified for {version}", flush=True)
+    check_docs_sync(version)
+    print(f"[release] Version files, highlights, and docs verified for {version}", flush=True)
 
     run([sys.executable, "tools/build_admin.py", "--check"])
     run(["node", "tests/test_vi_localization.mjs"])
@@ -429,6 +578,24 @@ def create_release_pr(args: argparse.Namespace) -> None:
     ahead = run(["git", "rev-list", "--count", f"origin/main..{current_branch}"], capture=True).stdout.strip()
     if ahead == "0":
         raise SystemExit(f"Branch '{current_branch}' has no commits ahead of origin/main.")
+
+    changed_files = [
+        line.strip()
+        for line in run(["git", "diff", "--name-only", f"origin/main..{current_branch}"], capture=True).stdout.splitlines()
+        if line.strip()
+    ]
+    readme_diff = ""
+    if "README.md" in changed_files:
+        readme_diff = run(
+            ["git", "diff", "-U0", f"origin/main..{current_branch}", "--", "README.md"],
+            capture=True,
+        ).stdout
+    check_release_docs_coverage(
+        changed_files,
+        version,
+        readme_content_changed=_readme_has_non_version_changes(readme_diff),
+        skip_gate=getattr(args, "skip_docs_gate", False),
+    )
 
     run_checks(version, skip_layout=args.skip_layout)
     run(["git", "push", "-u", "origin", current_branch])
@@ -678,6 +845,7 @@ def main() -> int:
     p_pr.add_argument("--branch", default=None, help="Override release branch name (default release/vX.Y.Z)")
     p_pr.add_argument("--title", default=None, help="Override PR title")
     p_pr.add_argument("--skip-layout", action="store_true", help="Skip headless Chromium UI layout check")
+    p_pr.add_argument("--skip-docs-gate", action="store_true", help="Bypass minor/major release docs coverage gate")
 
     p_pub = sub.add_parser("publish", help="Verify merged release PR on main, build local macOS + CI Windows, and publish GitHub Release")
     p_pub.add_argument("version", help="Release semver version (for example 2.0.7)")

@@ -136,7 +136,90 @@ def main() -> None:
         else:
             raise AssertionError("Expected SystemExit when no merged release PR exists")
 
-    print("PASS: release tooling version sync, dependency safety, highlight, and PR-first checks")
+        # 6. Doc version sync, formatting checks, and minor/major release docs coverage gate.
+        (tmp / "skills" / "muse2api").mkdir(parents=True)
+        (tmp / "skills" / "muse2api" / "SKILL.md").write_text("# Skill\n\n  - bullet ok\n", encoding="utf-8")
+        (tmp / "README.md").write_text(
+            '<img src="https://img.shields.io/badge/Version-2.0.3-brightgreen" alt="Version 2.0.3" />\n'
+            "## Tính năng nổi bật (v2.0.3)\n"
+            "  - Indented bullet item is allowed\n",
+            encoding="utf-8",
+        )
+        (tmp / ".env.example").write_text("# Mẫu cấu hình biến môi trường MUSE2API v2.0.3\n", encoding="utf-8")
+        release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
+        release.check_docs_sync("2.0.3", root=tmp)
+        assert release.bump_versions("minor", root=tmp, rebuild_admin=False) == "2.1.0"
+        release.check_docs_sync("2.1.0", root=tmp)
+        assert "Version-2.1.0-brightgreen" in (tmp / "README.md").read_text(encoding="utf-8")
+        assert "MUSE2API v2.1.0" in (tmp / ".env.example").read_text(encoding="utf-8")
+
+        # Stale README badge fails check_docs_sync.
+        (tmp / "README.md").write_text(
+            '<img src="https://img.shields.io/badge/Version-2.0.9-brightgreen" alt="Version 2.0.9" />\n',
+            encoding="utf-8",
+        )
+        try:
+            release.check_docs_sync("2.1.0", root=tmp)
+        except SystemExit as exc:
+            assert "README.md badge" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on stale README badge")
+
+        # Forbidden prose dash and CJK inside SKILL.md fail check_docs_sync (while fenced code is ignored).
+        (tmp / "README.md").write_text(
+            '<img src="https://img.shields.io/badge/Version-2.1.0-brightgreen" alt="Version 2.1.0" />\n'
+            "Bad \u2014 em dash\n",
+            encoding="utf-8",
+        )
+        try:
+            release.check_docs_sync("2.1.0", root=tmp)
+        except SystemExit as exc:
+            assert "forbidden" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on em dash in README.md")
+
+        (tmp / "README.md").write_text(
+            '<img src="https://img.shields.io/badge/Version-2.1.0-brightgreen" alt="Version 2.1.0" />\n'
+            "```bash\npython -m demo - flag\n```\n",
+            encoding="utf-8",
+        )
+        (tmp / "skills" / "muse2api" / "SKILL.md").write_text("# Skill\n中文泄露\n", encoding="utf-8")
+        try:
+            release.check_docs_sync("2.1.0", root=tmp)
+        except SystemExit as exc:
+            assert "Chinese" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on CJK in SKILL.md")
+        (tmp / "skills" / "muse2api" / "SKILL.md").write_text("# Skill\nClean English\n", encoding="utf-8")
+        release.check_docs_sync("2.1.0", root=tmp)
+
+        # Release docs coverage gate blocks minor/major feature changes lacking substantive doc updates.
+        try:
+            release.check_release_docs_coverage(
+                ["src/muse2api/app.py", "README.md", ".env.example"],
+                "2.2.0",
+                readme_content_changed=False,
+            )
+        except SystemExit as exc:
+            assert "skills/muse2api/SKILL.md" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit when minor release changes app.py without doc content updates")
+
+        # Passes when SKILL.md changed, README prose changed, patch release, or --skip-docs-gate set.
+        release.check_release_docs_coverage(["src/muse2api/app.py", "skills/muse2api/SKILL.md"], "2.2.0")
+        release.check_release_docs_coverage(["src/muse2api/app.py", "README.md"], "2.2.0", readme_content_changed=True)
+        release.check_release_docs_coverage(["src/muse2api/app.py"], "2.1.1")
+        release.check_release_docs_coverage(["src/muse2api/app.py"], "2.2.0", skip_gate=True)
+
+        assert not release._readme_has_non_version_changes(
+            '@@ -4 +4 @@\n-<img src="https://img.shields.io/badge/Version-2.0.9-brightgreen" alt="Version 2.0.9" />\n'
+            '+<img src="https://img.shields.io/badge/Version-2.1.0-brightgreen" alt="Version 2.1.0" />\n'
+        )
+        assert release._readme_has_non_version_changes(
+            "@@ -20 +20 @@\n+Added new Gemini endpoint documentation.\n"
+        )
+
+    print("PASS: release tooling version sync, docs sync gate, dependency safety, highlight, and PR-first checks")
 
 
 if __name__ == "__main__":
