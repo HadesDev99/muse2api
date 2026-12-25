@@ -1,4 +1,4 @@
-"""账号池与任务存储（SQLite WAL 增量落盘，兼容旧 JSON 自动迁移）。"""
+"""Account pool and task storage (SQLite WAL incremental persistence with legacy JSON migration)."""
 from __future__ import annotations
 
 from collections import deque
@@ -18,13 +18,13 @@ from muse2api.proxy import public_proxy
 log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
 
-# 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
-# hatch_vml 是可选工作区令牌，缺失不能据此拒绝会话导入
+# Login session presence check; validity still requires upstream auth (consistent with engine)
+# hatch_vml is an optional workspace token and its absence must not block session import
 ESSENTIAL_COOKIES = ("hatch_sess",)
 ONE_TAP_COOKIE = "__Host-hatch_one_tap"
 DEVICE_COOKIE = "hatch_native_auth_device"
 
-# 登录态瞬时握手 cookie（仅在 /api/auth/native/* 10 分钟窗口内使用，落盘保存会残留负有效期垃圾）
+# Ephemeral login handshake cookies (only valid within the 10-minute /api/auth/native/* window)
 EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_native_auth_csrf",
     "hatch_native_auth_state",
@@ -37,10 +37,10 @@ EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_post_login_oauth_url",
 })
 
-# One-Tap 静默免密续签提前量：
-#   - hatch_sess 寿命 30 天（/api/session 仅续签 48h hatch_vml，不延长 hatch_sess），剩 <15 天提前续签
-#   - hatch_native_auth_device 寿命 30 天，剩 <15 天提前续签
-#   - __Host-hatch_one_tap 寿命 90 天，剩 <30 天提前续签
+# One-Tap silent passwordless renewal lead times:
+#   - hatch_sess TTL 30d (/api/session only renews 48h hatch_vml, not hatch_sess), renew at <15d left
+#   - hatch_native_auth_device TTL 30d, renew at <15d left
+#   - __Host-hatch_one_tap TTL 90d, renew at <30d left
 SESS_RENEW_THRESHOLD = 15 * 86400
 DEVICE_RENEW_THRESHOLD = 15 * 86400
 ONETAP_RENEW_THRESHOLD = 30 * 86400
@@ -55,7 +55,7 @@ def _is_pos(v) -> bool:
 
 def clean_auth_cookies(cookies: dict | None,
                        cookies_exp: dict | None = None) -> tuple[dict, dict]:
-    """清理瞬时认证握手 cookie 与无效过期时间戳，保留有效业务及免密续签凭据。"""
+    """Strip ephemeral auth handshake cookies and invalid timestamps while preserving active and One-Tap credentials."""
     ck = {k: v for k, v in (cookies or {}).items()
           if v and k not in EPHEMERAL_AUTH_COOKIES}
     ce = {k: int(v) for k, v in (cookies_exp or {}).items()
@@ -66,7 +66,7 @@ def clean_auth_cookies(cookies: dict | None,
 def needs_one_tap_renewal(cookies: dict | None,
                           cookies_exp: dict | None = None,
                           now: float | None = None) -> bool:
-    """判断账号是否具备 __Host-hatch_one_tap 且已进入静默免密续签窗口。"""
+    """Check whether the account has __Host-hatch_one_tap and has entered the silent renewal window."""
     ck = cookies or {}
     if not ck.get(ONE_TAP_COOKIE):
         return False
@@ -88,13 +88,13 @@ def needs_one_tap_renewal(cookies: dict | None,
     return False
 
 
-# hatch_vml 固定约 2 天（由 /api/session 续签），hatch_sess 固定 30 天（由 One-Tap 免密续签）。
-# 账号实际可用截止时间取决于两者中较早到期的一条，避免 hatch_sess 临期时仍虚报「剩 48 小时」。
+# hatch_vml lasts ~2d (renewed by /api/session); hatch_sess lasts 30d (renewed by One-Tap).
+# Effective account expiry is the earlier of the two so expiring hatch_sess never reports "48h left".
 VML_TTL = 2 * 86400
 
 
 def min_expiry(cookies_exp: dict | None) -> int | None:
-    """核心 cookie 里最早过期的那个（通用兜底，不区分哪条决定寿命）。"""
+    """Earliest expiration among essential cookies (generic fallback)."""
     if not cookies_exp:
         return None
     vals = []
@@ -119,12 +119,12 @@ def min_expiry(cookies_exp: dict | None) -> int | None:
 
 def account_expiry(cookies_exp: dict | None,
                    base_ts: int | None = None) -> int | None:
-    """账号实际失效时间。
+    """Effective account expiration timestamp.
 
-    优先级：
-      1) hatch_vml 的真实 expires（最准）；
-      2) 拿不到就用 base_ts(导入/同步时刻) + VML_TTL 估算 —— 因为寿命就是 2 天；
-      3) 都没有再退回核心 cookie 最早过期。
+    Priority:
+      1) Real `expires` from hatch_vml (most accurate);
+      2) Estimated as base_ts (import/sync time) + VML_TTL (2 days);
+      3) Fallback to earliest essential cookie expiration.
     """
     ce = cookies_exp or {}
     vml = ce.get("hatch_vml")
@@ -270,8 +270,10 @@ class Store:
         self._video_7d_expiry_heap: list[tuple[int, str]] = []
         self._image_gen: dict[str, int] = {}
         self._video_gen: dict[str, int] = {}
-        self._video_ts_deque: dict[str, deque[int]] = {}
-        self._video_7d_deque: dict[str, deque[int]] = {}
+        self._video_ts_deque: dict[str, deque[tuple[int, int]]] = {}
+        self._video_7d_deque: dict[str, deque[tuple[int, int]]] = {}
+        self._video_24h_sec: dict[str, int] = {}
+        self._video_7d_sec: dict[str, int] = {}
         self._accounts_list_ref: list[dict] | None = None
         self._accounts_len_snap: int = -1
 
@@ -378,6 +380,11 @@ class Store:
                 continue
             dq = self._video_ts_deque.get(aid)
             raw_ts = acc.get("video_timestamps") or []
+            raw_ev = acc.get("video_events") or []
+            ev_sec = sum(
+                int(e[1]) for e in raw_ev
+                if isinstance(e, (list, tuple)) and len(e) >= 2 and isinstance(e[1], (int, float))
+            )
             q = acc.get("quota") if isinstance(acc.get("quota"), dict) else {}
             snap = self._small_pool_snap.get(aid)
             cur = (
@@ -389,9 +396,13 @@ class Store:
                 int(acc.get("use_count") or 0),
                 int(acc.get("video_cooldown_until") or 0),
                 int(acc.get("video_quota_streak") or 0),
+                int(acc.get("video_cycle_floor_ts") or 0),
+                int(acc.get("video_quota_hit_at") or 0),
                 len(raw_ts),
                 raw_ts[0] if raw_ts else 0,
                 raw_ts[-1] if raw_ts else 0,
+                len(raw_ev),
+                ev_sec,
                 bool(q.get("found")),
                 q.get("weekly_used_pct"),
                 int(q.get("weekly_reset_at") or 0),
@@ -466,19 +477,19 @@ class Store:
         )
 
     @classmethod
-    def _video_heap_key(cls, acc: dict, v24: int, v7d: int, seq: int, gen: int, now: float) -> tuple:
-        """Rank video accounts solely by video's own rolling 7d + 24h limits.
+    def _video_heap_key(cls, acc: dict, v24_cnt: int, v24_sec: int, v7d_sec: int, seq: int, gen: int, now: float) -> tuple:
+        """Rank video accounts by current weekly-cycle video seconds first, then 24h video seconds.
 
-        Completely decoupled from Image/Chat weekly token quota so Image/Chat
+        Completely decoupled from Image/Chat weekly token quota percentage so Image/Chat
         limits never cross-block or penalize Video selection (and vice versa).
         """
-        q_streak = int(acc.get("video_quota_streak") or 0)
-        high_24h = 1 if v24 >= cls.VIDEO_24H_EXPIRING_CAP else 0
+        q_streak = cls._effective_video_quota_streak(acc, now)
+        high_24h = 1 if v24_cnt >= cls.VIDEO_24H_EXPIRING_CAP else 0
         return (
             q_streak,
             high_24h,
-            v7d,
-            v24,
+            v7d_sec,
+            v24_sec,
             float(acc.get("last_used") or 0.0),
             int(acc.get("use_count") or 0),
             seq,
@@ -510,6 +521,8 @@ class Store:
         self._video_gen = {}
         self._video_ts_deque = {}
         self._video_7d_deque = {}
+        self._video_24h_sec = {}
+        self._video_7d_sec = {}
         self._small_pool_snap: dict[str, tuple] = {}
         for idx, acc in enumerate(self.accounts):
             aid = acc.get("id")
@@ -547,44 +560,56 @@ class Store:
         if not (acc.get("enabled", True) and acc.get("cookies")):
             self._video_ts_deque.pop(aid, None)
             self._video_7d_deque.pop(aid, None)
+            self._video_24h_sec.pop(aid, None)
+            self._video_7d_sec.pop(aid, None)
             return
 
         self._live_ids.add(aid)
         seq = self._account_seq.get(aid, 0)
 
-        q = acc.get("quota")
-        if isinstance(q, dict) and q.get("found"):
-            w_reset = int(q.get("weekly_reset_at") or 0)
-            if w_reset > cur_int:
-                self._quota_reset_at[aid] = w_reset
-                heapq.heappush(self._quota_reset_heap, (w_reset, aid))
-                exp_at = w_reset - self.WEEKLY_EXPIRING_SOON_SEC
-                if exp_at > cur_int:
-                    self._quota_expiring_at[aid] = exp_at
-                    heapq.heappush(self._quota_expiring_heap, (exp_at, aid))
+        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur)
+        if cycle_end > cur_int:
+            self._quota_reset_at[aid] = cycle_end
+            heapq.heappush(self._quota_reset_heap, (cycle_end, aid))
+            exp_at = cycle_end - self.WEEKLY_EXPIRING_SOON_SEC
+            if exp_at > cur_int:
+                self._quota_expiring_at[aid] = exp_at
+                heapq.heappush(self._quota_expiring_heap, (exp_at, aid))
 
         if acc.get("ok") is False:
             self._unhealthy_ids.add(aid)
             heapq.heappush(self._image_unhealthy_heap, self._image_heap_key(acc, seq, img_gen, cur))
             self._video_ts_deque.pop(aid, None)
             self._video_7d_deque.pop(aid, None)
+            self._video_24h_sec.pop(aid, None)
+            self._video_7d_sec.pop(aid, None)
             return
 
         self._healthy_ids.add(aid)
         heapq.heappush(self._image_healthy_heap, self._image_heap_key(acc, seq, img_gen, cur))
 
-        vts_7d = self._prune_video_ts_7d(acc, cur)
+        events_7d = self._prune_video_events_7d(acc, cur)
+        vts_7d = [t for t, _ in events_7d]
         if len(vts_7d) != len(acc.get("video_timestamps") or []):
             acc["video_timestamps"] = vts_7d
+        if events_7d or acc.get("video_events"):
+            ev_list = [[t, d] for t, d in events_7d]
+            if ev_list != acc.get("video_events"):
+                acc["video_events"] = ev_list
+        events_cycle = self._filter_cycle_events(events_7d, cycle_start)
         cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
-        dq7 = deque(vts_7d)
-        dq24 = deque(t for t in vts_7d if t > cutoff_24h)
+        dq7 = deque(events_cycle)
+        dq24 = deque((t, d) for t, d in events_7d if t > cutoff_24h)
+        sec7 = sum(d for _, d in dq7)
+        sec24 = sum(d for _, d in dq24)
         self._video_7d_deque[aid] = dq7
         self._video_ts_deque[aid] = dq24
+        self._video_7d_sec[aid] = sec7
+        self._video_24h_sec[aid] = sec24
         if dq24:
-            heapq.heappush(self._video_expiry_heap, (dq24[0] + self.VIDEO_WINDOW_SEC, aid))
-        if dq7:
-            heapq.heappush(self._video_7d_expiry_heap, (dq7[0] + self.VIDEO_7D_WINDOW_SEC, aid))
+            heapq.heappush(self._video_expiry_heap, (dq24[0][0] + self.VIDEO_WINDOW_SEC, aid))
+        if dq7 and cycle_end == 0:
+            heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
 
         if not acc.get("video_enabled", True):
             return
@@ -595,7 +620,48 @@ class Store:
             heapq.heappush(self._video_cooling_heap, (cool_until, aid))
         else:
             self._video_ready_ids.add(aid)
-            heapq.heappush(self._video_ready_heap, self._video_heap_key(acc, len(dq24), len(dq7), seq, vid_gen, cur))
+            heapq.heappush(
+                self._video_ready_heap,
+                self._video_heap_key(acc, len(dq24), sec24, sec7, seq, vid_gen, cur),
+            )
+
+    def _sync_video_deques(
+        self, aid: str, acc: dict, cur_int: int,
+    ) -> tuple[deque[tuple[int, int]], deque[tuple[int, int]], int, int, int]:
+        """Keep O(1) weekly-cycle and 24h video deques and running second totals aligned."""
+        cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
+        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur_int)
+        dq7 = self._video_7d_deque.get(aid)
+        dq24 = self._video_ts_deque.get(aid)
+        if dq7 is None or dq24 is None:
+            events_7d = self._prune_video_events_7d(acc, cur_int)
+            acc["video_timestamps"] = [t for t, _ in events_7d]
+            if events_7d or acc.get("video_events"):
+                acc["video_events"] = [[t, d] for t, d in events_7d]
+            dq7 = deque(self._filter_cycle_events(events_7d, cycle_start))
+            dq24 = deque((t, d) for t, d in events_7d if t > cutoff_24h)
+            sec7 = sum(d for _, d in dq7)
+            sec24 = sum(d for _, d in dq24)
+            self._video_7d_deque[aid] = dq7
+            self._video_ts_deque[aid] = dq24
+            self._video_7d_sec[aid] = sec7
+            self._video_24h_sec[aid] = sec24
+            return dq7, dq24, sec7, sec24, cycle_end
+        sec7 = self._video_7d_sec.get(aid)
+        if sec7 is None:
+            sec7 = sum(d for _, d in dq7)
+        while dq7 and dq7[0][0] < cycle_start:
+            _, d = dq7.popleft()
+            sec7 = max(0, sec7 - d)
+        self._video_7d_sec[aid] = sec7
+        sec24 = self._video_24h_sec.get(aid)
+        if sec24 is None:
+            sec24 = sum(d for _, d in dq24)
+        while dq24 and dq24[0][0] <= cutoff_24h:
+            _, d = dq24.popleft()
+            sec24 = max(0, sec24 - d)
+        self._video_24h_sec[aid] = sec24
+        return dq7, dq24, sec7, sec24, cycle_end
 
     def _advance_time(self, now: float) -> None:
         cur_int = int(now)
@@ -635,33 +701,21 @@ class Store:
                 continue
             self._video_cooling_until.pop(aid, None)
             if aid in self._healthy_ids and acc.get("video_enabled", True):
-                cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
-                cutoff_7d = cur_int - self.VIDEO_7D_WINDOW_SEC
-                dq7 = self._video_7d_deque.get(aid)
-                if dq7 is None:
-                    dq7 = deque(self._prune_video_ts_7d(acc, cur_int))
-                    self._video_7d_deque[aid] = dq7
-                else:
-                    while dq7 and dq7[0] <= cutoff_7d:
-                        dq7.popleft()
-                dq24 = self._video_ts_deque.get(aid)
-                if dq24 is None:
-                    dq24 = deque(t for t in dq7 if t > cutoff_24h)
-                    self._video_ts_deque[aid] = dq24
-                else:
-                    while dq24 and dq24[0] <= cutoff_24h:
-                        dq24.popleft()
+                dq7, dq24, sec7, sec24, cycle_end = self._sync_video_deques(aid, acc, cur_int)
                 if dq24:
-                    heapq.heappush(self._video_expiry_heap, (dq24[0] + self.VIDEO_WINDOW_SEC, aid))
-                if dq7:
-                    heapq.heappush(self._video_7d_expiry_heap, (dq7[0] + self.VIDEO_7D_WINDOW_SEC, aid))
+                    heapq.heappush(self._video_expiry_heap, (dq24[0][0] + self.VIDEO_WINDOW_SEC, aid))
+                if dq7 and cycle_end == 0:
+                    heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
                 vid_gen = self._video_gen.get(aid, 0) + 1
                 self._video_gen[aid] = vid_gen
                 self._video_ready_ids.add(aid)
                 seq = self._account_seq.get(aid, 0)
-                heapq.heappush(self._video_ready_heap, self._video_heap_key(acc, len(dq24), len(dq7), seq, vid_gen, now))
+                heapq.heappush(
+                    self._video_ready_heap,
+                    self._video_heap_key(acc, len(dq24), sec24, sec7, seq, vid_gen, now),
+                )
 
-        # Expire old 24h video timestamps in amortized O(log N).
+        # Expire old 24h video events in amortized O(log N).
         cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
         while self._video_expiry_heap and self._video_expiry_heap[0][0] <= cur_int:
             _, aid = heapq.heappop(self._video_expiry_heap)
@@ -669,44 +723,69 @@ class Store:
             if not dq24:
                 continue
             changed = False
-            while dq24 and dq24[0] <= cutoff_24h:
-                dq24.popleft()
+            sec24 = self._video_24h_sec.get(aid)
+            if sec24 is None:
+                sec24 = sum(d for _, d in dq24)
+            while dq24 and dq24[0][0] <= cutoff_24h:
+                _, d = dq24.popleft()
+                sec24 = max(0, sec24 - d)
                 changed = True
+            self._video_24h_sec[aid] = sec24
             if dq24:
-                heapq.heappush(self._video_expiry_heap, (dq24[0] + self.VIDEO_WINDOW_SEC, aid))
+                heapq.heappush(self._video_expiry_heap, (dq24[0][0] + self.VIDEO_WINDOW_SEC, aid))
             if changed and aid in self._video_ready_ids:
                 acc = self._accounts_by_id.get(aid)
                 if acc is not None:
-                    dq7 = self._video_7d_deque.get(aid)
-                    v7d = len(dq7) if dq7 is not None else len(self._prune_video_ts_7d(acc, cur_int))
+                    sec7 = self._video_7d_sec.get(aid)
+                    if sec7 is None:
+                        ev_c, _, _ = self._video_cycle_events(acc, cur_int)
+                        sec7 = sum(d for _, d in ev_c)
+                        self._video_7d_sec[aid] = sec7
                     vid_gen = self._video_gen.get(aid, 0) + 1
                     self._video_gen[aid] = vid_gen
                     seq = self._account_seq.get(aid, 0)
-                    heapq.heappush(self._video_ready_heap, self._video_heap_key(acc, len(dq24), v7d, seq, vid_gen, now))
+                    heapq.heappush(
+                        self._video_ready_heap,
+                        self._video_heap_key(acc, len(dq24), sec24, sec7, seq, vid_gen, now),
+                    )
 
-        # Expire old 7d video timestamps in amortized O(log N).
+        # Expire old rolling-7d video events for accounts without a known weekly_reset_at.
         cutoff_7d = cur_int - self.VIDEO_7D_WINDOW_SEC
         while self._video_7d_expiry_heap and self._video_7d_expiry_heap[0][0] <= cur_int:
             _, aid = heapq.heappop(self._video_7d_expiry_heap)
+            acc = self._accounts_by_id.get(aid)
+            if acc is None:
+                continue
+            _, cycle_end = self._video_cycle_bounds(acc, cur_int)
+            if cycle_end > 0:
+                continue
             dq7 = self._video_7d_deque.get(aid)
             if not dq7:
                 continue
             changed = False
-            while dq7 and dq7[0] <= cutoff_7d:
-                dq7.popleft()
+            sec7 = self._video_7d_sec.get(aid)
+            if sec7 is None:
+                sec7 = sum(d for _, d in dq7)
+            while dq7 and dq7[0][0] <= cutoff_7d:
+                _, d = dq7.popleft()
+                sec7 = max(0, sec7 - d)
                 changed = True
+            self._video_7d_sec[aid] = sec7
             if dq7:
-                heapq.heappush(self._video_7d_expiry_heap, (dq7[0] + self.VIDEO_7D_WINDOW_SEC, aid))
+                heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
             if changed and aid in self._video_ready_ids:
-                acc = self._accounts_by_id.get(aid)
-                if acc is not None:
-                    acc["video_timestamps"] = list(dq7)
-                    dq24 = self._video_ts_deque.get(aid)
-                    v24 = len(dq24) if dq24 is not None else len(self._prune_video_ts(acc, cur_int))
-                    vid_gen = self._video_gen.get(aid, 0) + 1
-                    self._video_gen[aid] = vid_gen
-                    seq = self._account_seq.get(aid, 0)
-                    heapq.heappush(self._video_ready_heap, self._video_heap_key(acc, v24, len(dq7), seq, vid_gen, now))
+                acc["video_timestamps"] = [t for t, _ in dq7]
+                acc["video_events"] = [[t, d] for t, d in dq7]
+                dq24 = self._video_ts_deque.get(aid)
+                v24_cnt = len(dq24) if dq24 is not None else 0
+                sec24 = self._video_24h_sec.get(aid, 0)
+                vid_gen = self._video_gen.get(aid, 0) + 1
+                self._video_gen[aid] = vid_gen
+                seq = self._account_seq.get(aid, 0)
+                heapq.heappush(
+                    self._video_ready_heap,
+                    self._video_heap_key(acc, v24_cnt, sec24, sec7, seq, vid_gen, now),
+                )
 
     def _compact_heaps_if_needed(self) -> None:
         limit = max(256, len(self.accounts) * 4)
@@ -767,8 +846,6 @@ class Store:
 
     def _pop_best_video(self, blocked: set[str], now: float) -> dict | None:
         cur_int = int(now)
-        cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
-        cutoff_7d = cur_int - self.VIDEO_7D_WINDOW_SEC
         skipped: list[tuple] = []
         chosen: dict | None = None
         heap = self._video_ready_heap
@@ -779,27 +856,15 @@ class Store:
                 acc = self._accounts_by_id.get(aid)
                 if acc is None or not self._is_entry_live(aid, acc, gen, need_healthy=True, need_video_ready=True, now=now):
                     continue
-                dq7 = self._video_7d_deque.get(aid)
-                dq24 = self._video_ts_deque.get(aid)
-                raw_ts = acc.get("video_timestamps")
-                # Keep O(1) deques in sync; detect direct test mutations to raw_ts cheaply.
-                if dq7 is None or dq24 is None or (raw_ts is not None and len(raw_ts) != len(dq7)):
-                    vts_7d = self._prune_video_ts_7d(acc, cur_int)
-                    acc["video_timestamps"] = vts_7d
-                    dq7 = deque(vts_7d)
-                    dq24 = deque(t for t in vts_7d if t > cutoff_24h)
-                    self._video_7d_deque[aid] = dq7
-                    self._video_ts_deque[aid] = dq24
-                else:
-                    while dq7 and dq7[0] <= cutoff_7d:
-                        dq7.popleft()
-                    while dq24 and dq24[0] <= cutoff_24h:
-                        dq24.popleft()
-                cur_key = self._video_heap_key(acc, len(dq24), len(dq7), seq, gen, now)
+                _dq7, dq24, sec7, sec24, _cycle_end = self._sync_video_deques(aid, acc, cur_int)
+                cur_key = self._video_heap_key(acc, len(dq24), sec24, sec7, seq, gen, now)
                 if cur_key != entry:
                     new_gen = self._video_gen.get(aid, 0) + 1
                     self._video_gen[aid] = new_gen
-                    heapq.heappush(heap, self._video_heap_key(acc, len(dq24), len(dq7), seq, new_gen, now))
+                    heapq.heappush(
+                        heap,
+                        self._video_heap_key(acc, len(dq24), sec24, sec7, seq, new_gen, now),
+                    )
                     continue
                 if aid in blocked:
                     skipped.append(entry)
@@ -965,7 +1030,7 @@ class Store:
             self._db_replace_all_accounts()
         self._last_acc_use_write = now_mono
 
-    # ---------- 账号 ----------
+    # ---------- Accounts ----------
     def add_account(self, cookies: dict, label: str = "",
                     cookies_exp: dict | None = None) -> dict:
         with _LOCK:
@@ -991,7 +1056,10 @@ class Store:
 
     @staticmethod
     def public_account(account: dict) -> dict:
-        item = {k: v for k, v in account.items() if k not in ("cookies", "proxy")}
+        item = {
+            k: v for k, v in account.items()
+            if k not in ("cookies", "proxy", "video_events", "video_cycle_floor_ts", "video_quota_hit_at")
+        }
         item["proxy"] = public_proxy(account.get("proxy"))
         item["cookie_count"] = len(account.get("cookies", {}))
         return item
@@ -1017,16 +1085,28 @@ class Store:
                 item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
                 item["cookie_count"] = len(ck)
                 item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
-                # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
+                # Whether expiry comes from measured hatch_vml expires or the 2-day estimate
                 item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
-                vts_7d = self._prune_video_ts_7d(a, now)
+                events_7d = self._prune_video_events_7d(a, now)
+                cycle_start, cycle_end = self._video_cycle_bounds(a, now)
+                events_cycle = self._filter_cycle_events(events_7d, cycle_start)
                 cutoff_24h = now - self.VIDEO_WINDOW_SEC
-                vts = [t for t in vts_7d if t > cutoff_24h]
+                recover_cutoff = now - (self.VIDEO_7D_WINDOW_SEC - self.VIDEO_WINDOW_SEC)
+                events_24h = [(t, d) for t, d in events_7d if t > cutoff_24h]
                 v_until = int(a.get("video_cooldown_until") or 0)
+                cycle_sec = sum(d for _, d in events_cycle)
+                if cycle_end > 0:
+                    rec_24h = cycle_sec if cycle_end <= now + self.VIDEO_WINDOW_SEC else 0
+                else:
+                    rec_24h = sum(d for t, d in events_cycle if t <= recover_cutoff)
                 item["video_enabled"] = bool(a.get("video_enabled", True))
-                item["video_24h_count"] = len(vts)
-                item["video_7d_count"] = len(vts_7d)
-                item["video_next_slot_at"] = (min(vts) + 86400) if vts else None
+                item["video_24h_count"] = len(events_24h)
+                item["video_7d_count"] = len(events_cycle)
+                item["video_24h_sec"] = sum(d for _, d in events_24h)
+                item["video_7d_sec"] = cycle_sec
+                item["video_cycle_reset_at"] = cycle_end if cycle_end > 0 else None
+                item["video_recovering_24h_sec"] = rec_24h
+                item["video_next_slot_at"] = (events_24h[0][0] + self.VIDEO_WINDOW_SEC) if events_24h else None
                 item["video_cooldown_until"] = v_until if v_until > now else None
                 item["video_cooldown_left"] = max(0, v_until - now)
                 item["video_cooldown_reason"] = (a.get("video_cooldown_reason") or "") if v_until > now else ""
@@ -1048,7 +1128,9 @@ class Store:
 
     VIDEO_WINDOW_SEC = 86400
     VIDEO_7D_WINDOW_SEC = 7 * 86400      # Muse's separate rolling 7-day video limit window
-    VIDEO_7D_TRACKED_MIN = 15            # enough local 7d video history to trust rolling 7d unlock
+    DEFAULT_VIDEO_DURATION_SEC = 5       # Fallback duration when legacy history lacks duration metadata
+    VIDEO_7D_TRACKED_MIN = 15            # enough local 7d video count to trust rolling 7d unlock
+    VIDEO_7D_TRACKED_MIN_SEC = 90        # enough local 7d video seconds (~75% of 120s) to trust rolling 7d unlock
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # minimum 30m cooldown for 24h rolling limit
     VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # max 6h cooldown for 24h rolling limit
     VIDEO_7D_COOLDOWN_STEPS = (6 * 3600, 12 * 3600, 24 * 3600)  # probe steps for rolling 7-day video limit
@@ -1059,6 +1141,43 @@ class Store:
     WEEKLY_QUOTA_HARD_PCT = 98           # >=98% weekly token used: exhausted last-resort tier
     WEEKLY_EXPIRING_SOON_SEC = 36 * 3600 # <=36h to weekly token reset: drain for image/chat before expiry
     VIDEO_24H_EXPIRING_CAP = 18          # stay below rolling 24h cap while balancing 7d video load
+    _STRUCTURED_DURATION_RE = re.compile(
+        r"(?:时长(?:严格)?为?|duration(?:\s+strictly)?[:\s]+)\s*(\d{1,3})\s*(?:秒|(?:seconds?|secs?)\b)",
+        re.I,
+    )
+    _TASK_DURATION_RE = re.compile(r"(?<!\d)(\d{1,3})\s*(?:秒|(?:seconds?|secs?)\b)", re.I)
+
+    @classmethod
+    def _parse_duration_sec(cls, val, default: int | None = None) -> int:
+        fallback = cls.DEFAULT_VIDEO_DURATION_SEC if default is None else default
+        if isinstance(val, bool) or val is None:
+            return fallback
+        try:
+            fv = float(val)
+            if not (fv > 0) or fv == float("inf"):
+                return fallback
+            n = int(round(fv))
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+        return max(1, min(180, n)) if n > 0 else fallback
+
+    @classmethod
+    def _extract_task_duration_sec(cls, task: dict) -> int:
+        if not isinstance(task, dict):
+            return cls.DEFAULT_VIDEO_DURATION_SEC
+        dur = task.get("duration")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+            return cls._parse_duration_sec(dur)
+        res = task.get("result")
+        if isinstance(res, dict):
+            rdur = res.get("duration")
+            if isinstance(rdur, (int, float)) and not isinstance(rdur, bool) and rdur > 0:
+                return cls._parse_duration_sec(rdur)
+        prompt = str(task.get("api_prompt") or task.get("prompt") or "")
+        m = cls._STRUCTURED_DURATION_RE.search(prompt) or cls._TASK_DURATION_RE.search(prompt)
+        if m:
+            return cls._parse_duration_sec(m.group(1))
+        return cls.DEFAULT_VIDEO_DURATION_SEC
 
     @classmethod
     def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
@@ -1069,11 +1188,214 @@ class Store:
         return cleaned
 
     @classmethod
-    def _prune_video_ts_7d(cls, acc: dict, now: float | None = None) -> list[int]:
+    def _prune_video_events_7d(cls, acc: dict, now: float | None = None) -> list[tuple[int, int]]:
+        """Return sorted (timestamp, duration_sec) pairs in the rolling 7-day window.
+
+        Stays backward-compatible when legacy DB rows or tests only set video_timestamps.
+        """
         cur = int(now if now is not None else time.time())
         cutoff = cur - cls.VIDEO_7D_WINDOW_SEC
-        raw = acc.get("video_timestamps") or []
-        return sorted(int(x) for x in raw if isinstance(x, (int, float)) and int(x) > cutoff)
+        raw_ev = acc.get("video_events")
+        ev: list[tuple[int, int]] = []
+        if isinstance(raw_ev, list):
+            for item in raw_ev:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[0], (int, float)):
+                    ts = int(item[0])
+                    if ts > cutoff:
+                        ev.append((ts, cls._parse_duration_sec(item[1])))
+            ev.sort(key=lambda pair: pair[0])
+
+        raw_ts = acc.get("video_timestamps")
+        if raw_ts is None:
+            return ev
+        ts_list = sorted(int(x) for x in raw_ts if isinstance(x, (int, float)) and int(x) > cutoff)
+        if not ts_list:
+            return []
+        if len(ev) == len(ts_list) and all(ev[i][0] == ts_list[i] for i in range(len(ts_list))):
+            return ev
+
+        by_ts: dict[int, deque[int]] = {}
+        for ts, dur in ev:
+            by_ts.setdefault(ts, deque()).append(dur)
+        reconciled: list[tuple[int, int]] = []
+        for ts in ts_list:
+            bucket = by_ts.get(ts)
+            dur = bucket.popleft() if bucket else cls.DEFAULT_VIDEO_DURATION_SEC
+            reconciled.append((ts, dur))
+        return reconciled
+
+    @classmethod
+    def _video_cycle_bounds(cls, acc: dict, now: float | None = None) -> tuple[int, int]:
+        """Return inclusive (cycle_start, cycle_end) for the account's current 7-day video budget.
+
+        Uses Meta's quota.weekly_reset_at (advancing in 7-day steps when cached in the past),
+        tightened by video_cycle_floor_ts when an early server-side reset was observed.
+        Returns (now - 7d + 1, 0) when weekly_reset_at is unknown (rolling 7-day fallback),
+        so t >= cycle_start is uniformly inclusive across fixed cycles, rolling 7d, and floors.
+        """
+        cur = int(now if now is not None else time.time())
+        floor_ts = int(acc.get("video_cycle_floor_ts") or 0)
+        q = acc.get("quota")
+        raw_reset = int(q.get("weekly_reset_at") or 0) if isinstance(q, dict) and q.get("found") else 0
+        if raw_reset > 0:
+            cycle_end = raw_reset
+            if cycle_end <= cur:
+                steps = ((cur - cycle_end) // cls.VIDEO_7D_WINDOW_SEC) + 1
+                cycle_end += steps * cls.VIDEO_7D_WINDOW_SEC
+            cycle_start = cycle_end - cls.VIDEO_7D_WINDOW_SEC
+            if cycle_start < floor_ts <= cur:
+                cycle_start = floor_ts
+            return (cycle_start, cycle_end)
+        rolling_start = cur - cls.VIDEO_7D_WINDOW_SEC + 1
+        if rolling_start < floor_ts <= cur:
+            return (floor_ts, 0)
+        return (rolling_start, 0)
+
+    @staticmethod
+    def _filter_cycle_events(events_7d: list[tuple[int, int]], cycle_start: int) -> list[tuple[int, int]]:
+        return [(t, d) for t, d in events_7d if t >= cycle_start]
+
+    @classmethod
+    def _video_cycle_events(cls, acc: dict, now: float | None = None) -> tuple[list[tuple[int, int]], int, int]:
+        cur = int(now if now is not None else time.time())
+        events_7d = cls._prune_video_events_7d(acc, cur)
+        cycle_start, cycle_end = cls._video_cycle_bounds(acc, cur)
+        return (cls._filter_cycle_events(events_7d, cycle_start), cycle_start, cycle_end)
+
+    @classmethod
+    def _effective_video_quota_streak(cls, acc: dict, now: float | None = None) -> int:
+        streak = int(acc.get("video_quota_streak") or 0)
+        if streak <= 0:
+            return 0
+        cur = int(now if now is not None else time.time())
+        cycle_start, cycle_end = cls._video_cycle_bounds(acc, cur)
+        if cycle_end > 0 or int(acc.get("video_cycle_floor_ts") or 0) > 0:
+            hit_at = int(acc.get("video_quota_hit_at") or 0)
+            if hit_at > 0:
+                if hit_at <= cycle_start:
+                    return 0
+            else:
+                # Legacy rows lack video_quota_hit_at; cooldown_until includes the 5m post-reset buffer.
+                cool_until = int(acc.get("video_cooldown_until") or 0)
+                if 0 < cool_until <= cycle_start + cls.VIDEO_QUOTA_BUFFER_SEC:
+                    return 0
+        return streak
+
+    @staticmethod
+    def _opt_quota_pct(q: dict | None) -> float | None:
+        if not isinstance(q, dict) or not q.get("found"):
+            return None
+        raw = q.get("weekly_used_pct")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return v if 0.0 <= v <= 100.0 else None
+
+    @classmethod
+    def _apply_quota_reset_signals(cls, acc: dict, old_q: dict | None, new_q: dict | None, now: int) -> None:
+        """Detect normal or early server-side weekly resets from fresh quota snapshots.
+
+        Keeps video usage, cooldown, and quota_streak aligned with Meta even when the server
+        resets early or shifts weekly_reset_at between checks.
+        """
+        if not isinstance(new_q, dict) or not new_q.get("found"):
+            return
+        old_reset = int(old_q.get("weekly_reset_at") or 0) if isinstance(old_q, dict) and old_q.get("found") else 0
+        new_reset = int(new_q.get("weekly_reset_at") or 0)
+        old_pct = cls._opt_quota_pct(old_q)
+        new_pct = cls._opt_quota_pct(new_q)
+        checked_at = min(now, int(new_q.get("checked_at") or now))
+        old_checked = int(old_q.get("checked_at") or 0) if isinstance(old_q, dict) else 0
+        cd_reason = acc.get("video_cooldown_reason") or ""
+        is_weekly_cd = cd_reason in ("", "7-day video limit reached", "Video quota reached")
+
+        pct_dropped = (
+            old_pct is not None
+            and new_pct is not None
+            and ((old_pct >= 15.0 and new_pct <= old_pct - 15.0) or (old_pct >= 5.0 and new_pct == 0.0))
+        )
+        reset_rolled = (
+            old_reset > 0
+            and new_reset > old_reset + 3600
+            and (old_reset <= now or (old_pct is not None and new_pct is not None and new_pct < old_pct))
+        )
+
+        # Catch an unannounced 0% reading only when clips are >=10m old, no recent quota hit just fired,
+        # and we did not already observe 0% after the newest tracked clip.
+        zero_pct_stale = False
+        if new_pct == 0.0 and not reset_rolled:
+            last_hit = int(acc.get("video_quota_hit_at") or 0)
+            ev_cur, _, _ = cls._video_cycle_events(acc, now)
+            if (
+                ev_cur
+                and sum(d for _, d in ev_cur) >= 20
+                and (now - ev_cur[-1][0]) >= 600
+                and (now - last_hit) >= 600
+                and (old_pct is None or old_pct > 0.0 or old_checked < ev_cur[-1][0])
+            ):
+                zero_pct_stale = True
+
+        def _clear_weekly_cd(note_text: str) -> None:
+            if is_weekly_cd:
+                acc["video_cooldown_until"] = 0
+                acc["video_cooldown_reason"] = ""
+                acc["video_quota_streak"] = 0
+                acc["video_quota_hit_at"] = 0
+                acc["video_cooldown_cleared_at"] = now
+                if (acc.get("note") or "").startswith((
+                    "⏳ 视频",
+                    "视频额度冷却至",
+                    "Video cooldown until",
+                )):
+                    acc["note"] = note_text
+
+        if reset_rolled:
+            new_cycle_start = new_reset - cls.VIDEO_7D_WINDOW_SEC
+            hit_at = int(acc.get("video_quota_hit_at") or 0)
+            old_cycle_expired = old_reset <= now and (hit_at == 0 or hit_at < new_cycle_start + 3600)
+            if (
+                int(acc.get("video_cooldown_until") or 0) <= new_cycle_start + cls.VIDEO_QUOTA_BUFFER_SEC
+                or pct_dropped
+                or old_cycle_expired
+            ):
+                _clear_weekly_cd("Weekly video quota reset")
+            elif is_weekly_cd:
+                acc["video_quota_streak"] = 0
+                acc["video_quota_hit_at"] = 0
+            return
+
+        if pct_dropped or zero_pct_stale:
+            ev_7d = cls._prune_video_events_7d(acc, now)
+            newest_ts = ev_7d[-1][0] if ev_7d else 0
+            if new_pct == 0.0:
+                floor_cand = (now - 60) if newest_ts > now - 60 else checked_at
+            elif old_checked > 0 and old_checked < now:
+                floor_cand = old_checked + 1
+            else:
+                floor_cand = checked_at
+            prev_floor = int(acc.get("video_cycle_floor_ts") or 0)
+            if floor_cand > prev_floor:
+                acc["video_cycle_floor_ts"] = int(floor_cand)
+            _clear_weekly_cd("Weekly video quota reset detected")
+            return
+
+        # Same cycle: if cooling on a 7-day limit, align wake time when we learn or tighten weekly_reset_at.
+        cur_until = int(acc.get("video_cooldown_until") or 0)
+        if (
+            cur_until > now
+            and cd_reason == "7-day video limit reached"
+            and new_reset > now
+        ):
+            target_until = min(new_reset + cls.VIDEO_QUOTA_BUFFER_SEC, now + cls.VIDEO_7D_WINDOW_SEC)
+            if old_reset == 0 or target_until < cur_until:
+                acc["video_cooldown_until"] = int(target_until)
+                wake_fmt = "%m-%d %H:%M" if (target_until - now) >= 18 * 3600 else "%H:%M"
+                wake_str = time.strftime(wake_fmt, time.localtime(target_until))
+                events_24h = cls._prune_video_ts(acc, now)
+                acc["note"] = f"Video cooldown until {wake_str} (24h: {len(events_24h)}): 7-day video limit reached"
 
     def is_video_cooling(self, acc: dict, now: float | None = None) -> bool:
         cur = now if now is not None else time.time()
@@ -1118,19 +1440,22 @@ class Store:
                 return True
             return any(aid not in exclude_ids for aid in self._video_ready_ids)
 
-    def record_video_success(self, aid: str):
+    def record_video_success(self, aid: str, duration_sec: int | None = None):
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
             if not a:
                 return
             now = int(time.time())
-            vts_7d = self._prune_video_ts_7d(a, now)
-            vts_7d.append(now)
-            a["video_timestamps"] = vts_7d
+            dur = self._parse_duration_sec(duration_sec)
+            events_7d = self._prune_video_events_7d(a, now)
+            events_7d.append((now, dur))
+            a["video_timestamps"] = [t for t, _ in events_7d]
+            a["video_events"] = [[t, d] for t, d in events_7d]
             a["video_cooldown_until"] = 0
             a["video_cooldown_reason"] = ""
             a["video_quota_streak"] = 0
+            a["video_quota_hit_at"] = 0
             a["video_timeout_streak"] = 0
             self._index_account(a, now=now)
             self._db_upsert_account(a)
@@ -1179,30 +1504,46 @@ class Store:
             a = self._accounts_by_id.get(aid)
             if not a:
                 return int(until)
-            vts_7d = self._prune_video_ts_7d(a, now)
+            events_7d = self._prune_video_events_7d(a, now)
+            cycle_start, _cycle_end = self._video_cycle_bounds(a, now)
+            events_cycle = self._filter_cycle_events(events_7d, cycle_start)
+            q = a.get("quota")
+            raw_reset = int(q.get("weekly_reset_at") or 0) if isinstance(q, dict) and q.get("found") else 0
+            vts_7d = [t for t, _ in events_7d]
+            vts_cycle = [t for t, _ in events_cycle]
+            sum_cycle_sec = sum(d for _, d in events_cycle)
             a["video_timestamps"] = vts_7d
+            if events_7d or a.get("video_events"):
+                a["video_events"] = [[t, d] for t, d in events_7d]
             cutoff_24h = now - self.VIDEO_WINDOW_SEC
             vts = [t for t in vts_7d if t > cutoff_24h]
             rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
-            rolling_7d_wake = (min(vts_7d) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts_7d else 0
+            rolling_7d_wake = (min(vts_cycle) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts_cycle else 0
             short_reason = self._summarize_cooldown_reason(reason, mode)
 
             if mode == "region":
                 until = now + 1800
             elif mode == "quota":
-                streak = int(a.get("video_quota_streak") or 0) + 1
+                streak = self._effective_video_quota_streak(a, now) + 1
                 a["video_quota_streak"] = streak
+                a["video_quota_hit_at"] = now
                 if short_reason == "7-day video limit reached":
-                    esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[min(streak - 1, len(self.VIDEO_7D_COOLDOWN_STEPS) - 1)]
-                    if streak == 1 and rolling_7d_wake > now:
-                        if rolling_7d_wake - now < esc_7d:
-                            until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
-                        elif len(vts_7d) >= self.VIDEO_7D_TRACKED_MIN:
-                            until = min(rolling_7d_wake, now + 24 * 3600)
+                    if raw_reset > now:
+                        until = min(raw_reset + self.VIDEO_QUOTA_BUFFER_SEC, now + self.VIDEO_7D_WINDOW_SEC)
+                    elif raw_reset > 0 and (now - raw_reset) <= 3600:
+                        # Reset time just passed; Meta's reset job may lag slightly, so avoid locking for 7 days.
+                        until = now + self.VIDEO_QUOTA_MIN_COOLDOWN
+                    else:
+                        esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[min(streak - 1, len(self.VIDEO_7D_COOLDOWN_STEPS) - 1)]
+                        if streak == 1 and rolling_7d_wake > now:
+                            if rolling_7d_wake - now < esc_7d:
+                                until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
+                            elif len(vts_cycle) >= self.VIDEO_7D_TRACKED_MIN or sum_cycle_sec >= self.VIDEO_7D_TRACKED_MIN_SEC:
+                                until = min(rolling_7d_wake, now + 24 * 3600)
+                            else:
+                                until = now + esc_7d
                         else:
                             until = now + esc_7d
-                    else:
-                        until = now + esc_7d
                 else:
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
                     if streak == 1 and rolling_wake > now:
@@ -1245,6 +1586,7 @@ class Store:
             a["video_cooldown_until"] = 0
             a["video_cooldown_reason"] = ""
             a["video_quota_streak"] = 0
+            a["video_quota_hit_at"] = 0
             a["video_timeout_streak"] = 0
             a["video_cooldown_cleared_at"] = now
             if (a.get("note") or "").startswith((
@@ -1261,12 +1603,12 @@ class Store:
             return True
 
     def seed_video_history_from_tasks(self):
-        """Seed rolling 7d/24h video timestamps and active cooldown state from task history."""
+        """Seed rolling 7d/24h video timestamps, durations, and active cooldown state from task history."""
         with _LOCK:
             now = int(time.time())
             cutoff_7d = now - self.VIDEO_7D_WINDOW_SEC
             cutoff_24h = now - self.VIDEO_WINDOW_SEC
-            by_acc_ok: dict[str, list[int]] = {}
+            by_acc_ok: dict[str, list[tuple[int, int, int]]] = {}
             by_acc_latest: dict[str, dict] = {}
             tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
             for t in tasks_iter:
@@ -1275,10 +1617,12 @@ class Store:
                 aid = t.get("account")
                 if not aid:
                     continue
-                ts = int(t.get("created_at") or 0)
+                created_ts = int(t.get("created_at") or 0)
+                comp_ts = int(t.get("updated_at") or created_ts or 0)
                 st = t.get("status")
-                if st == "completed" and ts > cutoff_7d:
-                    by_acc_ok.setdefault(aid, []).append(ts)
+                if st == "completed" and comp_ts > cutoff_7d:
+                    dur = self._extract_task_duration_sec(t)
+                    by_acc_ok.setdefault(aid, []).append((comp_ts, created_ts, dur))
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
@@ -1292,23 +1636,50 @@ class Store:
                 )):
                     continue
                 prev = by_acc_latest.get(aid)
-                if prev is None or ts > int(prev.get("created_at") or 0):
+                if prev is None or created_ts > int(prev.get("created_at") or 0):
                     by_acc_latest[aid] = t
 
-            changed = False
-            for a in self.accounts:
+            changed_rows: list[tuple[str, int, str]] = []
+            for idx, a in enumerate(self.accounts):
                 aid = a["id"]
-                existing = self._prune_video_ts_7d(a, now)
-                merged = list(existing)
-                for ts in sorted(by_acc_ok.get(aid, [])):
-                    if not any(abs(ts - x) <= 5 for x in merged):
-                        merged.append(ts)
-                merged.sort()
-                if merged != (a.get("video_timestamps") or []):
-                    a["video_timestamps"] = merged
-                    changed = True
+                acc_changed = False
+                had_saved_events = bool(a.get("video_events"))
+                merged = list(self._prune_video_events_7d(a, now))
+                existing_len = len(merged)
+                matched_slots: set[int] = set()
+                for comp_ts, created_ts, dur in sorted(by_acc_ok.get(aid, []), key=lambda item: item[0]):
+                    matched_idx = None
+                    for m_idx in range(existing_len):
+                        if m_idx in matched_slots:
+                            continue
+                        ex_ts, _ = merged[m_idx]
+                        if abs(ex_ts - comp_ts) <= 15 or (created_ts > 0 and abs(ex_ts - created_ts) <= 5):
+                            matched_idx = m_idx
+                            break
+                    if matched_idx is not None:
+                        matched_slots.add(matched_idx)
+                        ex_ts, ex_dur = merged[matched_idx]
+                        if not had_saved_events and ex_dur == self.DEFAULT_VIDEO_DURATION_SEC and dur != ex_dur:
+                            merged[matched_idx] = (ex_ts, dur)
+                    else:
+                        merged.append((comp_ts, dur))
+                merged.sort(key=lambda pair: pair[0])
+                merged_ts = [t for t, _ in merged]
+                merged_ev = [[t, d] for t, d in merged]
+                if merged_ts != (a.get("video_timestamps") or []):
+                    a["video_timestamps"] = merged_ts
+                    acc_changed = True
+                if (merged_ev or a.get("video_events")) and merged_ev != (a.get("video_events") or []):
+                    a["video_events"] = merged_ev
+                    acc_changed = True
 
-                merged_24h = [t for t in merged if t > cutoff_24h]
+                merged_24h = [t for t in merged_ts if t > cutoff_24h]
+                cycle_start, cycle_end = self._video_cycle_bounds(a, now)
+                merged_cycle = self._filter_cycle_events(merged, cycle_start)
+                sum_cycle_sec = sum(d for _, d in merged_cycle)
+                q_seed = a.get("quota")
+                raw_reset = int(q_seed.get("weekly_reset_at") or 0) if isinstance(q_seed, dict) and q_seed.get("found") else 0
+                has_cycle_anchor = cycle_end > now or int(a.get("video_cycle_floor_ts") or 0) > 0
                 latest = by_acc_latest.get(aid)
                 if latest and latest.get("status") == "failed":
                     fts = int(latest.get("updated_at") or latest.get("created_at") or 0)
@@ -1329,15 +1700,26 @@ class Store:
                                 err_txt, "quota" if is_quota else "timeout",
                             )
                             rolling_wake = (min(merged_24h) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged_24h else 0
-                            rolling_7d_wake = (min(merged) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
+                            cycle_ts = [t for t, _ in merged_cycle]
+                            rolling_7d_wake = (min(cycle_ts) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if cycle_ts else 0
                             if is_quota and short_reason == "7-day video limit reached":
-                                esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[0]
-                                if rolling_7d_wake > now and (rolling_7d_wake - now) < esc_7d:
-                                    until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
-                                elif rolling_7d_wake > now and len(merged) >= self.VIDEO_7D_TRACKED_MIN:
-                                    until = min(rolling_7d_wake, now + 24 * 3600)
+                                if has_cycle_anchor and fts < cycle_start:
+                                    until = 0
+                                elif raw_reset > now:
+                                    until = min(raw_reset + self.VIDEO_QUOTA_BUFFER_SEC, now + self.VIDEO_7D_WINDOW_SEC)
+                                elif raw_reset > 0 and (now - raw_reset) <= 3600:
+                                    until = now + self.VIDEO_QUOTA_MIN_COOLDOWN
                                 else:
-                                    until = fts + esc_7d
+                                    esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[0]
+                                    if rolling_7d_wake > now and (rolling_7d_wake - now) < esc_7d:
+                                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
+                                    elif rolling_7d_wake > now and (
+                                        len(cycle_ts) >= self.VIDEO_7D_TRACKED_MIN
+                                        or sum_cycle_sec >= self.VIDEO_7D_TRACKED_MIN_SEC
+                                    ):
+                                        until = min(rolling_7d_wake, now + 24 * 3600)
+                                    else:
+                                        until = fts + esc_7d
                             elif rolling_wake > now:
                                 until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
                                             min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
@@ -1347,21 +1729,30 @@ class Store:
                                 a["video_cooldown_until"] = int(until)
                                 a["video_cooldown_reason"] = short_reason
                                 a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                                a["video_quota_hit_at"] = fts
                                 wake_fmt = "%m-%d %H:%M" if (until - now) >= 18 * 3600 else "%H:%M"
                                 wake_str = time.strftime(wake_fmt, time.localtime(until))
                                 suffix = f": {short_reason}" if short_reason else ""
                                 a["note"] = f"Video cooldown until {wake_str} (24h: {len(merged_24h)}){suffix}"
-                                changed = True
-            if changed:
-                self._db_replace_all_accounts()
-                self._rebuild_account_index()
+                                acc_changed = True
+                if acc_changed:
+                    changed_rows.append((aid, idx, json.dumps(a, ensure_ascii=False, separators=(",", ":"))))
+            if changed_rows:
+                with self._db:
+                    self._db.executemany(
+                        "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                        changed_rows,
+                    )
+                if self._accounts_list_ref is not None:
+                    self._rebuild_account_index()
 
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
-        """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先按 24h 已出片数最少均摊负载。
-        使用索引与最小堆实现 O((k + 1) log N) 调度（k 为被排除的忙碌账号数），适配万级/十万级账号池。"""
+        """Pick an available account: video tasks skip 24h quota-cooling accounts and balance by fewest 24h videos.
+        Uses indexed min-heaps for O((k + 1) log N) scheduling (k = excluded busy accounts) at 10k to 100k scale."""
         with _LOCK:
             self._ensure_index()
             if not self._live_ids:
@@ -1411,7 +1802,7 @@ class Store:
             return acc
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
-        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
+        """When ok=None, record an unconfirmed probe while preserving prior health, keep-alive time, and expiry."""
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
@@ -1422,7 +1813,7 @@ class Store:
                 a["ok"] = ok
             if ok is True:
                 a["last_keepalive"] = now_ts
-                # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
+                # ponytail: trust only actual cookie expiry or the original import anchor, never extend 48h on probe success.
                 a["expires_at"] = account_expiry(
                     a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
             if note:
@@ -1452,19 +1843,20 @@ class Store:
             return self._accounts_by_id.get(aid)
 
     def update_account(self, aid: str, **kw) -> dict | None:
-        """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
+        """Update label, enabled flag, cookies, expiry, etc.; fields set to None are skipped.
 
-        传了 cookies_exp 会自动重算 expires_at，不用调用方自己算。
-        估算锚点 expiry_anchor 的维护规则（避免有效期被反复虚推）：
-          - 读到了 hatch_vml 的真实 expires  -> 清空锚点，直接用真值；
-          - 读不到且锚点为空                -> 把锚点钉在当下（只钉一次）；
-          - 补入全新会话 cookie（重登）      -> 调用方显式传 expiry_anchor=now 重置。
+        Passing cookies_exp recomputes expires_at automatically.
+        Rules for maintaining expiry_anchor (prevents repeatedly pushing expiry forward):
+          - Real hatch_vml expires observed -> clear anchor and use the real timestamp;
+          - Unavailable and anchor is empty -> pin anchor to now (once only);
+          - Fresh session cookie imported (re-login) -> caller explicitly passes expiry_anchor=now to reset.
         """
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
             if not a:
                 return None
+            old_quota = a.get("quota") if "quota" in kw and kw["quota"] is not None else None
             if "cookies" in kw and kw["cookies"] is not None:
                 kw["cookies"], _ = clean_auth_cookies(kw["cookies"], None)
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
@@ -1472,6 +1864,8 @@ class Store:
             for k, v in kw.items():
                 if v is not None or k == "ok":
                     a[k] = v
+            if "quota" in kw and kw["quota"] is not None:
+                self._apply_quota_reset_signals(a, old_quota, kw["quota"], int(time.time()))
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
                 ce = a["cookies_exp"]
                 if _is_pos(ce.get("hatch_vml")):
@@ -1492,7 +1886,9 @@ class Store:
             a = self._accounts_by_id.get(aid)
             if not a:
                 return None
+            old_quota = a.get("quota")
             a["quota"] = quota
+            self._apply_quota_reset_signals(a, old_quota, quota, int(time.time()))
             self._index_account(a)
             self._db_upsert_account(a)
             return a
@@ -1504,14 +1900,18 @@ class Store:
         with _LOCK:
             self._ensure_index()
             dirty: set[str] = set()
+            now_ts = int(time.time())
             for aid, kw in updates:
                 a = self._accounts_by_id.get(aid)
                 if not a:
                     continue
+                old_quota = a.get("quota") if "quota" in kw and kw["quota"] is not None else None
                 for k, v in kw.items():
                     if v is not None or k == "ok":
                         a[k] = v
-                self._index_account(a)
+                if "quota" in kw and kw["quota"] is not None:
+                    self._apply_quota_reset_signals(a, old_quota, kw["quota"], now_ts)
+                self._index_account(a, now=now_ts)
                 dirty.add(aid)
             if dirty:
                 self._db_upsert_accounts_batch(dirty)
@@ -1562,7 +1962,7 @@ class Store:
             "accounts": sample,
         }
 
-    # ---------- 任务 ----------
+    # ---------- Tasks ----------
     def _prune_tasks(self) -> list[str]:
         """Keep all queued/processing tasks and only the newest max_tasks finished records."""
         max_keep = max(50, int(getattr(self.cfg, "max_tasks", 500) or 500))

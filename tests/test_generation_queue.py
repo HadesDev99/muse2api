@@ -87,4 +87,10 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertIn('只有文字',task['last_error']);self.assertEqual(task['attempt'],1)
         self.assertGreaterEqual(task['total_elapsed'],task['elapsed']);self.assertIn('queue_elapsed',task)
 
+    def test_video_request_timeout_matches_runtime_limit(self):
+        req = app.VideoRequest(prompt="long clip", timeout=1800)
+        self.assertEqual(req.timeout, 1800)
+        with self.assertRaises(app.ValidationError):
+            app.VideoRequest(prompt="too long", timeout=1801)
+
 if __name__=="__main__":unittest.main(verbosity=2)

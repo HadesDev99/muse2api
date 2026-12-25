@@ -11,20 +11,26 @@ Bên trong gồm `.env` (chứa `MUSE2API_KEY` tự sinh lần đầu), `data/mu
 
 ## Quy trình release chuẩn qua PR
 
+### Quy tắc đánh số phiên bản (SemVer `X.Y.Z`)
+
+- **Số cuối (`patch`, ví dụ `2.0.9` lên `2.0.10`)**: vá lỗi, tối ưu nhỏ hoặc tinh chỉnh giao diện, không đổi cấu trúc dữ liệu hay API. Các bản cùng `X.Y.*` có thể chuyển qua lại an toàn.
+- **Số giữa (`minor`, ví dụ `2.0.9` lên `2.1.0`)**: thêm tính năng, cài đặt, endpoint hoặc trường lưu trữ mới nhưng vẫn đọc được dữ liệu bản cũ (tương thích tiến; hạ ngược có thể bỏ qua hoặc mất cài đặt mới).
+- **Số đầu (`major`, ví dụ `2.x.x` lên `3.0.0`)**: thay đổi phá vỡ tương thích ngược như đổi định dạng DB/lưu trữ, bỏ hoặc đổi API cũ, hay thay kiến trúc lõi. Không hạ bản qua ranh giới số đầu nếu không khôi phục kèm bản sao lưu `data/` tương ứng.
+
 Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 6 file phiên bản (`version.json`, `pyproject.toml`, `web/package.json`, `rust-worker/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`), build lại `src/muse2api/static/admin.html`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
 
 ```bash
-# 1. Tạo nhánh release và đồng bộ phiên bản mới (6 file version + build admin.html)
-git checkout -b release/v2.0.7
-python3 tools/release.py bump 2.0.7
+# 1. Đồng bộ phiên bản mới theo quy tắc SemVer (patch | minor | major hoặc gõ X.Y.Z trực tiếp) và tạo nhánh release
+python3 tools/release.py bump minor   # ví dụ 2.0.9 -> 2.1.0 (hoặc bump patch / bump major / bump 2.1.0)
+git checkout -b release/v2.1.0
 
 # 2. Thêm ghi chú phát hành vào version.json (highlights, highlights_en, highlights_vi), commit và mở PR
-git add -A && git commit -m "release: v2.0.7 ..."
-python3 tools/release.py pr 2.0.7
+git add -A && git commit -m "release: v2.1.0 ..."
+python3 tools/release.py pr 2.1.0
 
 # 3. Sau khi CI xanh và Merge PR vào main trên GitHub, kéo main về rồi phát hành
 git checkout main && git pull --ff-only origin main
-python3 tools/release.py publish 2.0.7
+python3 tools/release.py publish 2.1.0
 ```
 
 Lệnh `publish` mặc định xác minh `main` khớp `origin/main` và bản `vX.Y.Z` đã được gộp thông qua PR (`release/vX.Y.Z`), không đẩy trực tiếp commit lên `main`. Trong tình huống khẩn cấp mới truyền thêm cờ `--allow-direct`.

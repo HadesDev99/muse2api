@@ -41,9 +41,13 @@ python3 tools/release.py check --skip-layout --use-current-python
 
 1. Create a feature or release branch from `main` (never push directly to `main`).
 2. Keep all user-facing Admin UI strings, docs, and `version.json` highlights clean in Vietnamese and English (zero CJK leaks, zero middle dots or em/en dashes).
-3. For releases, follow the PR-first flow in [desktop/README.md](desktop/README.md):
+3. Choose the next SemVer (`X.Y.Z`) according to impact:
+   - **Patch (`X.Y.Z` to `X.Y.(Z+1)`, `bump patch`)**: bug fixes, UI/copy polish, or internal hardening with no data schema or API changes (safe to switch back and forth within the same `X.Y.*` line).
+   - **Minor (`X.Y.Z` to `X.(Y+1).0`, `bump minor`)**: new backward-compatible features, settings, endpoints, or additive stored fields (forward-compatible with older data; downgrading may drop newer settings).
+   - **Major (`X.Y.Z` to `(X+1).0.0`, `bump major`)**: breaking storage/DB migrations, removed or incompatible APIs, or core runtime/architecture changes (do not downgrade across a major version without restoring a matching `data/` backup).
+4. For releases, follow the PR-first flow in [desktop/README.md](desktop/README.md):
    - `git checkout -b release/vX.Y.Z`
-   - `python3 tools/release.py bump X.Y.Z`
+   - `python3 tools/release.py bump patch|minor|major` (or explicit `X.Y.Z`)
    - Update `version.json` highlights (`highlights`, `highlights_en`, `highlights_vi`)
    - Commit, push, and open the PR via `python3 tools/release.py pr X.Y.Z`
    - Merge once CI is green, pull `main`, and run `python3 tools/release.py publish X.Y.Z`

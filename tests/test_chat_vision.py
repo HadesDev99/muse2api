@@ -100,7 +100,7 @@ class ChatImageExtractionTests(unittest.TestCase):
         messages = app._responses_messages(req)
         self.assertEqual(app.chat_images(messages), [DATA_URL, HTTP_URL])
         # Placeholders keep the text history coherent for images not re-sent.
-        self.assertIn("[图片]", app._content_text(messages[0].content))
+        self.assertIn("[Image]", app._content_text(messages[0].content))
 
     def test_ignores_non_user_and_malformed_items(self):
         messages = [
@@ -177,7 +177,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
         res = self._post("/v1/chat/completions", self._payload(content))
         self.assertEqual(res["status"], 200, res["body"])
         self.assertEqual(self.calls[0]["images"], [DATA_URL])
-        self.assertIn("[图片]", self.calls[0]["prompt"])
+        self.assertIn("[Image]", self.calls[0]["prompt"])
         self.assertIn("这张图里有什么？", self.calls[0]["prompt"])
 
     def test_http_url_is_downloaded_and_normalized(self):

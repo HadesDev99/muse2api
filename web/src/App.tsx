@@ -998,6 +998,9 @@ export function App() {
                 media={media}
                 accounts={accounts}
                 serverMaxConcurrency={runtimeSettings?.max_concurrency ?? statusMeta.maxConcurrency}
+                serverQueueTimeout={runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout}
+                serverVideoTimeout={runtimeSettings?.video_timeout ?? statusConfig?.video_timeout}
+                serverImageTimeout={runtimeSettings?.image_timeout ?? statusConfig?.image_timeout}
                 tr={tr}
                 onRefreshMedia={loadMedia}
                 onMediaCreated={async () => {

@@ -69,6 +69,10 @@ export interface Account {
   video_enabled?: boolean
   video_24h_count?: number | null
   video_7d_count?: number | null
+  video_24h_sec?: number | null
+  video_7d_sec?: number | null
+  video_cycle_reset_at?: number | null
+  video_recovering_24h_sec?: number | null
   video_next_slot_at?: number | null
   video_cooldown_until?: number | null
   video_cooldown_left?: number | null

@@ -41,11 +41,30 @@ def main() -> None:
         )
 
         # 1. Bump updates all 6 package versions without touching dependency versions.
-        release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
+        assert release.bump_versions("2.0.3", root=tmp, rebuild_admin=False) == "2.0.3"
         assert release.check_versions("2.0.3", root=tmp) == "2.0.3"
         assert 'version = "9.9.9"' in (tmp / "pyproject.toml").read_text(encoding="utf-8")
         assert 'serde = { version = "1" }' in (tmp / "rust-worker" / "Cargo.toml").read_text(encoding="utf-8")
         assert 'tauri = { version = "2" }' in (tmp / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+
+        # 1b. Semantic bump keywords (patch, minor, major) and explicit v-prefixed versions work cleanly.
+        assert release.resolve_bump_target("patch", root=tmp) == "2.0.4"
+        assert release.resolve_bump_target("minor", root=tmp) == "2.1.0"
+        assert release.resolve_bump_target("major", root=tmp) == "3.0.0"
+        assert release.resolve_bump_target("v2.2.0", root=tmp) == "2.2.0"
+        assert release.bump_versions("minor", root=tmp, rebuild_admin=False) == "2.1.0"
+        assert release.check_versions("2.1.0", root=tmp) == "2.1.0"
+        assert release.bump_versions("patch", root=tmp, rebuild_admin=False) == "2.1.1"
+        assert release.check_versions("2.1.1", root=tmp) == "2.1.1"
+        assert release.bump_versions("major", root=tmp, rebuild_admin=False) == "3.0.0"
+        assert release.check_versions("3.0.0", root=tmp) == "3.0.0"
+        try:
+            release.resolve_bump_target("nightly", root=tmp)
+        except SystemExit as exc:
+            assert "patch, minor, major" in str(exc), str(exc)
+        else:
+            raise AssertionError("Expected SystemExit on invalid bump target")
+        release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
 
         # 2. Missing highlights for bumped version fails check cleanly.
         try:
