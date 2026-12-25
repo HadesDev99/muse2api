@@ -113,6 +113,7 @@ with tempfile.TemporaryDirectory() as home:
         return {"filename": f"{sess}.mp4", "size": 42, "kind": "video"}
 
     with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app, "_schedule_quota_refresh"), \
          patch.object(app.engine, "start"), patch.object(app.engine, "reset_thread"), \
          patch.object(app.engine, "close_current_page"), \
          patch.object(app.engine, "generate", side_effect=quota_then_ok):
@@ -804,10 +805,13 @@ with tempfile.TemporaryDirectory() as home:
     assert not app.store.is_video_cooling(a3_ref), "bulk_update_accounts must run quota reset detection"
 
     # (vii) Keep-alive skip branch schedules hourly lightweight HTTP quota probe ONLY for weekly-cooling accounts,
-    # and ignores non-cooling, region-cooling, and timeout-cooling accounts.
+    # and ignores non-cooling, region-cooling, timeout-cooling, and 24h-cooling accounts.
     import asyncio as _asyncio
+    import threading as _threading
     now = int(time.time())
-    for acc_x in (a1, a2, a3, a4):
+    a5 = app.store.add_account({"hatch_sess": "five", "hatch_vml": "five",
+                                "hatch_native_auth_device": "five"}, "five")
+    for acc_x in (a1, a2, a3, a4, a5):
         app.store.clear_video_cooldown(acc_x["id"])
         ref = app.store.get_account(acc_x["id"])
         ref["enabled"] = True
@@ -818,12 +822,95 @@ with tempfile.TemporaryDirectory() as home:
         ref["quota"] = {"found": True, "weekly_used_pct": 63, "weekly_reset_at": now + 4 * 86400, "checked_at": now - 7200}
     app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
     app.store.mark_video_cooldown(a2["id"], "Region or IP not supported by Muse", mode="region")
-    app.store.mark_video_cooldown(a3["id"], "等待生成超时，未出现新的生成结果", mode="timeout")
+    app.store.mark_video_cooldown(a3["id"], "Generation timed out", mode="timeout")
+    app.store.mark_video_cooldown(a5["id"], "24h video limit reached", mode="quota")
     # a4 remains healthy and non-cooling.
     scheduled_q: list[tuple[str, float]] = []
     with patch.object(app, "_schedule_quota_refresh", side_effect=lambda aid, min_interval=60.0: scheduled_q.append((aid, min_interval))):
         _asyncio.run(app.run_keepalive_all(force=False))
     assert scheduled_q == [(a1["id"], 3600.0)], f"expected hourly quota probe only for weekly-cooling a1, got {scheduled_q}"
-    print("PASS: weekly-cycle tracking, offline rollover, early server-reset detection, and exact reset cooldowns")
+
+    # (viii) Real _schedule_quota_refresh fairness and failure backoff with >8 weekly-cooling accounts:
+    # 8 failing probes back off via _QUOTA_REFRESH_LAST_TRY so accounts #9 and #10 get probed on the next tick
+    # and wake up automatically when an early server-side reset (weekly_used_pct=0) arrives.
+    for acc_x in (a1, a2, a3, a4, a5):
+        app.store.clear_video_cooldown(acc_x["id"])
+    with app._QUOTA_REFRESH_LOCK:
+        app._QUOTA_REFRESH_LAST_TRY.clear()
+    pool10 = []
+    for i in range(10):
+        c = app.store.add_account({"hatch_sess": f"cool_{i}", "hatch_vml": f"cool_{i}",
+                                   "hatch_native_auth_device": f"cool_{i}"}, f"cool_{i}")
+        ref = app.store.get_account(c["id"])
+        ref["enabled"] = True
+        ref["ok"] = True
+        ref["last_keepalive"] = now - 300
+        ref["expires_at"] = now + 48 * 3600
+        ref["cookies_exp"] = {"hatch_vml": now + 48 * 3600}
+        # First 8 have older checked_at so they fill the 8-slot semaphore on Tick 1.
+        ref["quota"] = {
+            "found": True,
+            "weekly_used_pct": 80,
+            "weekly_reset_at": now + 4 * 86400,
+            "checked_at": (now - 7200) if i < 8 else (now - 7100),
+        }
+        app.store.mark_video_cooldown(c["id"], "7-day video limit reached", mode="quota")
+        pool10.append(c)
+
+    probe_counts: dict[str, int] = {}
+    probe_gate = _threading.Event()
+    probe_lock = _threading.Lock()
+
+    def _fake_pool_fetch(cookies_snap, exp_snap, proxy=None, timeout=8.0):
+        sess = cookies_snap.get("hatch_sess", "")
+        with probe_lock:
+            probe_counts[sess] = probe_counts.get(sess, 0) + 1
+        idx = int(sess.split("_")[1])
+        if idx < 8:
+            # Hold all 8 slots briefly during Tick 1 so #8 and #9 hit the busy semaphore.
+            probe_gate.wait(timeout=2.0)
+            if idx < 4:
+                raise RuntimeError("simulated proxy timeout")
+            return {"quota": {"found": False}, "rotated": False}
+        return {
+            "quota": {
+                "found": True,
+                "weekly_used_pct": 0,
+                "weekly_reset_at": now + 7 * 86400,
+                "checked_at": now,
+            },
+            "rotated": False,
+        }
+
+    threads.clear()
+    with (
+        patch.object(app, "_QUOTA_REFRESH_SEM", _threading.Semaphore(8)),
+        patch.object(app.threading, "Thread", side_effect=_cap_thread),
+        patch.object(app.engine, "fetch_quota_http", side_effect=_fake_pool_fetch),
+    ):
+        # Tick 1: first 8 grab all 8 slots and fail; #8 and #9 wait for next tick without burning last_try.
+        _asyncio.run(app.run_keepalive_all(force=False))
+        assert len(threads) == 8, f"expected 8 concurrent probes on Tick 1, got {len(threads)}"
+        probe_gate.set()
+        for t in threads:
+            t.join(timeout=5)
+        assert set(probe_counts.keys()) == {f"cool_{i}" for i in range(8)}, probe_counts
+        assert app.store.is_video_cooling(app.store.get_account(pool10[8]["id"]))
+        assert app.store.is_video_cooling(app.store.get_account(pool10[9]["id"]))
+        with app._QUOTA_REFRESH_LOCK:
+            assert pool10[8]["id"] not in app._QUOTA_REFRESH_LAST_TRY
+            assert pool10[9]["id"] not in app._QUOTA_REFRESH_LAST_TRY
+
+        # Tick 2: failing 0..7 back off for 1h so #8 and #9 run immediately and recover from early reset.
+        threads.clear()
+        _asyncio.run(app.run_keepalive_all(force=False))
+        for t in threads:
+            t.join(timeout=5)
+        assert len(threads) == 2, f"expected only #8 and #9 to run on Tick 2, got {len(threads)}"
+
+    assert all(probe_counts.get(f"cool_{i}") == 1 for i in range(10)), f"each account must be probed once: {probe_counts}"
+    assert not app.store.is_video_cooling(app.store.get_account(pool10[8]["id"])), "cool_8 must wake on early reset"
+    assert not app.store.is_video_cooling(app.store.get_account(pool10[9]["id"])), "cool_9 must wake on early reset"
+    print("PASS: weekly-cycle tracking, offline rollover, early server-reset detection, fair hourly probes, and exact reset cooldowns")
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

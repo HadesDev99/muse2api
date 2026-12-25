@@ -1166,6 +1166,7 @@ def _format_keepalive_note(vm_state: str | None, one_tap_renewed: bool = False, 
 
 _QUOTA_REFRESH_LOCK = threading.Lock()
 _QUOTA_REFRESH_INFLIGHT: set[str] = set()
+_QUOTA_REFRESH_LAST_TRY: dict[str, float] = {}
 _QUOTA_REFRESH_SEM = threading.Semaphore(8)
 
 
@@ -1177,22 +1178,32 @@ def _schedule_quota_refresh(aid: str, *, min_interval: float = 60.0) -> None:
     ck = acc.get("cookies")
     if not isinstance(ck, dict) or not ck.get("hatch_sess"):
         return
-    if min_interval > 0:
-        q = acc.get("quota")
-        if isinstance(q, dict) and (time.time() - int(q.get("checked_at") or 0)) < min_interval:
-            return
+    now = time.time()
+    q = acc.get("quota")
+    checked_at = float(q.get("checked_at") or 0) if isinstance(q, dict) else 0.0
+    if min_interval > 0 and (now - checked_at) < min_interval:
+        return
     proxy = dict(acc.get("proxy") or {}) or None
     if proxy and proxy.get("server"):
         pe = proxy_pool.find_by_server(str(proxy["server"]))
         if pe is not None and not is_proxy_quality_eligible(pe):
             return
-    if not _QUOTA_REFRESH_SEM.acquire(blocking=False):
-        return
     with _QUOTA_REFRESH_LOCK:
         if aid in _QUOTA_REFRESH_INFLIGHT:
-            _QUOTA_REFRESH_SEM.release()
             return
+        if min_interval > 0:
+            last_try = _QUOTA_REFRESH_LAST_TRY.get(aid, 0.0)
+            if (now - max(checked_at, last_try)) < min_interval:
+                return
+        if not _QUOTA_REFRESH_SEM.acquire(blocking=False):
+            return
+        prev_try = _QUOTA_REFRESH_LAST_TRY.get(aid)
         _QUOTA_REFRESH_INFLIGHT.add(aid)
+        _QUOTA_REFRESH_LAST_TRY[aid] = now
+        if len(_QUOTA_REFRESH_LAST_TRY) > 4096:
+            cutoff = now - 86400.0
+            for k in [k for k, ts in _QUOTA_REFRESH_LAST_TRY.items() if ts < cutoff]:
+                _QUOTA_REFRESH_LAST_TRY.pop(k, None)
 
     cookies_snap = dict(ck)
     exp_snap = dict(acc.get("cookies_exp") or {})
@@ -1225,6 +1236,10 @@ def _schedule_quota_refresh(aid: str, *, min_interval: float = 60.0) -> None:
     except Exception:
         with _QUOTA_REFRESH_LOCK:
             _QUOTA_REFRESH_INFLIGHT.discard(aid)
+            if prev_try is None:
+                _QUOTA_REFRESH_LAST_TRY.pop(aid, None)
+            else:
+                _QUOTA_REFRESH_LAST_TRY[aid] = prev_try
         _QUOTA_REFRESH_SEM.release()
         raise
 
@@ -7596,6 +7611,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
         try:
             include_disabled = getattr(CFG, "keepalive_disabled_accounts", False)
             accounts = [a for a in store.list_accounts() if include_disabled or a.get("enabled", True)]
+            quota_probe_candidates: list[tuple[float, str]] = []
             for a in accounts:
                 aid = a["id"]
                 label = a.get("label", aid)
@@ -7611,16 +7627,17 @@ async def run_keepalive_all(force: bool = False) -> dict:
                          a.get("ok") is not True))
                 )
                 if not needs_run:
-                    # Lightweight hourly HTTP quota probe (no VM wake) for weekly-cooling accounts
-                    # so early server-side resets restore availability automatically.
+                    # Collect weekly-cooling accounts for lightweight hourly HTTP quota probing
+                    # (no VM wake) so early server-side resets restore availability automatically.
                     if (
                         a.get("enabled", True)
                         and a.get("ok") is True
                         and (a.get("video_cooldown_left") or 0) > 0
-                        and (a.get("video_cooldown_reason") or "")
-                        in ("", "7-day video limit reached", "Video quota reached")
+                        and (a.get("video_cooldown_reason") or "") in store.WEEKLY_COOLDOWN_REASONS
                     ):
-                        _schedule_quota_refresh(aid, min_interval=3600.0)
+                        q = a.get("quota")
+                        checked_at = float(q.get("checked_at") or 0) if isinstance(q, dict) else 0.0
+                        quota_probe_candidates.append((checked_at, aid))
                     skipped.append({"id": aid, "label": label, "reason": "Session valid and recently kept alive"})
                     continue
 
@@ -7629,6 +7646,14 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 results.append(res)
                 log.info("[Keep-Alive] Account %s result: ok=%s expires_at=%s", label, res.get("ok"), res.get("expires_at"))
                 await asyncio.sleep(0.5)
+
+            # Rotate probes oldest-checked/tried first so >8 weekly-cooling accounts never starve.
+            if quota_probe_candidates:
+                with _QUOTA_REFRESH_LOCK:
+                    last_tries = {aid: _QUOTA_REFRESH_LAST_TRY.get(aid, 0.0) for _, aid in quota_probe_candidates}
+                quota_probe_candidates.sort(key=lambda item: max(item[0], last_tries.get(item[1], 0.0)))
+                for _, aid in quota_probe_candidates:
+                    _schedule_quota_refresh(aid, min_interval=3600.0)
 
             summary = {
                 "checked_at": now,

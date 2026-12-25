@@ -1134,6 +1134,7 @@ class Store:
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # minimum 30m cooldown for 24h rolling limit
     VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # max 6h cooldown for 24h rolling limit
     VIDEO_7D_COOLDOWN_STEPS = (6 * 3600, 12 * 3600, 24 * 3600)  # probe steps for rolling 7-day video limit
+    WEEKLY_COOLDOWN_REASONS = ("", "7-day video limit reached", "Video quota reached")
     VIDEO_QUOTA_BUFFER_SEC = 300         # 5m buffer past oldest rolling timestamp
     VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 20m cooldown on occasional timeout
     VIDEO_TIMEOUT_HIGH_USAGE = 25        # >=25 videos in 24h before timeout suggests quota exhaustion
@@ -1310,7 +1311,7 @@ class Store:
         checked_at = min(now, int(new_q.get("checked_at") or now))
         old_checked = int(old_q.get("checked_at") or 0) if isinstance(old_q, dict) else 0
         cd_reason = acc.get("video_cooldown_reason") or ""
-        is_weekly_cd = cd_reason in ("", "7-day video limit reached", "Video quota reached")
+        is_weekly_cd = cd_reason in cls.WEEKLY_COOLDOWN_REASONS
 
         pct_dropped = (
             old_pct is not None
