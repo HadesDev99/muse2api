@@ -17,16 +17,17 @@ Bên trong gồm `.env` (chứa `MUSE2API_KEY` tự sinh lần đầu), `data/mu
 - **Số giữa (`minor`, ví dụ `2.0.9` lên `2.1.0`)**: thêm tính năng, cài đặt, endpoint hoặc trường lưu trữ mới nhưng vẫn đọc được dữ liệu bản cũ (tương thích tiến; hạ ngược có thể bỏ qua hoặc mất cài đặt mới).
 - **Số đầu (`major`, ví dụ `2.x.x` lên `3.0.0`)**: thay đổi phá vỡ tương thích ngược như đổi định dạng DB/lưu trữ, bỏ hoặc đổi API cũ, hay thay kiến trúc lõi. Không hạ bản qua ranh giới số đầu nếu không khôi phục kèm bản sao lưu `data/` tương ứng.
 
-Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 6 file phiên bản (`version.json`, `pyproject.toml`, `web/package.json`, `rust-worker/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`), build lại `src/muse2api/static/admin.html`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
+Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 6 file phiên bản (`version.json`, `pyproject.toml`, `web/package.json`, `rust-worker/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`) cùng badge phiên bản ở `README.md` và `.env.example`, build lại `src/muse2api/static/admin.html`, kiểm tra đồng bộ tài liệu và `skills/muse2api/SKILL.md`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
 
 ```bash
 # 1. Đồng bộ phiên bản mới theo quy tắc SemVer (patch | minor | major hoặc gõ X.Y.Z trực tiếp) và tạo nhánh release
-python3 tools/release.py bump minor   # ví dụ 2.0.9 -> 2.1.0 (hoặc bump patch / bump major / bump 2.1.0)
 git checkout -b release/v2.1.0
+python3 tools/release.py bump minor   # tự đồng bộ 6 tệp phiên bản + badge README.md + .env.example + build admin.html
 
-# 2. Thêm ghi chú phát hành vào version.json (highlights, highlights_en, highlights_vi), commit và mở PR
+# 2. Cập nhật ghi chú phát hành (version.json) cùng tài liệu liên quan (README.md, skills/muse2api/SKILL.md, docs/, .env.example)
+#    Nếu có sửa skills/muse2api/SKILL.md, chạy lại python3 tools/build_admin.py để nhúng vào admin.html
 git add -A && git commit -m "release: v2.1.0 ..."
-python3 tools/release.py pr 2.1.0
+python3 tools/release.py pr 2.1.0     # tự kiểm tra đồng bộ docs trên bản minor/major, chạy QA và mở PR
 
 # 3. Sau khi CI xanh và Merge PR vào main trên GitHub, kéo main về rồi phát hành
 git checkout main && git pull --ff-only origin main
