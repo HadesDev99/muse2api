@@ -394,15 +394,20 @@ export function UpdateDialog({
             </div>
           )}
 
-          {upgrading && isDesktop && (
-            <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5">
+          {upgrading && (
+            <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5" data-testid="update-progress">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span>
-                  {desktopProgress?.phase === "installing"
-                    ? tr("upd_installing")
-                    : tr("upd_downloading")}
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="size-3.5 animate-spin shrink-0" />
+                  <span>
+                    {isDesktop
+                      ? desktopProgress?.phase === "installing"
+                        ? tr("upd_installing")
+                        : tr("upd_downloading")
+                      : tr("upd_upgrading")}
+                  </span>
                 </span>
-                {desktopProgress?.phase === "downloading" && (
+                {isDesktop && desktopProgress?.phase === "downloading" && (
                   <span className="font-mono text-muted-foreground tabular-nums shrink-0">
                     {fmtBytes(desktopProgress.downloaded)}
                     {desktopProgress.total ? ` / ${fmtBytes(desktopProgress.total)}` : ""}
@@ -412,8 +417,13 @@ export function UpdateDialog({
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
                 <div
-                  className="h-full bg-primary transition-all"
-                  style={{ width: `${desktopProgress?.phase === "installing" ? 100 : pct ?? 20}%` }}
+                  className={cn(
+                    "h-full bg-primary transition-all",
+                    (!isDesktop || desktopProgress?.phase === "installing" || pct === null) && "animate-pulse"
+                  )}
+                  style={{
+                    width: `${!isDesktop || desktopProgress?.phase === "installing" ? 100 : pct ?? 25}%`,
+                  }}
                 />
               </div>
             </div>

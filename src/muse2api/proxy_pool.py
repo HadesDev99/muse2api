@@ -1,4 +1,4 @@
-"""Built-in WireGuard (wireproxy) and HTTP/SOCKS5 Proxy Pool manager."""
+"""Built-in WireGuard (wiremux) and HTTP/SOCKS5 Proxy Pool manager."""
 from __future__ import annotations
 
 import base64
@@ -277,8 +277,9 @@ class ProxyPoolManager:
         self.entries: list[dict] = _read_json(cfg.proxies_file, [])
         self._settings_file = os.path.join(cfg.data_dir, "proxy-settings.json")
         self._max_accounts_per_proxy: int = self._load_max_accounts_per_proxy()
-        self._procs: dict[str, subprocess.Popen] = {}
-        self._log_handles: dict[str, object] = {}
+        self._wiremux_proc: subprocess.Popen | None = None
+        self._wiremux_log_fh: object | None = None
+        self._active_wg_ids: set[str] = set()
         suffix = hashlib.md5(cfg.data_dir.encode("utf-8")).hexdigest()[:8]
         self._runtime_dir = os.path.join(tempfile.gettempdir(), f"muse2api-wg-{suffix}")
 
@@ -313,12 +314,22 @@ class ProxyPoolManager:
             _write_json(self._settings_file, {"max_accounts_per_proxy": n})
             return n
 
-    def wireproxy_available(self) -> bool:
-        default_bin = "wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy"
-        bin_path = getattr(self.cfg, "wireproxy_bin", default_bin)
+    def _resolve_wiremux_bin(self) -> str:
+        default_bin = "wiremux.exe" if os.name == "nt" else "/usr/local/bin/wiremux"
+        for attr in ("wiremux_bin", "wireproxy_bin"):
+            cand = str(getattr(self.cfg, attr, "") or "").strip()
+            if cand:
+                return cand
+        return default_bin
+
+    def wiremux_available(self) -> bool:
+        bin_path = self._resolve_wiremux_bin()
         if not bin_path or not os.path.isfile(bin_path):
             return False
         return True if os.name == "nt" else os.access(bin_path, os.X_OK)
+
+    def wireproxy_available(self) -> bool:
+        return self.wiremux_available()
 
     def _save(self) -> None:
         _write_json(self.cfg.proxies_file, self.entries)
@@ -329,11 +340,11 @@ class ProxyPoolManager:
     def _runtime_wg_file(self, pid: str) -> str:
         return os.path.join(self._runtime_dir, f"{pid}.wg.conf")
 
-    def _runtime_proxy_file(self, pid: str) -> str:
-        return os.path.join(self._runtime_dir, f"{pid}.proxy.conf")
+    def _runtime_wiremux_conf(self) -> str:
+        return os.path.join(self._runtime_dir, "wiremux.conf")
 
-    def _runtime_log_file(self, pid: str) -> str:
-        return os.path.join(self._runtime_dir, f"{pid}.log")
+    def _runtime_wiremux_log(self) -> str:
+        return os.path.join(self._runtime_dir, "wiremux.log")
 
     def _allocate_port(self) -> int:
         start = int(getattr(self.cfg, "wg_port_start", 18801))
@@ -344,42 +355,206 @@ class ProxyPoolManager:
                 return port
         raise ProxyPoolError(f"WireGuard local ports exhausted ({start} to {end})")
 
+    def _wiremux_running(self) -> bool:
+        proc = self._wiremux_proc
+        return proc is not None and proc.poll() is None
+
     def is_running(self, pid: str) -> bool:
         with self._lock:
-            proc = self._procs.get(pid)
-            return proc is not None and proc.poll() is None
+            return self._wiremux_running() and pid in self._active_wg_ids
 
-    def _stop_proc(self, pid: str) -> None:
+    def _stop_wiremux(self) -> None:
         with self._lock:
-            proc = self._procs.pop(pid, None)
-            fh = self._log_handles.pop(pid, None)
+            proc = self._wiremux_proc
+            fh = self._wiremux_log_fh
+            self._wiremux_proc = None
+            self._wiremux_log_fh = None
+            self._active_wg_ids.clear()
         if proc is not None and proc.poll() is None:
-            pid_num = proc.pid if isinstance(proc.pid, int) and proc.pid > 1 else None
-            try:
-                if os.name != "nt" and pid_num is not None and hasattr(os, "killpg"):
-                    os.killpg(pid_num, signal.SIGTERM)
-                else:
-                    proc.terminate()
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+            # Closing stdin triggers graceful shutdown when watch_stdin is enabled.
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                pid_num = proc.pid if isinstance(proc.pid, int) and proc.pid > 1 else None
                 try:
                     if os.name != "nt" and pid_num is not None and hasattr(os, "killpg"):
-                        os.killpg(pid_num, getattr(signal, "SIGKILL", signal.SIGTERM))
+                        os.killpg(pid_num, signal.SIGTERM)
                     else:
-                        proc.kill()
+                        proc.terminate()
                 except ProcessLookupError:
                     pass
-                proc.wait(timeout=2)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if os.name != "nt" and pid_num is not None and hasattr(os, "killpg"):
+                            os.killpg(pid_num, getattr(signal, "SIGKILL", signal.SIGTERM))
+                        else:
+                            proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=2)
         if fh is not None:
             try:
                 fh.close()
             except Exception:
                 pass
+
+    def _write_wiremux_conf(self, enabled_entries: list[dict]) -> str:
+        os.makedirs(self._runtime_dir, exist_ok=True)
+        bind_host = (os.environ.get("MUSE2API_WG_BIND_HOST") or "").strip()
+        if not bind_host:
+            bind_host = "0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"
+
+        lines = [
+            f"listen_host {bind_host}",
+            "no_auth true",
+            "tunnel_dns true",
+            "watch_stdin true",
+            "max_conns 6000",
+        ]
+        for entry in enabled_entries:
+            pid = entry["id"]
+            src_wg = self._wg_file(pid)
+            dst_wg = self._runtime_wg_file(pid)
+            with open(src_wg, "r", encoding="utf-8") as sf:
+                wg_txt = sf.read()
+            with open(dst_wg, "w", encoding="utf-8") as df:
+                df.write(wg_txt)
+            try:
+                os.chmod(dst_wg, 0o600)
+            except OSError:
+                pass
+            port = int(entry["local_port"])
+            wg_conf_ref = dst_wg.replace("\\", "/") if os.name == "nt" else dst_wg
+            lines.append(f"listen_wg {port} {wg_conf_ref}")
+
+        conf_path = self._runtime_wiremux_conf()
+        fd, tmp = tempfile.mkstemp(prefix=".wiremux.", dir=self._runtime_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                cf.write("\n".join(lines) + "\n")
+                cf.flush()
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, conf_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return conf_path
+
+    def _sync_wiremux(
+        self,
+        *,
+        wait_ports: list[int] | None = None,
+        restart_port: int | None = None,
+        start_if_stopped: bool = True,
+    ) -> None:
+        proc: subprocess.Popen | None = None
+        log_path = self._runtime_wiremux_log()
+        with self._lock:
+            enabled_entries = [
+                e for e in self.entries
+                if e.get("kind") == "wireguard"
+                and e.get("enabled", True)
+                and e.get("local_port")
+                and os.path.isfile(self._wg_file(e["id"]))
+            ]
+            if not enabled_entries:
+                self._stop_wiremux()
+                return
+            if not start_if_stopped and not self._wiremux_running():
+                self._active_wg_ids.clear()
+                return
+            if not self.wiremux_available():
+                raise ProxyPoolError("wiremux binary not found, cannot start WireGuard tunnel")
+
+            conf_path = self._write_wiremux_conf(enabled_entries)
+            active_ids = {e["id"] for e in enabled_entries}
+            reloaded = False
+
+            if self._wiremux_running() and self._wiremux_proc is not None:
+                stdin = self._wiremux_proc.stdin
+                cmd = f"restart {int(restart_port)}\n" if restart_port else "reload\n"
+                if stdin is not None:
+                    try:
+                        stdin.write(cmd.encode("utf-8"))
+                        stdin.flush()
+                        proc = self._wiremux_proc
+                        reloaded = True
+                    except Exception:
+                        reloaded = False
+
+            if not reloaded:
+                if self._wiremux_proc is not None:
+                    self._stop_wiremux()
+                fh = open(log_path, "wb")
+                try:
+                    popen_kwargs: dict = {
+                        "stdin": subprocess.PIPE,
+                        "stdout": fh,
+                        "stderr": fh,
+                    }
+                    if os.name == "nt":
+                        popen_kwargs["creationflags"] = (
+                            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        )
+                    else:
+                        popen_kwargs["start_new_session"] = True
+                    proc = subprocess.Popen(
+                        [self._resolve_wiremux_bin(), "serve", conf_path],
+                        **popen_kwargs,
+                    )
+                except Exception as exc:
+                    fh.close()
+                    raise ProxyPoolError(f"Failed to start wiremux: {exc}") from None
+                self._wiremux_proc = proc
+                self._wiremux_log_fh = fh
+
+            self._active_wg_ids = active_ids
+
+        ports_to_wait = list(wait_ports or [])
+        if not ports_to_wait or proc is None:
+            return
+
+        # Wait outside the lock for loopback TCP readiness on newly started or restarted ports.
+        deadline = time.monotonic() + 2.5
+        pending = list(ports_to_wait)
+        while pending and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                rc = proc.returncode
+                self._stop_wiremux()
+                err_tail = ""
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                        err_lines = lf.read().strip().splitlines()
+                        if err_lines:
+                            err_tail = err_lines[-1][:160]
+                except Exception:
+                    pass
+                raise ProxyPoolError(f"wiremux exited early ({err_tail or 'rc=' + str(rc)})")
+            still_waiting: list[int] = []
+            for port in pending:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                        pass
+                except OSError:
+                    still_waiting.append(port)
+            pending = still_waiting
+            if pending:
+                time.sleep(0.08)
 
     def start_entry(self, pid: str) -> None:
         with self._lock:
@@ -390,96 +565,38 @@ class ProxyPoolManager:
                 return
             if self.is_running(pid):
                 return
-            if not self.wireproxy_available():
-                raise ProxyPoolError("wireproxy binary not found, cannot start WireGuard tunnel")
-            src_wg = self._wg_file(pid)
-            if not os.path.isfile(src_wg):
+            if not os.path.isfile(self._wg_file(pid)):
                 raise ProxyPoolError(f"Missing WireGuard config file: {pid}")
-            os.makedirs(self._runtime_dir, exist_ok=True)
-            dst_wg = self._runtime_wg_file(pid)
-            dst_proxy = self._runtime_proxy_file(pid)
-            with open(src_wg, "r", encoding="utf-8") as sf:
-                wg_txt = sf.read()
-            with open(dst_wg, "w", encoding="utf-8") as df:
-                df.write(wg_txt)
-            try:
-                os.chmod(dst_wg, 0o600)
-            except OSError:
-                pass
             port = int(entry["local_port"])
-            bind_host = (os.environ.get("MUSE2API_WG_BIND_HOST") or "").strip()
-            if not bind_host:
-                bind_host = "0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"
-            wg_conf_ref = dst_wg.replace("\\", "/") if os.name == "nt" else dst_wg
-            with open(dst_proxy, "w", encoding="utf-8") as pf:
-                pf.write(f"WGConfig = {wg_conf_ref}\n\n[http]\nBindAddress = {bind_host}:{port}\n")
-            log_path = self._runtime_log_file(pid)
-            fh = open(log_path, "wb")
-            try:
-                wp_env = dict(os.environ)
-                wp_env.setdefault("GOMAXPROCS", "1")
-                wp_env.setdefault("GOMEMLIMIT", "10MiB")
-                wp_env.setdefault("GOGC", "20")
-                popen_kwargs: dict = {
-                    "stdout": fh,
-                    "stderr": fh,
-                    "env": wp_env,
-                }
-                if os.name == "nt":
-                    popen_kwargs["creationflags"] = (
-                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    )
-                else:
-                    popen_kwargs["start_new_session"] = True
-                proc = subprocess.Popen(
-                    [self.cfg.wireproxy_bin, "-c", dst_proxy],
-                    **popen_kwargs,
-                )
-            except Exception as exc:
-                fh.close()
-                raise ProxyPoolError(f"Failed to start wireproxy: {exc}") from None
-            self._procs[pid] = proc
-            self._log_handles[pid] = fh
-
-        # Wait outside the lock for loopback TCP port readiness (max 2.5s)
-        deadline = time.monotonic() + 2.5
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                self._stop_proc(pid)
-                err_tail = ""
-                try:
-                    with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
-                        err_tail = lf.read().strip().splitlines()[-1][:160]
-                except Exception:
-                    pass
-                raise ProxyPoolError(f"wireproxy exited early ({err_tail or 'rc=' + str(proc.returncode)})")
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.4):
-                    return
-            except OSError:
-                time.sleep(0.1)
+        self._sync_wiremux(wait_ports=[port])
 
     def start_all(self) -> None:
         os.makedirs(self.cfg.wireguard_dir, exist_ok=True)
-        for e in list(self.entries):
-            if e.get("kind") == "wireguard" and e.get("enabled", True):
-                try:
-                    self.start_entry(e["id"])
-                    log.info("[Proxy Pool] WireGuard tunnel ready: %s (%s)", e.get("name"), e.get("server"))
-                except Exception as exc:
-                    log.warning("[Proxy Pool] Failed to start WireGuard tunnel %s: %s", e.get("name"), exc)
+        ports = [
+            int(e["local_port"])
+            for e in self.entries
+            if e.get("kind") == "wireguard"
+            and e.get("enabled", True)
+            and e.get("local_port")
+            and os.path.isfile(self._wg_file(e["id"]))
+        ]
+        if not ports:
+            return
+        try:
+            self._sync_wiremux(wait_ports=ports)
+            log.info("[Proxy Pool] wiremux ready (%d WireGuard tunnel(s) in 1 process)", len(ports))
+        except Exception as exc:
+            log.warning("[Proxy Pool] Failed to start wiremux tunnels: %s", exc)
 
     def stop_all(self) -> None:
-        for pid in list(self._procs.keys()):
-            self._stop_proc(pid)
+        self._stop_wiremux()
 
     def restart_entry(self, pid: str) -> None:
         entry = self.get_entry(pid)
         if not entry or entry.get("kind") != "wireguard" or not entry.get("enabled", True):
             return
-        self._stop_proc(pid)
-        self.start_entry(pid)
+        port = int(entry["local_port"])
+        self._sync_wiremux(wait_ports=[port], restart_port=port)
 
     def get_entry(self, pid: str) -> dict | None:
         for e in self.entries:
@@ -620,7 +737,7 @@ class ProxyPoolManager:
             if enabled:
                 self.start_entry(pid)
             else:
-                self._stop_proc(pid)
+                self._sync_wiremux(start_if_stopped=False)
         return entry
 
     def delete_entry(self, pid: str) -> dict | None:
@@ -631,12 +748,11 @@ class ProxyPoolManager:
             self.entries = [e for e in self.entries if e.get("id") != pid]
             self._save()
 
-        self._stop_proc(pid)
+        if entry.get("kind") == "wireguard":
+            self._sync_wiremux(start_if_stopped=False)
         for path in (
             self._wg_file(pid),
             self._runtime_wg_file(pid),
-            self._runtime_proxy_file(pid),
-            self._runtime_log_file(pid),
         ):
             try:
                 if os.path.exists(path):
@@ -894,7 +1010,7 @@ class ProxyPoolManager:
                     stop_pid = target["id"]
             self._save()
         if stop_pid:
-            self._stop_proc(stop_pid)
+            self._sync_wiremux(start_if_stopped=False)
         return target
 
     def test_entry(
@@ -951,7 +1067,7 @@ class ProxyPoolManager:
             else:
                 result = entry
         if stop_after:
-            self._stop_proc(pid)
+            self._sync_wiremux(start_if_stopped=False)
         return result
 
     def test_entries(

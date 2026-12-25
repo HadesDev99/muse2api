@@ -58,12 +58,6 @@ jobs:
           print(f"OK: tag matches version {tag_ver}")
           ' "$TAG_VER"
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-          cache: false
-
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,7 +80,7 @@ jobs:
           python tools/build_admin.py --check
           python -m unittest tests/test_cross_platform_packaging.py tests/test_audit_fixes.py -v
 
-      - name: Build sidecars (Rust worker, wireproxy, Python server)
+      - name: Build sidecars (Rust worker, wiremux, Python server)
         run: python desktop/build_sidecars.py --target ${{ matrix.target }}
 
       - name: Build Tauri desktop installers and updater artifacts

@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.0-brightgreen" alt="Version 2.1.0" />
+  <img src="https://img.shields.io/badge/Version-2.1.1-brightgreen" alt="Version 2.1.1" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -12,19 +12,19 @@
 
 Chuyển đổi toàn bộ năng lực đa phương thức của **[muse.ai](https://muse.ai/)** (hội thoại AI kèm luồng suy luận, tạo/sửa ảnh Muse Image 2, tạo video Muse Video 2 có âm thanh đồng bộ) thành **API Gateway tương thích OpenAI, Anthropic, Gemini và MCP**.
 
-Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối trực tiếp tới máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256` (không chạy Chromium trên đường nóng), kết hợp **SQLite bền vững + bộ lập lịch chỉ mục `O(1)/O(log N)`**, **kho Proxy WireGuard (`wireproxy`) / HTTP / SOCKS5** và **Cloudflare Tunnel tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt hàng chục nghìn tài khoản.
+Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối trực tiếp tới máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256` (không chạy Chromium trên đường nóng), kết hợp **SQLite bền vững + bộ lập lịch chỉ mục `O(1)/O(log N)`**, **kho Proxy WireGuard 1 tiến trình (`wiremux` Rust) / HTTP / SOCKS5** và **Cloudflare Tunnel tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt hàng chục nghìn tài khoản.
 
 > **Giao diện Tiếng Việt & English sạch 100%** (mặc định Tiếng Việt, chuyển đổi trực tiếp trên Web Admin hoặc ứng dụng Desktop macOS / Windows), phát triển độc lập từ nền tảng ban đầu của [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
 
 ---
 
-## Tính năng nổi bật (v2.1.0)
+## Tính năng nổi bật (v2.1.1)
 
 - **Rust Tokio Noise Worker & Đường nóng không Chromium**: Hội thoại SSE, tạo/sửa ảnh và tạo video chạy trực tiếp qua bể kết nối WebSocket Noise giữ ấm, tự khởi động lại khi lỗi, hỗ trợ tải tư liệu tới 150 MiB và chỉ dùng Chromium khi đăng nhập có hướng dẫn, tự động nhập hàng loạt hoặc dự phòng.
 - **Hạn mức & Dung lượng Video theo giây chuẩn chu kỳ tuần (`v2.1.0`)**: Đo trực tiếp thời lượng thật từ phần header file MP4/WebM (không nạp cả file vào RAM), bám đúng mốc `weekly_reset_at` của từng tài khoản từ Meta (tự tịnh tiến khi tắt máy qua ngày reset và tự phát hiện server reset sớm giữa tuần). Bộ điều phối ưu tiên tài khoản tiêu ít giây nhất; tab Pool hiển thị thẻ **Dung lượng video 7 ngày** theo giây khả dụng trên tổng sức chứa, số giây sắp hồi trong 24 giờ tới, cảnh báo sắp chạm trần và ô chỉnh trần mặc định `120s/acc`.
 - **Studio chạy song song & Media đa phương thức**: Hỗ trợ `muse-image-2.0` (2K) và `muse-video-2.0` (clip đơn **4 đến 30 giây**, 720p, 24fps, âm thanh gốc, đủ 6 tỉ lệ khung hình, thẻ `@Image1` / `@Video1` / `@Audio1`, chế độ `edit` / `extend`). Studio hỗ trợ chạy song song `1 đến 20` luồng, nhập nhiều dòng prompt theo lô và tách riêng ngân sách chờ hàng đợi với thời gian xử lý thực để không cắt sớm job xếp hàng lâu.
 - **Tương thích trọn bộ AI Coding Agent, SDK & MCP**: Hỗ trợ `/v1/chat/completions`, `/v1/responses` (+ `/compact` + `function_call`), `/v1/messages` (+ `/count_tokens`), Gemini gốc `/v1beta/models` (`:generateContent`, `:streamGenerateContent`) và MCP Server `POST /mcp` / Stdio (`ask_muse`, `muse_generate_image`, `muse_edit_image`, `muse_generate_video`, `muse_quota`). Tích hợp Tool Calling bảo vệ nonce theo phiên, xuất JSON chuẩn lược đồ (`json_schema`), tách luồng suy luận (`reasoning_content` / `thinking`), bộ nhớ đệm phiên chat nhiều lượt (`ThreadCache`), nén đầu ra tool RTK và cài 1 chạm cho 6 AI CLI trong tab Tài liệu. Xem báo cáo thực tế **13 Agent & 5 SDK đạt 100% PASS** tại [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md).
-- **Kho Proxy 4 lớp chất lượng & Cloudflare Tunnel tích hợp**: Hỗ trợ WireGuard `.conf` (`wireproxy` tự chuẩn hóa IPv4 + DNS `1.1.1.1`) và HTTP/SOCKS5, kiểm tra IP 4 lớp kèm tự cách ly và chuyển tài khoản sang proxy sạch, tùy chỉnh `1 đến 1000` tài khoản mỗi proxy. Tích hợp Quick Tunnel 1 chạm và Custom Domain OAuth (mặc định chỉ mở API, chặn truy cập trang quản trị từ xa).
+- **Kho Proxy 4 lớp chất lượng & Cloudflare Tunnel tích hợp**: Hỗ trợ WireGuard `.conf` ghép kênh trong 1 tiến trình Rust duy nhất qua **[wiremux](https://github.com/HadesDev99/wiremux)** (chỉ ~1 MB binary, ~4 đến 6 MB RAM cho hàng chục đến cả trăm tunnel, tra cứu DNS trực tiếp trong tunnel, hot-reload không rớt kết nối, hỗ trợ cả HTTP lẫn SOCKS5) cùng proxy HTTP/SOCKS5 bên ngoài, kiểm tra IP 4 lớp kèm tự cách ly và chuyển tài khoản sang proxy sạch, tùy chỉnh `1 đến 1000` tài khoản mỗi proxy. Tích hợp Quick Tunnel 1 chạm và Custom Domain OAuth (mặc định chỉ mở API, chặn truy cập trang quản trị từ xa).
 - **Lưu trữ bền vững & Cài đặt nóng không cần khởi động lại**: Mặc định dùng SQLite chế độ ghi thẳng `DELETE` (`synchronous=FULL`) chống hỏng file trên Docker VirtioFS kèm bản sao lưu nguyên tử `muse2api.accounts.backup.json` tự phục hồi; Reset VM và đọc hạn mức thuần HTTP; toàn bộ cài đặt vận hành (bao gồm `max_concurrency` `1 đến 1000`, `queue_timeout`, Tool Calling, MCP, RTK) chỉnh nóng và lưu bền vững tại `data/runtime-settings.json`.
 - **Gia cố bảo mật mặc định**: So khớp API Key thời gian hằng số (`hmac.compare_digest`), header `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` trên `/v1/media/*`, chặn đọc tệp cục bộ / SSRF mặc định, khóa quyền `chmod 600` cho `.env`, và Docker mặc định chỉ lắng nghe `127.0.0.1`.
 
@@ -38,7 +38,7 @@ Client (OpenAI / Anthropic / Gemini SDK / Coding Agents / MCP / Web Studio)
         ▼
 FastAPI Gateway (:18610) + SQLite (data/muse2api.db + atomic backup)
         ├──► Rust Tokio Noise Worker (127.0.0.1:18619) ──► Noise WS Pool ──► muse.ai
-        ├──► WireGuard / HTTP / SOCKS5 Proxy Pool (wireproxy :18801..18820)
+        ├──► WireGuard / HTTP / SOCKS5 Proxy Pool (wiremux 1-process :18801..18820)
         ├──► Built-in Cloudflare Tunnel (cloudflared, API-only remote guard)
         └──► Chromium CDP (chỉ dùng khi Guided Login / Auto-Import / Fallback)
 ```
@@ -69,7 +69,7 @@ Tải bộ cài `.dmg` (macOS Apple Silicon) hoặc `.exe` / `.msi` (Windows x64
 
 ### Cách 1: Docker Compose (Khuyên dùng cho máy chủ / VPS)
 
-Dockerfile đa tầng tự biên dịch sẵn cả **`muse-noise-worker` (Rust)** lẫn **`wireproxy` (Go)** trong một container:
+Dockerfile đa tầng thuần Rust tự biên dịch sẵn cả **`muse-noise-worker`** lẫn **`wiremux`** trong một container (không cần cài Go):
 
 ```bash
 git clone https://github.com/HadesDev99/muse2api.git
@@ -85,7 +85,7 @@ Kiểm tra trạng thái worker (`rust_worker: true`):
 curl -s http://127.0.0.1:18610/readyz
 ```
 
-Mở bảng quản trị tại `http://127.0.0.1:18610/admin` (hoặc qua SSH tunnel trên VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`) rồi dán `MUSE2API_KEY` để đăng nhập.
+Mở bảng quản trị tại `http://127.0.0.1:18610/admin` (hoặc qua SSH tunnel trên VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`). Lần đầu truy cập, trang quản trị sẽ hướng dẫn đặt **mật khẩu/PIN quản trị** (hoặc đăng nhập trực tiếp bằng `MUSE2API_KEY`).
 
 > **Lưu ý mạng mặc định**: `docker-compose.yml` chỉ gắn `127.0.0.1:18610:18610` để tránh lộ trang quản trị ra Internet. Dùng Cloudflare Tunnel tích hợp sẵn (chế độ chỉ API) hoặc reverse proxy Caddy/Nginx có TLS khi mở API ra ngoài.
 
@@ -110,11 +110,11 @@ sudo cp deploy/muse2api.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now muse2api
 ```
 
-*(Nếu chưa cài Rust, dịch vụ tự chạy bằng tầng Python Noise `src/muse2api/noise_client.py`.)* Mẫu cấu hình Nginx chống timeout SSE nằm tại [deploy/nginx.example.conf](deploy/nginx.example.conf).
+*(Nếu chưa cài Rust, dịch vụ tự chạy bằng tầng Python Noise `src/muse2api/noise_client.py`.)* Mẫu cấu hình Nginx chống timeout SSE nằm tại [deploy/nginx.example.conf](deploy/nginx.example.conf). Khi triển khai trên VPS đứng sau Nginx/Caddy, đổi `--host 0.0.0.0` trong `deploy/muse2api.service` thành `--host 127.0.0.1` để không mở trực tiếp cổng `18610` ra Internet.
 
 ### Khuyến nghị bảo mật khi mở API ra Internet (Gateway tách Key)
 
-Các đường dẫn `/admin/*` và `/v1/*` dùng chung `MUSE2API_KEY`. Khi chia sẻ API cho ứng dụng ngoài, giữ Muse2API nghe trên `127.0.0.1:18610` và đặt lớp Caddy/Nginx kiểm tra `MUSE_FRONT_KEY` riêng ở ngoài, chỉ chuyển tiếp `/v1/*` và chặn toàn bộ `/admin/*`:
+Các đường dẫn `/admin/*` và `/v1/*` dùng chung `MUSE2API_KEY`. Khi chia sẻ API cho ứng dụng ngoài, giữ Muse2API nghe trên `127.0.0.1:18610` và đặt lớp Caddy/Nginx kiểm tra `MUSE_FRONT_KEY` riêng ở ngoài, chỉ chuyển tiếp `/v1/*`, `/v1beta/*`, `/mcp` và chặn toàn bộ `/admin/*`:
 
 ```caddyfile
 api.example.com {
@@ -126,7 +126,7 @@ api.example.com {
     reverse_proxy 127.0.0.1:18610
   }
   @authed {
-    path /v1/*
+    path /v1/* /v1beta/* /mcp
     header Authorization "Bearer {$MUSE_FRONT_KEY}"
   }
   handle @authed {
@@ -155,9 +155,9 @@ Ngay trên giao diện `/admin`:
    - **Nhập tự động hàng loạt**: dán danh sách `email|password|2FA` (hoặc `email|password|2FA|cookies`) để đăng nhập và gán proxy tự động.
    - **Nhập Cookie thủ công**: dán chuỗi `hatch_sess=...` hoặc nhiều dòng `nhãn | chuỗi cookie`.
 2. **Kho Proxy tích hợp (tab Proxy)**:
-   - Nhập tệp WireGuard `.conf` (tự cấp cổng loopback `18801` đến `18820`, chặn trùng `PrivateKey`) hoặc HTTP/SOCKS5 (`tên | socks5://user:pass@host:port`).
+   - Nhập tệp WireGuard `.conf` (chạy chung 1 tiến trình `wiremux` trên dải cổng loopback `18801` đến `18820`, chặn trùng `PrivateKey`) hoặc HTTP/SOCKS5 (`tên | socks5://user:pass@host:port`).
    - Tự kiểm tra chất lượng IP 4 lớp, tự cách ly proxy lỗi vùng và phân bổ cân bằng `1 đến 1000` tài khoản mỗi proxy (không âm thầm chạy trực tiếp khi proxy chết).
-3. **Public Tunnel (tab Tunnel)**:
+3. **Public Tunnel (tab Cài đặt)**:
    - Bật **Quick Tunnel** 1 chạm hoặc nối **Custom Domain** qua Cloudflare OAuth; mặc định chỉ mở `/v1/*`, `/v1beta/*`, `/mcp` và chặn toàn bộ `/admin/*` từ Internet.
 
 ---
@@ -283,7 +283,8 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | `MUSE2API_STREAM_REASONING` | `1` | Tách luồng suy luận sang `reasoning_content` / `thinking` |
 | `MUSE2API_THREAD_CACHE` / `AUTO_DELETE_THREADS` | `1` / `1` | Bộ nhớ đệm hội thoại nhiều lượt và tự xóa chat tạm trên Muse |
 | `MUSE2API_MCP_ENABLED` | `1` | Bật MCP server tích hợp tại `POST /mcp` |
-| `MUSE2API_WG_PORT_START` / `END` | `18801` / `18820` | Dải cổng loopback cho WireGuard `wireproxy` |
+| `MUSE2API_WG_PORT_START` / `END` | `18801` / `18820` | Dải cổng loopback cho WireGuard `wiremux` |
+| `MUSE2API_WIREMUX_BIN` | Tự tìm | Đường dẫn tệp thực thi `wiremux` (tự nhận diện `PATH` hoặc `/usr/local/bin/wiremux`) |
 | `MUSE2API_BUSY_RETRIES` / `VIDEO_HEDGE` | `3` / `1` (`0` Docker) | Số lần thử lại khi 503 và chế độ chạy dự phòng 2 tài khoản video |
 | `MUSE2API_REF_IMAGE_LOCAL_FILES` / `PRIVATE_FETCH` | `0` / `0` | Rào chắn chống đọc tệp máy chủ và chống SSRF (giữ `0` trên production) |
 | `MUSE2API_MANAGED_DEPLOYMENT` | `0` (`1` Docker) | Đặt `1` để khóa nút nâng cấp Git trực tuyến trong container |
@@ -301,6 +302,31 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | [docs/VERSION_REPORTING.md](docs/VERSION_REPORTING.md) | Cơ chế kiểm tra phiên bản, `BUILD_SHA` và nâng cấp thủ công |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Cấu trúc repo, chạy kiểm thử và quy trình mở Pull Request |
 | [SECURITY.md](SECURITY.md) | Nguyên tắc lưu trữ cục bộ, bảo mật triển khai và báo cáo lỗ hổng |
+
+---
+
+## Vận hành thực tế (Nâng cấp, Sao lưu & Xử lý sự cố)
+
+### Nâng cấp an toàn không mất dữ liệu
+
+- **Ứng dụng Desktop**: bấm vào thẻ phiên bản ở góc trên thanh bên (hoặc biểu tượng khay hệ thống > **Kiểm tra cập nhật**) rồi chọn **Cập nhật và khởi động lại**. Toàn bộ `.env`, DB và proxy nằm ngoài gói ứng dụng nên được giữ nguyên.
+- **Docker Compose**: kéo mã mới rồi build lại container (`data/` và `.env` được mount riêng):
+  ```bash
+  git pull --ff-only origin main
+  docker compose up -d --build
+  ```
+- **Linux systemd**: `git pull --ff-only origin main`, cài lại phụ thuộc nếu đổi (`pip install -r requirements.txt`), biên dịch lại `rust-worker` nếu cần rồi chạy `sudo systemctl restart muse2api`.
+
+### Sao lưu & Khôi phục
+
+Toàn bộ trạng thái cần sao lưu nằm trong `.env` và thư mục `data/` (gồm `muse2api.db`, bản gương nguyên tử `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `runtime-settings.json`, `admin_auth.json`). Với Desktop, thư mục dữ liệu nằm tại `~/Library/Application Support/com.muse2api.desktop` (macOS) hoặc `%APPDATA%\com.muse2api.desktop` (Windows). Để khôi phục, dừng dịch vụ, chép lại `.env` cùng thư mục `data/` rồi khởi động lại.
+
+### Xử lý sự cố thường gặp
+
+- **macOS báo ứng dụng không xác minh / Gatekeeper**: chạy `xattr -cr /Applications/Muse2API.app` hoặc mở trong **System Settings > Privacy & Security > Open Anyway**.
+- **Windows SmartScreen chặn khi mở bộ cài**: bấm **More info** rồi chọn **Run anyway**.
+- **Cổng `18610` đã bị chiếm**: đổi `MUSE2API_PORT` trong `.env` (Desktop tự dò cổng trống kế tiếp từ `18610` đến `18640`).
+- **Kiểm tra nhanh trạng thái worker và log**: gọi `curl -s http://127.0.0.1:18610/readyz` để kiểm tra `rust_worker: true`, xem log bằng `docker compose logs -f muse2api`, `journalctl -u muse2api -f` hoặc `logs/desktop.log` trong thư mục dữ liệu Desktop.
 
 ---
 

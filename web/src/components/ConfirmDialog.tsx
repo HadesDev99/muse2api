@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,7 +64,9 @@ export function ConfirmDialog({
             size="sm"
             disabled={busy}
             onClick={() => void handleConfirm()}
+            data-testid="confirm-dialog-submit"
           >
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
             {state?.confirmLabel}
           </Button>
         </DialogFooter>
@@ -145,6 +148,7 @@ export function TextPromptDialog({
               {state?.cancelLabel}
             </Button>
             <Button type="submit" size="sm" disabled={busy || !value.trim()}>
+              {busy && <Loader2 className="size-3.5 animate-spin" />}
               {state?.submitLabel}
             </Button>
           </DialogFooter>

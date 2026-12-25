@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build all desktop sidecars for Muse2API (Rust worker, wireproxy, PyInstaller backend).
+"""Build all desktop sidecars for Muse2API (Rust worker, wiremux, PyInstaller backend).
 
 Works on both macOS and Windows (locally or in GitHub Actions):
   python3 desktop/build_sidecars.py
   python3 desktop/build_sidecars.py --target x86_64-apple-darwin
-  python3 desktop/build_sidecars.py --skip-rust --skip-wireproxy
+  python3 desktop/build_sidecars.py --skip-rust --skip-wiremux
 """
 from __future__ import annotations
 
@@ -28,7 +28,8 @@ RESOURCES_SERVER_DIR = TAURI_DIR / "resources" / "server"
 ICONS_DIR = TAURI_DIR / "icons"
 BUILD_TMP_DIR = DESKTOP_DIR / ".build"
 
-WIREPROXY_PKG = "github.com/windtf/wireproxy/cmd/wireproxy@v1.1.3"
+WIREMUX_REPO = os.environ.get("MUSE2API_WIREMUX_REPO", "https://github.com/HadesDev99/wiremux.git")
+WIREMUX_REF = os.environ.get("MUSE2API_WIREMUX_REF", "v2.0.1")
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -42,26 +43,6 @@ def detect_rust_target() -> str:
         if line.startswith("host:"):
             return line.split(":", 1)[1].strip()
     raise RuntimeError("Could not detect Rust host target triple via rustc -vV")
-
-
-def target_to_go_env(target: str) -> tuple[str, str]:
-    t = target.lower()
-    if "windows" in t:
-        goos = "windows"
-    elif "apple-darwin" in t:
-        goos = "darwin"
-    elif "linux" in t:
-        goos = "linux"
-    else:
-        raise ValueError(f"Unsupported Rust target OS: {target}")
-
-    if t.startswith(("aarch64-", "arm64-")):
-        goarch = "arm64"
-    elif t.startswith(("x86_64-", "amd64-")):
-        goarch = "amd64"
-    else:
-        raise ValueError(f"Unsupported Rust target architecture: {target}")
-    return goos, goarch
 
 
 def is_windows_target(target: str) -> bool:
@@ -98,37 +79,48 @@ def build_rust_worker(target: str, explicit_target: bool) -> Path:
     return dst
 
 
-def build_wireproxy(target: str) -> Path:
-    goos, goarch = target_to_go_env(target)
-    ext = ".exe" if goos == "windows" else ""
+def _resolve_local_wiremux_dir() -> Path | None:
+    override = os.environ.get("MUSE2API_WIREMUX_SRC", "").strip()
+    if override:
+        p = Path(override).expanduser().resolve()
+        if (p / "Cargo.toml").is_file():
+            return p
+    sibling = ROOT.parent / "wiremux"
+    if (sibling / "Cargo.toml").is_file():
+        return sibling
+    return None
+
+
+def build_wiremux(target: str, explicit_target: bool) -> Path:
+    ext = ".exe" if is_windows_target(target) else ""
     BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+    local_dir = _resolve_local_wiremux_dir()
 
-    with tempfile.TemporaryDirectory(prefix="muse2api-wireproxy-") as tmp:
-        gopath = Path(tmp) / "gopath"
-        gopath.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
-        env["CGO_ENABLED"] = "0"
-        env["GOOS"] = goos
-        env["GOARCH"] = goarch
-        env["GOPATH"] = str(gopath)
-        # Clear GOBIN so cross-compilation is permitted by go install.
-        env.pop("GOBIN", None)
-
-        run(["go", "install", WIREPROXY_PKG], env=env)
-
-        candidates = [
-            gopath / "bin" / f"{goos}_{goarch}" / f"wireproxy{ext}",
-            gopath / "bin" / f"wireproxy{ext}",
-        ]
-        src = next((p for p in candidates if p.is_file()), None)
-        if src is None:
-            raise FileNotFoundError(f"wireproxy binary not produced in {gopath / 'bin'}")
-
-        dst = BINARIES_DIR / f"wireproxy-{target}{ext}"
-        shutil.copy2(src, dst)
+    def _compile_and_copy(src_dir: Path) -> Path:
+        cmd = ["cargo", "build", "--release", "--locked", "--bin", "wiremux"]
+        if explicit_target:
+            cmd.extend(["--target", target])
+        run(cmd, cwd=src_dir)
+        built = (
+            src_dir / "target" / target / "release" / f"wiremux{ext}"
+            if explicit_target
+            else src_dir / "target" / "release" / f"wiremux{ext}"
+        )
+        if not built.is_file():
+            raise FileNotFoundError(f"Compiled wiremux binary not found: {built}")
+        dst = BINARIES_DIR / f"wiremux-{target}{ext}"
+        shutil.copy2(built, dst)
         chmod_exec(dst)
         print(f"[build] Ready: {dst} ({dst.stat().st_size:,} bytes)", flush=True)
         return dst
+
+    if local_dir is not None:
+        return _compile_and_copy(local_dir)
+
+    with tempfile.TemporaryDirectory(prefix="muse2api-wiremux-") as tmp:
+        clone_dir = Path(tmp) / "wiremux"
+        run(["git", "clone", "--depth", "1", "--branch", WIREMUX_REF, WIREMUX_REPO, str(clone_dir)])
+        return _compile_and_copy(clone_dir)
 
 
 def build_python_server(python_bin: str) -> Path:
@@ -329,7 +321,7 @@ def main() -> int:
     parser.add_argument("--target", default="", help="Rust target triple override")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter with PyInstaller installed")
     parser.add_argument("--skip-rust", action="store_true", help="Skip building muse-noise-worker")
-    parser.add_argument("--skip-wireproxy", action="store_true", help="Skip building wireproxy")
+    parser.add_argument("--skip-wiremux", "--skip-wireproxy", dest="skip_wiremux", action="store_true", help="Skip building wiremux")
     parser.add_argument("--skip-python", action="store_true", help="Skip PyInstaller backend bundle")
     parser.add_argument("--gen-master-icon", action="store_true", help="Only render desktop/src-tauri/icons/app-icon.png")
     args = parser.parse_args()
@@ -344,8 +336,8 @@ def main() -> int:
 
     if not args.skip_rust:
         build_rust_worker(target, explicit_target)
-    if not args.skip_wireproxy:
-        build_wireproxy(target)
+    if not args.skip_wiremux:
+        build_wiremux(target, explicit_target)
     if not args.skip_python:
         build_python_server(args.python)
 

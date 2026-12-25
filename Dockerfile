@@ -1,12 +1,15 @@
-FROM golang:1.26-alpine AS wg-builder
-RUN apk add --no-cache git
-RUN CGO_ENABLED=0 go install github.com/windtf/wireproxy/cmd/wireproxy@v1.1.3
-
 FROM rust:slim-bookworm AS rust-builder
-WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/rust-worker
 COPY rust-worker/Cargo.toml rust-worker/Cargo.lock* ./
 COPY rust-worker/src ./src
 RUN cargo build --release
+
+ARG WIREMUX_REPO=https://github.com/HadesDev99/wiremux.git
+ARG WIREMUX_REF=v2.0.1
+WORKDIR /build/wiremux
+RUN git clone --depth 1 --branch "${WIREMUX_REF}" "${WIREMUX_REPO}" . \
+    && cargo build --release --locked --bin wiremux
 
 FROM python:3.11-slim-bookworm
 
@@ -40,8 +43,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=wg-builder /go/bin/wireproxy /usr/local/bin/wireproxy
-COPY --from=rust-builder /build/target/release/muse-noise-worker /usr/local/bin/muse-noise-worker
+COPY --from=rust-builder /build/wiremux/target/release/wiremux /usr/local/bin/wiremux
+COPY --from=rust-builder /build/rust-worker/target/release/muse-noise-worker /usr/local/bin/muse-noise-worker
 
 # Cài đặt thư viện Python phụ thuộc
 COPY requirements.txt .
