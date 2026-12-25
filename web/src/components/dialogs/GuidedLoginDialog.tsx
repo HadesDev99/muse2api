@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { ApiFn } from "@/lib/api"
+import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
 import { copyToClipboard, isProxyEligible } from "@/lib/utils"
@@ -187,7 +188,13 @@ export function GuidedLoginDialog({
       setLoginUrl(fullUrl)
       setStatusLine(translateServerMessage(r.message || "", lang))
       toast.success(tr("toast_guided_started"))
-      window.open(fullUrl, "_blank", "noopener")
+      if (isDesktopApp()) {
+        void openDesktopUrl(fullUrl).then((ok) => {
+          if (!ok) window.open(fullUrl, "_blank", "noopener")
+        })
+      } else {
+        window.open(fullUrl, "_blank", "noopener")
+      }
       stopPoll()
       pollRef.current = window.setInterval(() => void pollStatus(r.session_id), 2000)
     } catch (err) {

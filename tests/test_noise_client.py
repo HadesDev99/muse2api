@@ -1,10 +1,11 @@
-"""Unit tests for zero-Chromium Noise transport, 7-day quota detection, task pruning, and wireproxy limits."""
+"""Unit tests for zero-Chromium Noise transport, 7-day quota detection, task pruning, and wiremux single-process pool."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -383,8 +384,8 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
             self.assertIn("active_q", st2.tasks)
             self.assertIn("done_69", st2.tasks)
 
-    def test_wireproxy_spawns_with_gomemlimit(self):
-        with tempfile.TemporaryDirectory(prefix="m2a-wp-env-") as td:
+    def test_wiremux_spawns_single_process_with_stdin_pipe(self):
+        with tempfile.TemporaryDirectory(prefix="m2a-wm-env-") as td:
             cfg = Config(base_dir=td, profile_root=td)
             cfg.ensure_dirs()
             mgr = ProxyPoolManager(cfg)
@@ -398,16 +399,17 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
             fake_proc = MagicMock()
             fake_proc.pid = 99999
             fake_proc.poll.return_value = None
-            with patch.object(mgr, "wireproxy_available", return_value=True), \
+            fake_proc.stdin = MagicMock()
+            with patch.object(mgr, "wiremux_available", return_value=True), \
                     patch("muse2api.proxy_pool.subprocess.Popen", return_value=fake_proc) as popen_mock, \
                     patch("muse2api.proxy_pool.socket.create_connection") as sock_mock:
                 sock_mock.return_value.__enter__.return_value = MagicMock()
                 mgr.start_entry("wg_envtest")
-                env_passed = popen_mock.call_args.kwargs["env"]
-                self.assertEqual(env_passed["GOMAXPROCS"], "1")
-                self.assertEqual(env_passed["GOMEMLIMIT"], "10MiB")
-                self.assertEqual(env_passed["GOGC"], "20")
+                cmd = popen_mock.call_args.args[0]
+                self.assertEqual(cmd[1], "serve")
+                self.assertEqual(popen_mock.call_args.kwargs["stdin"], subprocess.PIPE)
             mgr.stop_all()
+            fake_proc.stdin.close.assert_called_once()
 
     def test_warm_connection_pool_and_session_seed(self):
         nc.invalidate_token_cache()

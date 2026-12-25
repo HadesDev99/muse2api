@@ -81,6 +81,7 @@ server_state = {
     "retry_429_hits": 0,
     "queue_vid_polls": 0,
     "seq_vid_release": False,
+    "upgrade_release": False,
 }
 feature_errors = []
 
@@ -385,6 +386,17 @@ class Handler(BaseHTTPRequestHandler):
                 "error": "",
                 "logs": [],
             }).encode()
+        elif path == "/admin/update/upgrade":
+            deadline = time.monotonic() + 5.0
+            while not server_state["upgrade_release"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            err_body = json.dumps({"detail": "Fixture upgrade hold released"}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            self.wfile.write(err_body)
+            return
         elif path == "/admin/proxies/auto-assign":
             data = json.dumps({
                 "ok": True,
@@ -1002,6 +1014,15 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     (args.screenshots / "update_dialog_vi.png").write_bytes(base64.b64decode(data_b64))
             page.js("document.querySelector('[data-testid=\"toggle-earlier-versions\"]')?.click()")
             wait("!!document.querySelector('[data-testid=\"earlier-versions-list\"]')")
+            if lang == "vi":
+                # Confirming update must dismiss ConfirmDialog immediately and reveal UpdateDialog progress instead of freezing behind a modal overlay.
+                server_state["upgrade_release"] = False
+                page.js("document.querySelector('[data-testid=\"upgrade-now-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"confirm-dialog-submit\"]')")
+                page.js("document.querySelector('[data-testid=\"confirm-dialog-submit\"]').click()")
+                wait("!document.querySelector('[data-testid=\"confirm-dialog-submit\"]') && !!document.querySelector('[data-testid=\"update-progress\"]')")
+                server_state["upgrade_release"] = True
+                wait("!document.querySelector('[data-testid=\"update-progress\"]')")
             page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
             wait("!document.querySelector('[data-testid=\"update-dialog\"]')")
 

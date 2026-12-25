@@ -34,6 +34,17 @@ export function isDesktopApp(): boolean {
   return Boolean(getTauri())
 }
 
+export async function openDesktopUrl(url: string): Promise<boolean> {
+  const tauri = getTauri()
+  if (!tauri?.core) return false
+  try {
+    await tauri.core.invoke("plugin:opener|open_url", { url })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function checkDesktopUpdate(): Promise<DesktopUpdateInfo> {
   const tauri = getTauri()
   if (!tauri?.core) throw new Error("Not running inside Desktop app")

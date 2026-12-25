@@ -46,6 +46,7 @@ import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
+import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, PoolStats } from "@/lib/types"
@@ -369,14 +370,19 @@ export function PoolTab({
 
   const handleOpenBrowser = async (a: Account) => {
     setOpenBrowserBusyId(a.id)
-    const popup = window.open("about:blank", "_blank")
+    const desktop = isDesktopApp()
+    const popup = desktop ? null : window.open("about:blank", "_blank")
     try {
       const r = await api<{ login_url: string }>(
         `/admin/accounts/${encodeURIComponent(a.id)}/open-browser`,
         { method: "POST", body: {} }
       )
       const fullUrl = window.location.origin + r.login_url
-      if (popup) {
+      if (desktop) {
+        const opened = (await openDesktopUrl(fullUrl)) || Boolean(window.open(fullUrl, "_blank", "noopener"))
+        if (opened) toast.success(tr("toast_browser_opened", { name: a.label }))
+        else toast.warning(tr("toast_browser_popup_blocked"))
+      } else if (popup) {
         popup.opener = null
         popup.location.href = fullUrl
         toast.success(tr("toast_browser_opened", { name: a.label }))

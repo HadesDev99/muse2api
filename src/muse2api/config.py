@@ -186,10 +186,11 @@ class Config:
     # Concurrency and proxy pool port range
     wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
     wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18820")))
-    wireproxy_bin: str = field(
-        default_factory=lambda: _env("MUSE2API_WIREPROXY_BIN", "")
-        or shutil.which("wireproxy")
-        or ("wireproxy.exe" if os.name == "nt" else "/usr/local/bin/wireproxy")
+    wiremux_bin: str = field(
+        default_factory=lambda: _env("MUSE2API_WIREMUX_BIN", "")
+        or _env("MUSE2API_WIREPROXY_BIN", "")
+        or shutil.which("wiremux")
+        or ("wiremux.exe" if os.name == "nt" else "/usr/local/bin/wiremux")
     )
     cloudflared_bin: str = field(
         default_factory=lambda: _env("MUSE2API_CLOUDFLARED_BIN", "").strip()

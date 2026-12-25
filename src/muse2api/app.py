@@ -6380,7 +6380,8 @@ def _proxies_payload() -> dict:
     bound_accounts = sum(len(p.get("assigned_accounts") or []) for p in items)
     return {
         "proxies": items,
-        "wireproxy_available": proxy_pool.wireproxy_available(),
+        "wiremux_available": proxy_pool.wiremux_available(),
+        "wireproxy_available": proxy_pool.wiremux_available(),
         "port_range": [CFG.wg_port_start, CFG.wg_port_end],
         "max_accounts_per_proxy": proxy_pool.max_accounts_per_proxy,
         "stats": {

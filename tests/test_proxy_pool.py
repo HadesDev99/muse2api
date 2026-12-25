@@ -664,7 +664,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_wireproxy_binds_loopback_outside_docker_and_allows_env_override(self):
+    def test_wiremux_binds_loopback_outside_docker_and_multiplexes_in_one_process(self):
         from types import SimpleNamespace
         from muse2api.proxy_pool import ProxyPoolManager
 
@@ -673,7 +673,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
                 data_dir=td,
                 proxies_file=os.path.join(td, "proxies.json"),
                 wireguard_dir=os.path.join(td, "wireguard"),
-                wireproxy_bin="/bin/true",
+                wiremux_bin="/bin/true",
                 wg_port_start=18850,
                 wg_port_end=18855,
             )
@@ -683,18 +683,28 @@ class ProxyPoolRouteTests(unittest.TestCase):
                 "Address = 10.2.0.2/32\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n"
                 "Endpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n"
             )
+            fake_stdin = MagicMock()
             fake_proc = MagicMock()
             fake_proc.poll.return_value = None
-            entry = {
+            fake_proc.stdin = fake_stdin
+            entry1 = {
                 "id": "wg_bind_1",
                 "name": "wg-bind-1",
                 "kind": "wireguard",
                 "local_port": 18850,
                 "enabled": True,
             }
-            mgr.entries = [entry]
+            entry2 = {
+                "id": "wg_bind_2",
+                "name": "wg-bind-2",
+                "kind": "wireguard",
+                "local_port": 18851,
+                "enabled": True,
+            }
+            mgr.entries = [entry1]
             os.makedirs(cfg.wireguard_dir, exist_ok=True)
             Path(mgr._wg_file("wg_bind_1")).write_text(wg_conf, encoding="utf-8")
+            Path(mgr._wg_file("wg_bind_2")).write_text(wg_conf, encoding="utf-8")
             orig_exists = os.path.exists
 
             def _not_docker(p):
@@ -702,28 +712,49 @@ class ProxyPoolRouteTests(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {}, clear=False),
-                patch.object(mgr, "wireproxy_available", return_value=True),
+                patch.object(mgr, "wiremux_available", return_value=True),
                 patch("os.path.exists", side_effect=_not_docker),
-                patch("muse2api.proxy_pool.subprocess.Popen", return_value=fake_proc),
+                patch("muse2api.proxy_pool.subprocess.Popen", return_value=fake_proc) as popen_mock,
                 patch("muse2api.proxy_pool.socket.create_connection"),
             ):
                 os.environ.pop("MUSE2API_WG_BIND_HOST", None)
                 mgr.start_entry("wg_bind_1")
-            wp_text = Path(mgr._runtime_proxy_file("wg_bind_1")).read_text(encoding="utf-8")
-            self.assertIn("BindAddress = 127.0.0.1:18850", wp_text)
-            mgr._stop_proc("wg_bind_1")
+                self.assertEqual(popen_mock.call_count, 1)
+                self.assertEqual(popen_mock.call_args.args[0][:2], ["/bin/true", "serve"])
+                conf_text = Path(mgr._runtime_wiremux_conf()).read_text(encoding="utf-8")
+                self.assertIn("listen_host 127.0.0.1", conf_text)
+                self.assertIn("no_auth true", conf_text)
+                self.assertIn("tunnel_dns true", conf_text)
+                self.assertIn("watch_stdin true", conf_text)
+                self.assertIn("listen_wg 18850 ", conf_text)
 
+                # Adding a second tunnel hot-reloads the same single wiremux process via stdin.
+                mgr.entries.append(entry2)
+                mgr.start_entry("wg_bind_2")
+                self.assertEqual(popen_mock.call_count, 1)
+                fake_stdin.write.assert_any_call(b"reload\n")
+                conf_text_both = Path(mgr._runtime_wiremux_conf()).read_text(encoding="utf-8")
+                self.assertIn("listen_wg 18850 ", conf_text_both)
+                self.assertIn("listen_wg 18851 ", conf_text_both)
+
+                # Restarting one tunnel sends a targeted restart command without spawning a new process.
+                mgr.restart_entry("wg_bind_2")
+                self.assertEqual(popen_mock.call_count, 1)
+                fake_stdin.write.assert_any_call(b"restart 18851\n")
+                mgr.stop_all()
+
+            mgr.entries = [entry1]
             with (
                 patch.dict(os.environ, {"MUSE2API_WG_BIND_HOST": "0.0.0.0"}),
-                patch.object(mgr, "wireproxy_available", return_value=True),
+                patch.object(mgr, "wiremux_available", return_value=True),
                 patch("os.path.exists", side_effect=_not_docker),
                 patch("muse2api.proxy_pool.subprocess.Popen", return_value=fake_proc),
                 patch("muse2api.proxy_pool.socket.create_connection"),
             ):
                 mgr.start_entry("wg_bind_1")
-            wp_text2 = Path(mgr._runtime_proxy_file("wg_bind_1")).read_text(encoding="utf-8")
-            self.assertIn("BindAddress = 0.0.0.0:18850", wp_text2)
-            mgr._stop_proc("wg_bind_1")
+            conf_text2 = Path(mgr._runtime_wiremux_conf()).read_text(encoding="utf-8")
+            self.assertIn("listen_host 0.0.0.0", conf_text2)
+            mgr.stop_all()
 
 
 if __name__ == "__main__":

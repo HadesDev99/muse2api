@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "local-admin",
-  "description": "Allow local Admin UI on loopback to invoke native Desktop updater",
+  "description": "Allow local Admin UI on loopback to invoke native Desktop updater and open links",
   "windows": [
     "main"
   ],
@@ -13,6 +13,8 @@
   },
   "permissions": [
     "core:event:default",
+    "opener:allow-open-url",
+    "opener:allow-default-urls",
     "allow-desktop-check-update",
     "allow-desktop-install-update"
   ]

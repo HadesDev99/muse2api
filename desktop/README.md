@@ -1,6 +1,6 @@
 # Muse2API Desktop (macOS & Windows)
 
-Ứng dụng desktop đóng gói sẵn toàn bộ **Muse2API** (FastAPI + giao diện quản trị `admin.html` + `muse-noise-worker` Rust + `wireproxy` Go) bằng Tauri v2, chạy ngầm dưới thanh menu (macOS) hoặc khay hệ thống (Windows) và tự quản lý dữ liệu cục bộ.
+Ứng dụng desktop đóng gói sẵn toàn bộ **Muse2API** (FastAPI + giao diện quản trị `admin.html` + `muse-noise-worker` Rust + `wiremux` Rust) bằng Tauri v2, chạy ngầm dưới thanh menu (macOS) hoặc khay hệ thống (Windows) và tự quản lý dữ liệu cục bộ.
 
 ## Dữ liệu lưu ở đâu?
 
@@ -38,10 +38,10 @@ Lệnh `publish` mặc định xác minh `main` khớp `origin/main` và bản `
 
 ## Build cục bộ trên macOS (thủ công)
 
-Yêu cầu trên máy: Python 3.11+ (khuyên dùng `uv`), Rust (`cargo`), Go và Node.js (cho `@tauri-apps/cli`).
+Yêu cầu trên máy: Python 3.11+ (khuyên dùng `uv`), Rust (`cargo`) và Node.js (cho `@tauri-apps/cli`).
 
 ```bash
-# 1. Cài tạm môi trường build Python và dựng 3 gói sidecar (Rust + wireproxy + PyInstaller)
+# 1. Cài tạm môi trường build Python và dựng 3 gói sidecar (muse-noise-worker + wiremux + PyInstaller)
 uv run --python 3.11 --with-requirements requirements.txt --with pyinstaller \
   python desktop/build_sidecars.py
 

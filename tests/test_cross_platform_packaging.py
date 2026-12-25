@@ -1,6 +1,7 @@
 """Cross-platform and desktop bundle compatibility tests."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import unittest
@@ -51,21 +52,25 @@ class CrossPlatformPackagingTests(unittest.TestCase):
             with mock.patch.object(rust_bridge.os, "name", "nt"):
                 self.assertEqual(rust_bridge._find_binary(cfg), str(exe))
 
-    def test_proxy_pool_stop_proc_windows_uses_terminate_and_kill(self):
+    def test_proxy_pool_stop_wiremux_windows_uses_terminate_and_kill(self):
         with TemporaryDirectory() as tmp:
             cfg = SimpleNamespace(
                 data_dir=tmp,
                 proxies_file=os.path.join(tmp, "proxies.json"),
                 wireguard_dir=os.path.join(tmp, "wireguard"),
-                wireproxy_bin=os.path.join(tmp, "wireproxy.exe"),
+                wiremux_bin=os.path.join(tmp, "wiremux.exe"),
             )
             mgr = proxy_pool.ProxyPoolManager(cfg)
             proc = _FakeProc(timeout_once=True)
-            mgr._procs["wg1"] = proc
+            proc.stdin = None
+            mgr._wiremux_proc = proc
+            mgr._active_wg_ids.add("wg1")
             with mock.patch.object(proxy_pool.os, "name", "nt"):
-                mgr._stop_proc("wg1")
+                mgr.stop_all()
             self.assertTrue(proc.terminated)
             self.assertTrue(proc.killed)
+            self.assertIsNone(mgr._wiremux_proc)
+            self.assertEqual(mgr._active_wg_ids, set())
 
     def test_guided_login_terminate_windows_uses_terminate_and_kill(self):
         proc = _FakeProc(timeout_once=True)
@@ -74,18 +79,19 @@ class CrossPlatformPackagingTests(unittest.TestCase):
         self.assertTrue(proc.terminated)
         self.assertTrue(proc.killed)
 
-    def test_wireproxy_available_windows_checks_file(self):
+    def test_wiremux_available_windows_checks_file(self):
         with TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "wireproxy.exe"
+            exe = Path(tmp) / "wiremux.exe"
             exe.write_bytes(b"MZ")
             cfg = SimpleNamespace(
                 data_dir=tmp,
                 proxies_file=os.path.join(tmp, "proxies.json"),
                 wireguard_dir=os.path.join(tmp, "wireguard"),
-                wireproxy_bin=str(exe),
+                wiremux_bin=str(exe),
             )
             mgr = proxy_pool.ProxyPoolManager(cfg)
             with mock.patch.object(proxy_pool.os, "name", "nt"):
+                self.assertTrue(mgr.wiremux_available())
                 self.assertTrue(mgr.wireproxy_available())
 
     def test_updater_manifest_builder_maps_mac_and_windows(self):
@@ -106,6 +112,24 @@ class CrossPlatformPackagingTests(unittest.TestCase):
                     "/v2.0.1/Muse2API_2.0.1_x64-setup.exe"
                 )
             )
+
+    def test_desktop_local_admin_capability_allows_opener_and_updater(self):
+        cap_path = (
+            Path(__file__).resolve().parents[1]
+            / "desktop"
+            / "src-tauri"
+            / "capabilities"
+            / "local-admin.json"
+        )
+        cap = json.loads(cap_path.read_text(encoding="utf-8"))
+        perms = set(cap.get("permissions") or [])
+        self.assertIn("opener:allow-open-url", perms)
+        self.assertIn("opener:allow-default-urls", perms)
+        self.assertIn("allow-desktop-check-update", perms)
+        self.assertIn("allow-desktop-install-update", perms)
+        urls = set((cap.get("remote") or {}).get("urls") or [])
+        self.assertIn("http://127.0.0.1:*/*", urls)
+        self.assertIn("http://localhost:*/*", urls)
 
 
 if __name__ == "__main__":

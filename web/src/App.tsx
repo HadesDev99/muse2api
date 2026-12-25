@@ -175,6 +175,7 @@ export function App() {
   const langRef = useRef(lang)
   const activeTabRef = useRef(activeTab)
   const authOkRef = useRef(authOK)
+  const upgradingRef = useRef(false)
 
   keyRef.current = apiKey
   langRef.current = lang
@@ -345,33 +346,43 @@ export function App() {
     async (force = false) => {
       setCheckingUpdate(true)
       try {
+        const jobs: Array<Promise<void>> = []
         if (desktopMode) {
           setDesktopUpdateError("")
-          try {
-            const info = await checkDesktopUpdate()
-            setDesktopUpdate(info)
-            if (force) {
-              toast.info(
-                info.available && info.version
-                  ? `${translate(langRef.current, "upd_available")} (v${info.version})`
-                  : translate(langRef.current, "upd_latest")
-              )
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : "Error"
-            setDesktopUpdateError(msg)
-            if (force) toast.error(msg)
-          }
+          jobs.push(
+            checkDesktopUpdate()
+              .then((info) => {
+                setDesktopUpdate(info)
+                if (force) {
+                  toast.info(
+                    info.available && info.version
+                      ? `${translate(langRef.current, "upd_available")} (v${info.version})`
+                      : translate(langRef.current, "upd_latest")
+                  )
+                }
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : "Error"
+                setDesktopUpdateError(msg)
+                if (force) toast.error(msg)
+              })
+          )
         }
-        const s = await api<RepoStatus>(`/admin/update/check${force ? "?force=true" : ""}`)
-        setRepoStatus(s)
-        if (force && !desktopMode) {
-          const info = getRepoStateInfo(s, (k) => translate(langRef.current, k))
-          if (info.tone === "success") toast.success(info.label)
-          else toast.info(info.label)
-        }
-      } catch {
-        // Ignore unauth or network error
+        jobs.push(
+          api<RepoStatus>(`/admin/update/check${force ? "?force=true" : ""}`)
+            .then((s) => {
+              setRepoStatus(s)
+              if (force && !desktopMode) {
+                const info = getRepoStateInfo(s, (k) => translate(langRef.current, k))
+                if (info.tone === "success") toast.success(info.label)
+                else toast.info(info.label)
+              }
+            })
+            .catch(() => {
+              // Ignore unauth or network error
+            })
+        )
+        await Promise.all(jobs)
       } finally {
         setCheckingUpdate(false)
       }
@@ -474,17 +485,20 @@ export function App() {
   }
 
   const executeUpgrade = useCallback(async () => {
+    if (upgradingRef.current) return
+    upgradingRef.current = true
     setUpgrading(true)
+    setUpdateDialogOpen(true)
     if (desktopMode) {
       setDesktopUpdateError("")
       setDesktopProgress({ phase: "downloading", downloaded: 0, total: null })
-      setUpdateDialogOpen(true)
       try {
         await installDesktopUpdate((p) => setDesktopProgress(p))
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Error"
         setDesktopUpdateError(msg)
         toast.error(msg)
+        upgradingRef.current = false
         setUpgrading(false)
         setDesktopProgress(null)
       }
@@ -514,11 +528,13 @@ export function App() {
       window.setTimeout(waitReady, 2500)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
+      upgradingRef.current = false
       setUpgrading(false)
     }
   }, [api, desktopMode])
 
   const requestUpgrade = useCallback(() => {
+    if (upgradingRef.current) return
     if (desktopMode) {
       if (!desktopUpdate?.available) return
       setConfirmState({
@@ -529,7 +545,10 @@ export function App() {
         }),
         confirmLabel: tr("upd_btn_upgrade"),
         cancelLabel: tr("btn_cancel"),
-        onConfirm: executeUpgrade,
+        // Hand off asynchronously so ConfirmDialog closes right away and reveals UpdateDialog progress.
+        onConfirm: () => {
+          void executeUpgrade()
+        },
       })
       return
     }
@@ -545,7 +564,9 @@ export function App() {
       }),
       confirmLabel: tr("upd_btn_upgrade"),
       cancelLabel: tr("btn_cancel"),
-      onConfirm: executeUpgrade,
+      onConfirm: () => {
+        void executeUpgrade()
+      },
     })
   }, [desktopMode, desktopUpdate, repoStatus, tr, executeUpgrade])
 
@@ -573,7 +594,7 @@ export function App() {
     document.addEventListener("visibilitychange", onVis)
 
     const pollTimer = window.setInterval(() => {
-      if (document.hidden) return
+      if (document.hidden || upgradingRef.current) return
       if (authOkRef.current === null) {
         void checkAuthStatus()
         return
@@ -587,7 +608,7 @@ export function App() {
     }, 8000)
 
     const repoTimer = window.setInterval(() => {
-      if (!document.hidden && authOkRef.current === true) void loadRepoStatus(false)
+      if (!document.hidden && !upgradingRef.current && authOkRef.current === true) void loadRepoStatus(false)
     }, 60000)
 
     return () => {

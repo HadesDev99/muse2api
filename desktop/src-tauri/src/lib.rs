@@ -22,6 +22,26 @@ use tauri_plugin_updater::UpdaterExt;
 const DEFAULT_API_PORT: u16 = 18610;
 const DEFAULT_RUST_WORKER_PORT: u16 = 18619;
 const STARTUP_TIMEOUT_SECS: u64 = 40;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_emit_download_progress(
+    last_emit: Option<Instant>,
+    now: Instant,
+    downloaded: u64,
+    total: Option<u64>,
+) -> bool {
+    if total.is_some_and(|t| t > 0 && downloaded >= t) {
+        return true;
+    }
+    match last_emit {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= PROGRESS_EMIT_INTERVAL,
+    }
+}
+
+fn is_external_openable_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "mailto" | "tel")
+}
 
 #[derive(Clone, Serialize)]
 struct BootStatus {
@@ -405,6 +425,7 @@ fn start_backend_async(app: AppHandle, state: Arc<AppState>) {
                 .env_remove("MUSE2API_DB_PATH")
                 .env_remove("MUSE2API_RUST_WORKER_URL")
                 .env_remove("MUSE2API_RUST_WORKER_BIN")
+                .env_remove("MUSE2API_WIREMUX_BIN")
                 .env_remove("MUSE2API_WIREPROXY_BIN")
                 .env("MUSE2API_HOME", &state.data_dir)
                 .env("MUSE2API_PROFILE_ROOT", state.data_dir.join("profiles"))
@@ -425,8 +446,8 @@ fn start_backend_async(app: AppHandle, state: Arc<AppState>) {
             if let Some(rust_bin) = resolve_sidecar_binary(&app, "muse-noise-worker") {
                 cmd.env("MUSE2API_RUST_WORKER_BIN", rust_bin);
             }
-            if let Some(wg_bin) = resolve_sidecar_binary(&app, "wireproxy") {
-                cmd.env("MUSE2API_WIREPROXY_BIN", wg_bin);
+            if let Some(wg_bin) = resolve_sidecar_binary(&app, "wiremux") {
+                cmd.env("MUSE2API_WIREMUX_BIN", wg_bin);
             }
 
             #[cfg(windows)]
@@ -714,6 +735,15 @@ async fn desktop_install_update(
     }
     let _update_guard = ResetBool(&state.updating);
 
+    let _ = app.emit(
+        "desktop-update-progress",
+        DesktopUpdateProgress {
+            phase: "downloading".to_string(),
+            downloaded: 0,
+            total: None,
+        },
+    );
+
     let updater = app
         .updater()
         .map_err(|e| format!("Updater unavailable: {e}"))?;
@@ -725,48 +755,90 @@ async fn desktop_install_update(
         return Err("No update available".to_string());
     };
 
+    // Throttle progress IPC events to avoid flooding WKWebView/WebView2 on every chunk.
+    let progress_state = Arc::new(Mutex::new((0u64, None::<u64>, None::<Instant>)));
+    let progress_cb_state = progress_state.clone();
+    let progress_finish_state = progress_state.clone();
     let progress_app = app.clone();
-    let downloaded = Arc::new(Mutex::new(0u64));
-    let downloaded_cb = downloaded.clone();
+    let finish_app = app.clone();
 
     // Download and verify Ed25519 signature while the local backend stays running.
     let bytes = update
         .download(
             move |chunk_len, content_len| {
-                let mut total_dl = 0u64;
-                if let Ok(mut guard) = downloaded_cb.lock() {
-                    *guard = guard.saturating_add(chunk_len as u64);
-                    total_dl = *guard;
+                let now = Instant::now();
+                let emit_snapshot = progress_cb_state.lock().ok().and_then(|mut guard| {
+                    guard.0 = guard.0.saturating_add(chunk_len as u64);
+                    if content_len.is_some() {
+                        guard.1 = content_len;
+                    }
+                    let total_dl = guard.0;
+                    let total_len = guard.1;
+                    if should_emit_download_progress(guard.2, now, total_dl, total_len) {
+                        guard.2 = Some(now);
+                        Some((total_dl, total_len))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((total_dl, total_len)) = emit_snapshot {
+                    let _ = progress_app.emit(
+                        "desktop-update-progress",
+                        DesktopUpdateProgress {
+                            phase: "downloading".to_string(),
+                            downloaded: total_dl,
+                            total: total_len,
+                        },
+                    );
                 }
-                let _ = progress_app.emit(
-                    "desktop-update-progress",
-                    DesktopUpdateProgress {
-                        phase: "downloading".to_string(),
-                        downloaded: total_dl,
-                        total: content_len,
-                    },
-                );
             },
-            || {},
+            move || {
+                if let Ok(guard) = progress_finish_state.lock() {
+                    let _ = finish_app.emit(
+                        "desktop-update-progress",
+                        DesktopUpdateProgress {
+                            phase: "downloading".to_string(),
+                            downloaded: guard.0,
+                            total: guard.1,
+                        },
+                    );
+                }
+            },
         )
         .await
         .map_err(|e| format!("Download update failed: {e}"))?;
+
+    let (final_downloaded, final_total) = progress_state
+        .lock()
+        .map(|g| (g.0, g.1))
+        .unwrap_or((bytes.len() as u64, Some(bytes.len() as u64)));
 
     let _ = app.emit(
         "desktop-update-progress",
         DesktopUpdateProgress {
             phase: "installing".to_string(),
-            downloaded: 0,
-            total: None,
+            downloaded: final_downloaded,
+            total: final_total,
         },
     );
 
-    // Stop child sidecars only after signature verification succeeds.
-    stop_backend(state.inner());
+    // Stop child sidecars and unpack the update off Tokio async workers.
+    let install_state = state.inner().clone();
+    let install_result: Result<(), String> = match tauri::async_runtime::spawn_blocking(move || {
+        stop_backend(&install_state);
+        update
+            .install(&bytes)
+            .map_err(|e| format!("Install update failed: {e}"))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => Err(format!("Install task failed: {e}")),
+    };
 
-    if let Err(e) = update.install(&bytes) {
+    if let Err(err) = install_result {
         start_backend_async(app.clone(), state.inner().clone());
-        return Err(format!("Install update failed: {e}"));
+        return Err(err);
     }
 
     app.restart();
@@ -953,7 +1025,9 @@ pub fn run() {
                 if is_local {
                     NewWindowResponse::Allow
                 } else {
-                    let _ = opener_handle.opener().open_url(url.as_str(), None::<&str>);
+                    if is_external_openable_scheme(url.scheme()) {
+                        let _ = opener_handle.opener().open_url(url.as_str(), None::<&str>);
+                    }
                     NewWindowResponse::Deny
                 }
             })
@@ -1018,7 +1092,11 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_sensitive_text;
+    use super::{
+        is_external_openable_scheme, redact_sensitive_text, should_emit_download_progress,
+        PROGRESS_EMIT_INTERVAL,
+    };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn redact_strips_secrets_and_preserves_plain_urls() {
@@ -1037,5 +1115,40 @@ mod tests {
         assert!(!clean.contains("alice:pw123"));
         assert!(clean.contains("203.0.113.5:1080"));
         assert!(clean.contains("https://example.com:8080/users/alice@example.com"));
+    }
+
+    #[test]
+    fn download_progress_throttle_allows_first_interval_and_completion() {
+        let start = Instant::now();
+        assert!(should_emit_download_progress(None, start, 1024, Some(10_000)));
+        assert!(!should_emit_download_progress(
+            Some(start),
+            start + Duration::from_millis(20),
+            2048,
+            Some(10_000),
+        ));
+        assert!(should_emit_download_progress(
+            Some(start),
+            start + PROGRESS_EMIT_INTERVAL,
+            4096,
+            Some(10_000),
+        ));
+        assert!(should_emit_download_progress(
+            Some(start),
+            start + Duration::from_millis(10),
+            10_000,
+            Some(10_000),
+        ));
+    }
+
+    #[test]
+    fn external_openable_scheme_filters_non_web_urls() {
+        assert!(is_external_openable_scheme("https"));
+        assert!(is_external_openable_scheme("http"));
+        assert!(is_external_openable_scheme("mailto"));
+        assert!(is_external_openable_scheme("tel"));
+        assert!(!is_external_openable_scheme("about"));
+        assert!(!is_external_openable_scheme("javascript"));
+        assert!(!is_external_openable_scheme("file"));
     }
 }

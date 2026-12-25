@@ -323,8 +323,8 @@ const VI = {
   label_proxy_urls: "Danh sách liên kết",
   label_proxy_name: "Tên proxy (tùy chọn)",
   btn_import_proxy: "Nhập proxy",
-  wg_ready: "wireproxy sẵn sàng",
-  wg_missing: "chưa có wireproxy",
+  wg_ready: "wiremux sẵn sàng",
+  wg_missing: "chưa có wiremux",
 
   // Tasks
   dur_queue: "Chờ",
@@ -920,8 +920,8 @@ const EN: Record<TextKey, string> = {
   label_proxy_urls: "Proxy URLs",
   label_proxy_name: "Proxy name (optional)",
   btn_import_proxy: "Import",
-  wg_ready: "wireproxy ready",
-  wg_missing: "wireproxy missing",
+  wg_ready: "wiremux ready",
+  wg_missing: "wiremux missing",
 
   dur_queue: "Queue",
   btn_copy_error: "Copy error",
@@ -1648,7 +1648,8 @@ const SERVER_EN_EXACT_VI: Record<string, string> = {
   "WireGuard config is empty": "Nội dung cấu hình WireGuard đang trống",
   "WireGuard config must contain [Interface] and [Peer] sections": "Cấu hình WireGuard phải có phần [Interface] và [Peer]",
   "WireGuard [Peer] is missing Endpoint": "Phần [Peer] của WireGuard thiếu Endpoint",
-  "wireproxy binary not found, cannot start WireGuard tunnel": "Chưa có wireproxy, không thể bật tunnel WireGuard",
+  "wiremux binary not found, cannot start WireGuard tunnel": "Chưa có wiremux, không thể bật tunnel WireGuard",
+  "wireproxy binary not found, cannot start WireGuard tunnel": "Chưa có wiremux, không thể bật tunnel WireGuard",
   "WireGuard proxy is disabled, enable it before testing": "Proxy WireGuard đang tắt, hãy bật trước khi kiểm tra",
   "Session valid": "Phiên hợp lệ",
   "Session valid, quota read failed": "Phiên hợp lệ, chưa đọc được hạn mức",

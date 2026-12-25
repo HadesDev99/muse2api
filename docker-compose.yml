@@ -9,7 +9,7 @@ services:
       # Mặc định chỉ nghe trên 127.0.0.1 để bảo mật trên VPS (đứng sau Nginx/Caddy).
       # Đổi thành "18610:18610" nếu muốn truy cập trực tiếp từ mạng ngoài / LAN.
       - "127.0.0.1:18610:18610"
-      # Cổng local cho WireGuard proxy pool tích hợp (wireproxy)
+      # Cổng local cho WireGuard proxy pool tích hợp (wiremux)
       - "127.0.0.1:18801-18820:18801-18820"
     environment:
       # Khóa xác thực trang quản trị & API (đọc từ .env hoặc môi trường host, để trống sẽ tự sinh)
