@@ -51,13 +51,13 @@ npx --yes @tauri-apps/cli@2 build
 
 File thành phẩm nằm tại:
 - `desktop/src-tauri/target/release/bundle/macos/Muse2API.app`
-- `desktop/src-tauri/target/release/bundle/dmg/Muse2API_2.0.0_aarch64.dmg`
+- `desktop/src-tauri/target/release/bundle/dmg/Muse2API_<version>_aarch64.dmg`
 
 ## Build song song Mac + Windows bằng GitHub Actions
 
 Repo đã có sẵn workflow [.github/workflows/build-desktop.yml](../.github/workflows/build-desktop.yml):
 
-1. Đẩy code lên GitHub rồi chạy thủ công bằng nút **Run workflow** trong tab **Actions**, hoặc đẩy tag phiên bản mới (ví dụ `git tag v2.0.1 && git push origin v2.0.1`).
+1. Đẩy code lên GitHub rồi chạy thủ công bằng nút **Run workflow** trong tab **Actions**, hoặc phát hành qua `python3 tools/release.py publish X.Y.Z` (tự tạo và đẩy tag `vX.Y.Z`).
 2. GitHub Actions tự build song song:
    - macOS Apple Silicon (`.dmg`)
    - Windows x64 (`.exe` NSIS và `.msi`)
@@ -69,7 +69,7 @@ App sử dụng `tauri-plugin-updater` đọc manifest `latest.json` từ GitHub
 
 Để GitHub Actions ký gói cập nhật và tạo `latest.json` tự động mỗi khi đẩy tag `v*`:
 1. Thêm khóa bí mật `~/.config/muse2api/tauri-updater.key` vào GitHub Repository Secrets dưới tên `TAURI_SIGNING_PRIVATE_KEY` (và `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` nếu khóa có mật khẩu).
-2. Khi phát hành bản mới, tăng `version` đồng bộ ở `version.json` và `desktop/src-tauri/tauri.conf.json`, rồi đẩy tag `vX.Y.Z`.
+2. Khi phát hành bản mới, dùng `python3 tools/release.py bump patch|minor|major` để đồng bộ cả 6 tệp phiên bản, mở PR qua `release.py pr`, rồi chạy `release.py publish` sau khi merge.
 3. Người dùng đang mở Muse2API Desktop sẽ nhận thông báo bản mới hoặc bấm **Kiểm tra cập nhật** ở thanh menu / góc trên sidebar để tải, cài và khởi động lại ngay trong app.
 
 ## Lưu ý khi mở app chưa ký chứng chỉ (nội bộ)

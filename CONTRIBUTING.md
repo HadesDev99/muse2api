@@ -33,6 +33,7 @@ python3 tools/build_admin.py
 python3 tools/build_admin.py --check
 node tests/test_vi_localization.mjs
 node tests/test_admin_api_error_messages.mjs
+node tests/test_studio_poll.mjs
 (cd rust-worker && cargo test)
 python3 tools/release.py check --skip-layout --use-current-python
 ```
