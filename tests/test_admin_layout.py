@@ -913,7 +913,9 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 # i=0 avail=20s, i=1 over-cap(160s) avail=0s, i=2 avail=80s, i=3..5 avail=360s, i=6 cooling avail=0s => total 460s.
                 # Recovering: i=0 -> +20s, i=1 over-cap(160-40=120 >= 120) -> +0s, i=6 cooling & resets in 30m -> +120s => total +140s!
                 cap_text = (page.js("document.querySelector('[data-testid=\"pool-capacity-sec\"]')?.innerText") or "").replace(".", "").replace(",", "")
-                check("460s / 840s" in cap_text, f"Expected pool capacity 460s / 840s, got {cap_text!r}")
+                check("~460s / 840s" in cap_text, f"Expected estimated pool capacity ~460s / 840s, got {cap_text!r}")
+                used24_text = page.js("document.querySelector('[data-testid=\"pool-capacity-used-24h\"]')?.innerText") or ""
+                check("120s" in used24_text, f"Expected last-24h usage 120s, got {used24_text!r}")
                 rec_text = page.js("document.querySelector('[data-testid=\"pool-capacity-recovering\"]')?.innerText") or ""
                 check("+140s" in rec_text, f"Expected +140s recovering in 24h (i=0 +20s and resetting cooling i=6 +120s), got {rec_text!r}")
                 check(
