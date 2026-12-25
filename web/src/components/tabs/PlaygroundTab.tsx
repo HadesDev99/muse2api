@@ -42,6 +42,7 @@ import type { ApiFn } from "@/lib/api"
 import { formatPlaygroundErrorReport } from "@/lib/diagnostics"
 import { translate, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { readPersisted, usePersistedState, writePersisted } from "@/lib/storage"
+import { pollTask, type PollResponse } from "@/lib/studioPoll"
 import type { Account, Lang, MediaItem } from "@/lib/types"
 import { cn, copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
 
@@ -51,6 +52,9 @@ interface PlaygroundTabProps {
   media: MediaItem[]
   accounts: Account[]
   serverMaxConcurrency?: number
+  serverQueueTimeout?: number
+  serverVideoTimeout?: number
+  serverImageTimeout?: number
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onMediaCreated: () => Promise<void> | void
   onRefreshMedia: () => Promise<void> | void
@@ -74,6 +78,7 @@ interface RefItem {
 interface StageItem {
   kind: StudioMode
   ok: boolean
+  taskId?: string
   url?: string
   elapsedSec?: string
   bytes?: number
@@ -89,6 +94,8 @@ interface StudioJob {
   kind: StudioMode
   prompt: string
   status: StudioJobStatus
+  taskId?: string
+  accountId?: string
   startedAt?: number
   elapsedSec?: string
   url?: string
@@ -96,15 +103,6 @@ interface StudioJob {
   error?: string
   request?: Record<string, unknown>
   raw?: unknown
-}
-
-interface PollResponse {
-  id?: string
-  status?: string
-  error?: string
-  url?: string
-  data?: Array<{ url?: string; b64_json?: string; bytes?: number }>
-  result?: { url?: string; bytes?: number }
 }
 
 const MAX_REFS = 10
@@ -206,7 +204,7 @@ async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; byte
   const resp = await fetch(url, { credentials: "same-origin" })
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   const blob = await resp.blob()
-  if (blob.size > MAX_REF_BYTES) throw new Error("Reference file exceeds 40 MB")
+  if (blob.size > MAX_REF_BYTES) throw new Error("STUDIO_REF_SIZE")
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result || ""))
@@ -216,44 +214,15 @@ async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; byte
   return { dataUrl, bytes: blob.size, mime: blob.type }
 }
 
-async function pollTask(
-  api: ApiFn,
-  path: string,
-  intervalMs: number,
-  initial: PollResponse | null,
-  isMounted: () => boolean,
-  onPhase: (status: string) => void
-): Promise<PollResponse | null> {
-  const deadline = Date.now() + 15 * 60 * 1000
-  let failures = 0
-  let current = initial
-
-  while (Date.now() < deadline) {
-    if (!isMounted()) return null
-    if (current) {
-      if (current.status === "completed" || current.status === "succeeded") return current
-      if (current.status === "failed") throw new Error(current.error || "Failed")
-      onPhase(current.status || "processing")
-    }
-    await new Promise((res) => setTimeout(res, intervalMs))
-    if (!isMounted()) return null
-    try {
-      current = await api<PollResponse>(path)
-      failures = 0
-    } catch (err) {
-      if (++failures >= 6) throw err
-      current = null
-    }
-  }
-  throw new Error("Timeout")
-}
-
 export function PlaygroundTab({
   api,
   lang,
   media,
   accounts,
   serverMaxConcurrency,
+  serverQueueTimeout,
+  serverVideoTimeout,
+  serverImageTimeout,
   tr,
   onMediaCreated,
   onRefreshMedia,
@@ -396,10 +365,16 @@ export function PlaygroundTab({
   const langRef = useRef(lang)
   const onMediaCreatedRef = useRef(onMediaCreated)
   const effectiveParallelRef = useRef(parallelLimit)
+  const serverTimeoutsRef = useRef({ queue: 3600, video: 600, image: 240 })
 
   selectedJobIdRef.current = selectedJobId
   langRef.current = lang
   onMediaCreatedRef.current = onMediaCreated
+  serverTimeoutsRef.current = {
+    queue: typeof serverQueueTimeout === "number" && serverQueueTimeout >= 0 ? serverQueueTimeout : 3600,
+    video: typeof serverVideoTimeout === "number" && serverVideoTimeout > 0 ? serverVideoTimeout : 600,
+    image: typeof serverImageTimeout === "number" && serverImageTimeout > 0 ? serverImageTimeout : 240,
+  }
 
   const effectiveParallel = useMemo(() => {
     if (typeof serverMaxConcurrency === "number" && serverMaxConcurrency > 0) {
@@ -416,6 +391,8 @@ export function PlaygroundTab({
         if (
           a.enabled &&
           a.ok !== false &&
+          a.essential_ok !== false &&
+          (a.cookie_count ?? 1) > 0 &&
           a.video_enabled !== false &&
           (a.video_cooldown_left || 0) <= 0
         ) {
@@ -425,10 +402,20 @@ export function PlaygroundTab({
       return count
     }
     for (const a of accounts) {
-      if (a.enabled && a.ok !== false) count += 1
+      if (a.enabled && a.ok !== false && a.essential_ok !== false && (a.cookie_count ?? 1) > 0) {
+        count += 1
+      }
     }
     return count
   }, [accounts, mode])
+
+  const accountLabels = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const a of accounts) {
+      if (a.id) map.set(a.id, a.label || a.id)
+    }
+    return map
+  }, [accounts])
 
   const promptItems = useMemo(() => {
     if (!batchLines) {
@@ -522,6 +509,10 @@ export function PlaygroundTab({
       setPrompt(defVid)
     }
     if (next === "image" && ratio === "21:9") setRatio("16:9")
+    if (next === "image" && timeoutSec.trim()) {
+      const n = Number(timeoutSec)
+      if (Number.isFinite(n) && n > 600) setTimeoutSec("600")
+    }
   }
 
   const readFiles = (files: FileList | null) => {
@@ -589,7 +580,7 @@ export function PlaygroundTab({
   const handleAddRemoteUrl = () => {
     const clean = urlInput.trim()
     if (!clean) return
-    if (!/^https?:\/\/\S+/i.test(clean)) {
+    if (!/^https?:\/\/\S+$/i.test(clean)) {
       toast.error(tr("studio_url_invalid"))
       return
     }
@@ -642,11 +633,15 @@ export function PlaygroundTab({
         },
       ])
       setMode(targetMode)
-      if (targetMode === "video" && nextVideoMode) {
-        setVideoMode(nextVideoMode)
+      if (targetMode === "video") {
+        setVideoMode(nextVideoMode ?? "auto")
       }
       if (targetMode === "image" && ratio === "21:9") {
         setRatio("16:9")
+      }
+      if (targetMode === "image" && timeoutSec.trim()) {
+        const n = Number(timeoutSec)
+        if (Number.isFinite(n) && n > 600) setTimeoutSec("600")
       }
       if (refKind === "video" && targetMode === "video") {
         setPrompt((prev) => (prev.includes("@Video1") ? prev : `@Video1 ${prev.trim()}`.trim()))
@@ -667,7 +662,8 @@ export function PlaygroundTab({
       }
       window.scrollTo({ top: 0, behavior: "smooth" })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error")
+      const msg = err instanceof Error ? err.message : "Error"
+      toast.error(msg === "STUDIO_REF_SIZE" ? tr("studio_toast_ref_size") : msg)
     }
   }
 
@@ -738,18 +734,28 @@ export function PlaygroundTab({
     const t0 = Date.now()
     const runMode = job.kind
     let taskCreated = false
-    const updatePhase = (ph: string) => {
+    const updateFromPoll = (res: PollResponse) => {
       if (!mountedRef.current) return
+      const ph = res.status || "processing"
       const nextStatus: StudioJobStatus =
         ph === "queued" || ph === "pending" ? "queued" : "processing"
       setJobsSync((prev) =>
         prev.map((j) =>
           j.id === job.id && (j.status === "queued" || j.status === "processing")
-            ? { ...j, status: nextStatus }
+            ? {
+                ...j,
+                status: nextStatus,
+                taskId: res.id || j.taskId,
+                accountId: res.account || j.accountId,
+              }
             : j
         )
       )
     }
+
+    const reqTimeout = typeof payload.timeout === "number" && payload.timeout > 0 ? payload.timeout : null
+    const timeouts = serverTimeoutsRef.current
+    const execTimeoutSec = reqTimeout ?? (runMode === "video" ? timeouts.video : timeouts.image)
 
     try {
       let finalRes: PollResponse | null
@@ -760,14 +766,19 @@ export function PlaygroundTab({
         })
         if (!created.id) throw new Error("Missing image task ID")
         taskCreated = true
-        finalRes = await pollTask(
-          api,
-          `/v1/images/tasks/${encodeURIComponent(created.id)}`,
-          3000,
-          created,
-          () => mountedRef.current,
-          updatePhase
+        setJobsSync((prev) =>
+          prev.map((j) => (j.id === job.id ? { ...j, taskId: created.id } : j))
         )
+        finalRes = await pollTask({
+          api,
+          path: `/v1/images/tasks/${encodeURIComponent(created.id)}`,
+          intervalMs: 3000,
+          initial: created,
+          queueTimeoutSec: timeouts.queue,
+          execTimeoutSec,
+          isMounted: () => mountedRef.current,
+          onUpdate: updateFromPoll,
+        })
       } else {
         const created = await api<{ id?: string }>("/v1/videos", {
           method: "POST",
@@ -775,14 +786,19 @@ export function PlaygroundTab({
         })
         if (!created.id) throw new Error("Missing video task ID")
         taskCreated = true
-        finalRes = await pollTask(
-          api,
-          `/v1/videos/${encodeURIComponent(created.id)}`,
-          4000,
-          null,
-          () => mountedRef.current,
-          updatePhase
+        setJobsSync((prev) =>
+          prev.map((j) => (j.id === job.id ? { ...j, taskId: created.id } : j))
         )
+        finalRes = await pollTask({
+          api,
+          path: `/v1/videos/${encodeURIComponent(created.id)}`,
+          intervalMs: 4000,
+          initial: null,
+          queueTimeoutSec: timeouts.queue,
+          execTimeoutSec,
+          isMounted: () => mountedRef.current,
+          onUpdate: updateFromPoll,
+        })
       }
 
       if (!finalRes || !mountedRef.current) return
@@ -791,7 +807,8 @@ export function PlaygroundTab({
       const resolvedUrl =
         runMode === "image"
           ? imgItem?.url || (imgItem?.b64_json ? b64ToImageDataUrl(imgItem.b64_json) : finalRes.url)
-          : vidItem?.url || finalRes.url
+          : vidItem?.url || finalRes.video?.url || finalRes.url
+      if (!resolvedUrl) throw new Error("STUDIO_MISSING_MEDIA_URL")
       const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
       const bytes = runMode === "image" ? imgItem?.bytes : vidItem?.bytes
       const summarizedRaw = summarizeJsonValue(finalRes)
@@ -802,6 +819,8 @@ export function PlaygroundTab({
             ? {
                 ...j,
                 status: "completed",
+                taskId: finalRes.id || j.taskId,
+                accountId: finalRes.account || j.accountId,
                 url: resolvedUrl,
                 bytes,
                 elapsedSec,
@@ -835,7 +854,12 @@ export function PlaygroundTab({
         return
       }
       const rawMsg = err instanceof Error ? err.message : "Error"
-      const msg = translateServerMessage(rawMsg, langRef.current) || rawMsg
+      const msg =
+        rawMsg === "STUDIO_POLL_TIMEOUT"
+          ? translate(langRef.current, "studio_poll_timeout")
+          : rawMsg === "STUDIO_MISSING_MEDIA_URL"
+            ? translate(langRef.current, "studio_missing_media_url")
+            : translateServerMessage(rawMsg, langRef.current) || rawMsg
       const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
       setJobsSync((prev) =>
         prev.map((j) =>
@@ -876,8 +900,9 @@ export function PlaygroundTab({
     const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
     const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
 
+    const maxTimeout = runMode === "video" ? 1800 : 600
     const parsedTimeout = timeoutSec.trim()
-      ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
+      ? Math.max(10, Math.min(maxTimeout, Math.round(Number(timeoutSec))))
       : null
     const cleanExtra = extraText.trim()
     const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
@@ -901,7 +926,7 @@ export function PlaygroundTab({
           duration: parsedDur,
           size: ratio,
         }
-        if (videoMode !== "auto") requestBody.video_mode = videoMode
+        if (videoMode !== "auto" && videosPayload.length > 0) requestBody.video_mode = videoMode
         if (resolution !== "auto") requestBody.resolution = resolution
       }
       if (imagesPayload.length) requestBody.images = imagesPayload
@@ -1005,6 +1030,7 @@ export function PlaygroundTab({
       return {
         kind: selectedJob.kind,
         ok: true,
+        taskId: selectedJob.taskId,
         url: selectedJob.url,
         elapsedSec: selectedJob.elapsedSec,
         bytes: selectedJob.bytes,
@@ -1017,6 +1043,7 @@ export function PlaygroundTab({
       return {
         kind: selectedJob.kind,
         ok: false,
+        taskId: selectedJob.taskId,
         error: selectedJob.error,
         elapsedSec: selectedJob.elapsedSec,
         request: selectedJob.request,
@@ -1038,10 +1065,13 @@ export function PlaygroundTab({
   const ratios = mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
   const recentItems = media.slice(0, 8)
   const durationNum = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+  const maxTimeoutSec = mode === "video" ? 1800 : 600
+  const activeAccountId = !previewStage ? selectedJob?.accountId : undefined
+  const activeAccountLabel = activeAccountId ? accountLabels.get(activeAccountId) || activeAccountId : ""
 
   return (
     <div className="space-y-4" data-testid="studio-workspace">
-      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-[400px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[400px_minmax(0,1fr)]">
         {/* Left Studio Control Deck */}
         <Card className="flex flex-col">
           <CardContent className="flex-1">
@@ -1094,7 +1124,7 @@ export function PlaygroundTab({
                       handleGenerate()
                     }
                   }}
-                  className="resize-none text-xs leading-relaxed"
+                  className="max-h-56 overflow-y-auto resize-none text-xs leading-relaxed"
                 />
                 {batchLines && (
                   <div className="flex items-center justify-between text-[11px] text-muted-foreground">
@@ -1166,6 +1196,7 @@ export function PlaygroundTab({
                         max={30}
                         value={duration}
                         onChange={(e) => setDuration(e.target.value)}
+                        onBlur={() => setDuration(String(durationNum))}
                         className="h-8 px-2 text-center font-mono text-xs tabular-nums"
                       />
                     </div>
@@ -1476,10 +1507,20 @@ export function PlaygroundTab({
                         id="studio-timeout"
                         type="number"
                         min={10}
-                        max={600}
+                        max={maxTimeoutSec}
                         value={timeoutSec}
                         onChange={(e) => setTimeoutSec(e.target.value)}
-                        placeholder={tr("studio_timeout_placeholder")}
+                        onBlur={() => {
+                          const raw = timeoutSec.trim()
+                          if (!raw) return
+                          const n = Number(raw)
+                          if (Number.isFinite(n)) {
+                            setTimeoutSec(String(Math.max(10, Math.min(maxTimeoutSec, Math.round(n)))))
+                          } else {
+                            setTimeoutSec("")
+                          }
+                        }}
+                        placeholder={tr("studio_timeout_placeholder", { max: maxTimeoutSec })}
                         className="h-8 text-xs font-mono bg-background"
                       />
                     </div>
@@ -1524,6 +1565,14 @@ export function PlaygroundTab({
                         {tr("studio_parallel_capped", { cap: serverMaxConcurrency })}
                       </span>
                     )}
+                  {readyAccounts > 0 && effectiveParallel > readyAccounts && (
+                    <span
+                      data-testid="studio-account-queue-note"
+                      className="text-[10px] text-amber-600 dark:text-amber-400"
+                    >
+                      {tr("studio_parallel_acc_note")}
+                    </span>
+                  )}
                   <Input
                     id="studio-parallel"
                     data-testid="studio-parallel-input"
@@ -1608,6 +1657,11 @@ export function PlaygroundTab({
               {stage?.ok && stage.elapsedSec && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}`}
+                </span>
+              )}
+              {activeAccountLabel && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {activeAccountLabel}
                 </span>
               )}
             </div>
@@ -1757,8 +1811,10 @@ export function PlaygroundTab({
                           }}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
                         >
-                          {isRunning ? (
+                          {job.status === "processing" ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-500" />
+                          ) : job.status === "queued" ? (
+                            <Clock className="size-3.5 shrink-0 text-amber-500" />
                           ) : isWaiting ? (
                             <Clock className="size-3.5 shrink-0 text-muted-foreground" />
                           ) : job.status === "completed" ? (
@@ -1776,7 +1832,9 @@ export function PlaygroundTab({
                           </span>
                           <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
                             {liveSec !== null
-                              ? `${liveSec}s`
+                              ? job.status === "queued"
+                                ? `${tr("studio_job_queued_short")} ${liveSec}s`
+                                : `${liveSec}s`
                               : isWaiting
                                 ? tr("studio_job_waiting_short")
                                 : job.elapsedSec
@@ -1817,6 +1875,7 @@ export function PlaygroundTab({
               ) : stage?.ok && stage.url ? (
                 stage.kind === "video" ? (
                   <video
+                    key={stage.url}
                     src={stage.url}
                     controls
                     playsInline
@@ -1824,6 +1883,7 @@ export function PlaygroundTab({
                   />
                 ) : (
                   <img
+                    key={stage.url}
                     src={stage.url}
                     alt={stage.prompt || ""}
                     className="max-h-[460px] max-w-full rounded-lg border bg-black/30 object-contain shadow-md"
@@ -1844,7 +1904,8 @@ export function PlaygroundTab({
                             formatPlaygroundErrorReport(
                               stage.kind,
                               stage.prompt || "",
-                              stage.error || ""
+                              stage.error || "",
+                              stage.taskId
                             )
                           )
                           toast.success(tr("toast_error_copied"))

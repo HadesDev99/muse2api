@@ -33,9 +33,15 @@ export function formatProxyErrorReport(proxy: ProxyPoolEntry, translatedError: s
   return sanitizeDiagnosticText(lines.join("\n"))
 }
 
-export function formatPlaygroundErrorReport(kind: string, prompt: string, error: string): string {
+export function formatPlaygroundErrorReport(
+  kind: string,
+  prompt: string,
+  error: string,
+  taskId?: string
+): string {
   const lines = [
     `Playground Mode: ${kind}`,
+    taskId ? `Task: ${taskId}` : "",
     prompt ? `Prompt: ${prompt.slice(0, 160)}` : "",
     `Error: ${error}`,
   ].filter(Boolean)

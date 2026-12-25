@@ -51,6 +51,16 @@ import { usePersistedState } from "@/lib/storage"
 import type { Account, Lang, PoolStats } from "@/lib/types"
 import { copyToClipboard, fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
 
+function accountVideo7dSec(a: Account): number {
+  if (typeof a.video_7d_sec === "number") return Math.max(0, a.video_7d_sec)
+  return Math.max(0, (a.video_7d_count ?? 0) * 5)
+}
+
+function accountVideo24hSec(a: Account): number {
+  if (typeof a.video_24h_sec === "number") return Math.max(0, a.video_24h_sec)
+  return Math.max(0, (a.video_24h_count ?? 0) * 5)
+}
+
 function formatAccountNoteReport(
   a: Account,
   noteText: string,
@@ -58,10 +68,10 @@ function formatAccountNoteReport(
 ): string {
   const netLabel = a.proxy?.server ? a.proxy.server.replace(/\/\/[^/@]+@/, "//***@") : tr("proxy_default")
   const quotaPct = a.quota?.found && a.quota.weekly_used_pct != null ? `, Quota: ${a.quota.weekly_used_pct}%` : ""
-  const v24 =
-    a.video_24h_count != null || a.video_7d_count != null
-      ? `, Video 24h: ${a.video_24h_count ?? 0}${a.video_7d_count != null ? ` / 7d: ${a.video_7d_count}` : ""}`
-      : ""
+  const hasVid = a.video_7d_sec != null || a.video_7d_count != null || a.video_24h_count != null
+  const v24 = hasVid
+    ? `, Video 7d: ${accountVideo7dSec(a)}s (${a.video_7d_count ?? 0}), 24h: ${accountVideo24hSec(a)}s (${a.video_24h_count ?? 0})`
+    : ""
   const rawNote = (a.note || "").trim()
   const lines = [
     `Account: ${a.label} (${a.id})`,
@@ -137,15 +147,16 @@ export function PoolTab({
     (v): v is string =>
       typeof v === "string" && ["default", "video_7d_desc", "video_7d_asc"].includes(v)
   )
-  const [videoWarn7d, setVideoWarn7d] = usePersistedState<number>(
-    "muse2api_pool_video_warn_7d",
-    4,
-    (v): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 100
+  const [videoLimit7dSec, setVideoLimit7dSec] = usePersistedState<number>(
+    "muse2api_pool_video_limit_7d_sec",
+    120,
+    (v): v is number => typeof v === "number" && Number.isInteger(v) && v >= 10 && v <= 3600
   )
-  const [videoWarnInput, setVideoWarnInput] = useState(String(videoWarn7d))
+  const [videoLimitInput, setVideoLimitInput] = useState(String(videoLimit7dSec))
   useEffect(() => {
-    setVideoWarnInput(String(videoWarn7d))
-  }, [videoWarn7d])
+    setVideoLimitInput(String(videoLimit7dSec))
+  }, [videoLimit7dSec])
+  const videoWarn7dSec = Math.max(1, Math.round((videoLimit7dSec * 2) / 3))
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = usePersistedState<number>(
     "muse2api_pool_page_size",
@@ -158,18 +169,47 @@ export function PoolTab({
   const [resetVmBusyId, setResetVmBusyId] = useState<string | null>(null)
 
   const hasFilter = Boolean(search.trim() || statusFilter !== "all" || sortBy !== "default")
+  const nowSec = useMemo(() => Math.floor(Date.now() / 1000), [accounts])
 
-  const nearVideoLimitCount = useMemo(() => {
-    let count = 0
+  const videoCapacity = useMemo(() => {
+    let eligible = 0
+    let cooling = 0
+    let availableSec = 0
+    let recovering24hSec = 0
+    let nearLimitCount = 0
     for (const a of accounts) {
-      if (a.enabled && a.video_enabled !== false && (a.video_7d_count ?? 0) >= videoWarn7d) {
-        count += 1
+      if (!a.enabled || a.video_enabled === false) continue
+      const usedSec = accountVideo7dSec(a)
+      if (usedSec >= videoWarn7dSec) {
+        nearLimitCount += 1
+      }
+      if (a.ok === false || a.essential_ok === false || (a.cookie_count ?? 1) <= 0) continue
+      eligible += 1
+      const coolingLeft = a.video_cooldown_left || 0
+      const rec = Math.min(usedSec, Math.max(0, a.video_recovering_24h_sec ?? 0))
+      const resetsIn24h = Boolean(a.video_cycle_reset_at && a.video_cycle_reset_at <= nowSec + 86400)
+      if (coolingLeft > 0) {
+        cooling += 1
+        const inPostResetBuffer =
+          coolingLeft <= 300 && usedSec === 0 && a.video_cooldown_reason === "7-day video limit reached"
+        if ((resetsIn24h && coolingLeft <= 86400 + 300) || inPostResetBuffer) {
+          recovering24hSec += videoLimit7dSec
+        } else if (coolingLeft <= 86400 && rec > 0) {
+          recovering24hSec += Math.max(0, videoLimit7dSec - (usedSec - rec))
+        }
+      } else {
+        availableSec += Math.max(0, videoLimit7dSec - usedSec)
+        if (rec > 0) {
+          recovering24hSec += Math.min(rec, Math.max(0, videoLimit7dSec - (usedSec - rec)))
+        }
       }
     }
-    return count
-  }, [accounts, videoWarn7d])
+    const maxSec = eligible * videoLimit7dSec
+    const pct = maxSec > 0 ? Math.round((availableSec / maxSec) * 100) : 0
+    return { eligible, cooling, availableSec, maxSec, recovering24hSec, nearLimitCount, pct }
+  }, [accounts, videoLimit7dSec, videoWarn7dSec, nowSec])
 
-  const activeVideoWarn = statusFilter === "near_video_limit" ? videoWarn7d : 0
+  const activeVideoWarnSec = statusFilter === "near_video_limit" ? videoWarn7dSec : 0
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -179,7 +219,7 @@ export function PoolTab({
       if (statusFilter === "cooldown" && !(a.enabled && (a.video_cooldown_left || 0) > 0)) return false
       if (
         statusFilter === "near_video_limit" &&
-        !(a.enabled && a.video_enabled !== false && (a.video_7d_count ?? 0) >= activeVideoWarn)
+        !(a.enabled && a.video_enabled !== false && accountVideo7dSec(a) >= activeVideoWarnSec)
       ) {
         return false
       }
@@ -194,24 +234,25 @@ export function PoolTab({
     if (sortBy === "video_7d_desc") {
       list.sort(
         (a, b) =>
-          (b.video_7d_count ?? 0) - (a.video_7d_count ?? 0) ||
-          (b.video_24h_count ?? 0) - (a.video_24h_count ?? 0)
+          accountVideo7dSec(b) - accountVideo7dSec(a) ||
+          accountVideo24hSec(b) - accountVideo24hSec(a) ||
+          (b.video_7d_count ?? 0) - (a.video_7d_count ?? 0)
       )
     } else if (sortBy === "video_7d_asc") {
       list.sort(
         (a, b) =>
-          (a.video_7d_count ?? 0) - (b.video_7d_count ?? 0) ||
-          (a.video_24h_count ?? 0) - (b.video_24h_count ?? 0)
+          accountVideo7dSec(a) - accountVideo7dSec(b) ||
+          accountVideo24hSec(a) - accountVideo24hSec(b) ||
+          (a.video_7d_count ?? 0) - (b.video_7d_count ?? 0)
       )
     }
     return list
-  }, [accounts, search, statusFilter, sortBy, activeVideoWarn, lang])
+  }, [accounts, search, statusFilter, sortBy, activeVideoWarnSec, lang])
 
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, pages)
   const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
 
-  const nowSec = Math.floor(Date.now() / 1000)
   const expiringAccounts = useMemo(
     () => accounts.filter((a) => a.enabled && a.expires_at && a.expires_at - nowSec < 12 * 3600),
     [accounts, nowSec]
@@ -441,25 +482,41 @@ export function PoolTab({
 
   const renderQuota = (a: Account) => {
     const q = a.quota
-    const vCount = a.video_24h_count
-    const v7Count = a.video_7d_count
-    const isHigh7d = v7Count != null && v7Count >= videoWarn7d + 2
-    const isWarn7d = v7Count != null && v7Count >= videoWarn7d
+    const hasVideoStats = a.video_7d_sec != null || a.video_7d_count != null || a.video_24h_count != null
+    const vCount = a.video_24h_count ?? 0
+    const v7Count = a.video_7d_count ?? 0
+    const v24Sec = accountVideo24hSec(a)
+    const v7Sec = accountVideo7dSec(a)
+    const remSec = Math.max(0, videoLimit7dSec - v7Sec)
+    const rec24Sec = Math.max(0, a.video_recovering_24h_sec ?? 0)
     const vCls =
-      isHigh7d || (vCount != null && vCount >= 30)
+      v7Sec >= videoLimit7dSec || vCount >= 30
         ? "text-red-500 font-medium"
-        : isWarn7d || (vCount != null && vCount >= 20)
+        : v7Sec >= videoWarn7dSec || vCount >= 20
           ? "text-amber-600 dark:text-amber-400 font-medium"
           : "text-muted-foreground"
 
-    const vLine =
-      vCount != null || v7Count != null ? (
-        <div className={`font-mono text-[10px] ${vCls}`}>
-          {v7Count != null
-            ? tr("quota_video_counts", { n: vCount ?? 0, w: v7Count })
-            : tr("quota_video_24h", { n: vCount ?? 0 })}
-        </div>
-      ) : null
+    const vTipLines = [
+      tr("quota_video_tip_7d", { s: v7Sec, limit: videoLimit7dSec, w: v7Count, rem: remSec }),
+      tr("quota_video_tip_24h", { s: v24Sec, n: vCount }),
+    ]
+    if (a.video_cycle_reset_at) {
+      vTipLines.push(tr("quota_reset", { t: fmtTime(a.video_cycle_reset_at) }))
+    }
+    if (rec24Sec > 0) {
+      vTipLines.push(tr("quota_video_tip_recover", { s: rec24Sec }))
+    }
+
+    const vLine = hasVideoStats ? (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className={`font-mono text-[10px] whitespace-nowrap cursor-default ${vCls}`}>
+            {tr("quota_video_sec", { s: v7Sec, limit: videoLimit7dSec, w: v7Count })}
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>{vTipLines.join("\n")}</TooltipContent>
+      </Tooltip>
+    ) : null
 
     if (!q || !q.found) {
       return (
@@ -533,6 +590,110 @@ export function PoolTab({
         <StatCard label={tr("stat_bad")} value={stats.error ?? 0} icon={XCircle} tone="danger" />
         <StatCard label={tr("stat_disabled")} value={stats.disabled ?? 0} icon={PauseCircle} tone="warning" />
         <StatCard label={tr("stat_media")} value={mediaCount} icon={ImageIcon} tone="purple" />
+      </div>
+
+      <div
+        data-testid="pool-video-capacity"
+        className="rounded-xl border bg-card px-4 py-3 shadow-xs space-y-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Video className="size-4 text-muted-foreground shrink-0" />
+            <span className="text-xs font-medium text-foreground">{tr("pool_cap_title")}</span>
+            <InfoHint text={tr("pool_cap_hint", { limit: videoLimit7dSec })} />
+            <span
+              data-testid="pool-capacity-sec"
+              className="font-mono text-sm font-semibold tabular-nums text-foreground"
+            >
+              {`${videoCapacity.availableSec.toLocaleString()}s / ${videoCapacity.maxSec.toLocaleString()}s`}
+            </span>
+            <Badge
+              variant={
+                videoCapacity.maxSec === 0
+                  ? "secondary"
+                  : videoCapacity.pct <= 20
+                    ? "destructive"
+                    : videoCapacity.pct <= 45
+                      ? "warning"
+                      : "success"
+              }
+              className="font-mono text-[10px] tabular-nums"
+            >
+              {`${videoCapacity.pct}%`}
+            </Badge>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+              {videoCapacity.cooling > 0
+                ? tr("pool_cap_accounts_cool", { n: videoCapacity.eligible, c: videoCapacity.cooling })
+                : tr("pool_cap_accounts", { n: videoCapacity.eligible })}
+            </span>
+
+            {videoCapacity.recovering24hSec > 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant="outline"
+                    data-testid="pool-capacity-recovering"
+                    className="font-mono text-[10px] tabular-nums border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 cursor-default"
+                  >
+                    {tr("pool_cap_recover_24h", { s: videoCapacity.recovering24hSec.toLocaleString() })}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>{tr("pool_cap_recover_hint")}</TooltipContent>
+              </Tooltip>
+            )}
+
+            <div className="flex items-center gap-1 rounded-md border bg-background px-2 h-7 text-xs">
+              <span className="text-muted-foreground whitespace-nowrap text-[11px]">
+                {tr("pool_video_limit_label")}
+              </span>
+              <Input
+                type="number"
+                min={10}
+                max={3600}
+                value={videoLimitInput}
+                onChange={(e) => {
+                  const raw = e.target.value
+                  setVideoLimitInput(raw)
+                  const n = Number(raw)
+                  if (Number.isInteger(n) && n >= 10 && n <= 3600) {
+                    setVideoLimit7dSec(n)
+                    setPage(1)
+                  }
+                }}
+                onBlur={() => {
+                  const raw = videoLimitInput.trim()
+                  const parsed = Number(raw)
+                  const n =
+                    raw !== "" && Number.isFinite(parsed)
+                      ? Math.max(10, Math.min(3600, Math.round(parsed)))
+                      : 120
+                  setVideoLimit7dSec(n)
+                  setVideoLimitInput(String(n))
+                }}
+                aria-label={tr("pool_video_limit_label")}
+                data-testid="pool-video-limit-input"
+                className="h-5 w-14 border-0 bg-transparent px-1 text-center font-mono text-xs tabular-nums shadow-none focus-visible:ring-0"
+              />
+              <span className="font-mono text-[11px] text-muted-foreground">s</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              videoCapacity.pct <= 20
+                ? "bg-red-500"
+                : videoCapacity.pct <= 45
+                  ? "bg-amber-500"
+                  : "bg-emerald-500"
+            }`}
+            style={{ width: `${Math.min(100, Math.max(0, videoCapacity.pct))}%` }}
+          />
+        </div>
       </div>
 
       <div className="rounded-xl border bg-card shadow-xs">
@@ -627,40 +788,7 @@ export function PoolTab({
             </SelectContent>
           </Select>
 
-          <div className="flex items-center gap-1.5 rounded-md border bg-background px-2 h-8 text-xs">
-            <span className="text-muted-foreground whitespace-nowrap">{tr("pool_video_warn_label")}</span>
-            <Input
-              type="number"
-              min={1}
-              max={100}
-              value={videoWarnInput}
-              onChange={(e) => {
-                const raw = e.target.value
-                setVideoWarnInput(raw)
-                const n = Number(raw)
-                if (Number.isInteger(n) && n >= 1 && n <= 100) {
-                  setVideoWarn7d(n)
-                  setPage(1)
-                }
-              }}
-              onBlur={() => {
-                const raw = videoWarnInput.trim()
-                const parsed = Number(raw)
-                const n =
-                  raw !== "" && Number.isFinite(parsed)
-                    ? Math.max(1, Math.min(100, Math.round(parsed)))
-                    : 4
-                setVideoWarn7d(n)
-                setVideoWarnInput(String(n))
-              }}
-              aria-label={tr("pool_video_warn_label")}
-              data-testid="pool-video-warn-input"
-              className="h-6 w-12 border-0 bg-transparent px-1 text-center font-mono text-xs tabular-nums shadow-none focus-visible:ring-0"
-            />
-            <InfoHint text={tr("pool_video_warn_hint")} />
-          </div>
-
-          {nearVideoLimitCount > 0 && (
+          {videoCapacity.nearLimitCount > 0 && (
             <Button
               type="button"
               size="xs"
@@ -677,7 +805,7 @@ export function PoolTab({
               }}
             >
               <AlertTriangle className="size-3" />
-              <span>{tr("pool_near_video_pill", { n: nearVideoLimitCount })}</span>
+              <span>{tr("pool_near_video_pill", { n: videoCapacity.nearLimitCount })}</span>
             </Button>
           )}
 
@@ -788,21 +916,26 @@ export function PoolTab({
                         {a.enabled &&
                           a.video_enabled !== false &&
                           (a.video_cooldown_left || 0) <= 0 &&
-                          (a.video_7d_count ?? 0) >= videoWarn7d && (
+                          accountVideo7dSec(a) >= videoWarn7dSec && (
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <Badge
-                                  variant={(a.video_7d_count ?? 0) >= videoWarn7d + 2 ? "destructive" : "warning"}
+                                  variant={accountVideo7dSec(a) >= videoLimit7dSec ? "destructive" : "warning"}
                                   className="cursor-default"
                                   data-testid="badge-video-near-limit"
                                 >
-                                  {tr("status_video_near_limit", { w: a.video_7d_count ?? 0 })}
+                                  {tr("status_video_near_limit", {
+                                    s: accountVideo7dSec(a),
+                                    limit: videoLimit7dSec,
+                                  })}
                                 </Badge>
                               </TooltipTrigger>
                               <TooltipContent>
                                 {tr("status_video_near_limit_tip", {
+                                  s: accountVideo7dSec(a),
+                                  limit: videoLimit7dSec,
                                   w: a.video_7d_count ?? 0,
-                                  limit: videoWarn7d,
+                                  rem: Math.max(0, videoLimit7dSec - accountVideo7dSec(a)),
                                 })}
                               </TooltipContent>
                             </Tooltip>

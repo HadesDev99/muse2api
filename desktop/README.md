@@ -11,20 +11,26 @@ Bên trong gồm `.env` (chứa `MUSE2API_KEY` tự sinh lần đầu), `data/mu
 
 ## Quy trình release chuẩn qua PR
 
+### Quy tắc đánh số phiên bản (SemVer `X.Y.Z`)
+
+- **Số cuối (`patch`, ví dụ `2.0.9` lên `2.0.10`)**: vá lỗi, tối ưu nhỏ hoặc tinh chỉnh giao diện, không đổi cấu trúc dữ liệu hay API. Các bản cùng `X.Y.*` có thể chuyển qua lại an toàn.
+- **Số giữa (`minor`, ví dụ `2.0.9` lên `2.1.0`)**: thêm tính năng, cài đặt, endpoint hoặc trường lưu trữ mới nhưng vẫn đọc được dữ liệu bản cũ (tương thích tiến; hạ ngược có thể bỏ qua hoặc mất cài đặt mới).
+- **Số đầu (`major`, ví dụ `2.x.x` lên `3.0.0`)**: thay đổi phá vỡ tương thích ngược như đổi định dạng DB/lưu trữ, bỏ hoặc đổi API cũ, hay thay kiến trúc lõi. Không hạ bản qua ranh giới số đầu nếu không khôi phục kèm bản sao lưu `data/` tương ứng.
+
 Dùng [tools/release.py](../tools/release.py) để đồng bộ cả 6 file phiên bản (`version.json`, `pyproject.toml`, `web/package.json`, `rust-worker/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml`), build lại `src/muse2api/static/admin.html`, chạy toàn bộ kiểm thử, mở Pull Request vào `main` (chạy CI tự động tại [.github/workflows/ci.yml](../.github/workflows/ci.yml)), rồi sau khi merge PR mới phát hành tag, build bản macOS cục bộ, gọi CI build riêng Windows x64, gộp `latest.json` và tạo GitHub Release:
 
 ```bash
-# 1. Tạo nhánh release và đồng bộ phiên bản mới (6 file version + build admin.html)
-git checkout -b release/v2.0.7
-python3 tools/release.py bump 2.0.7
+# 1. Đồng bộ phiên bản mới theo quy tắc SemVer (patch | minor | major hoặc gõ X.Y.Z trực tiếp) và tạo nhánh release
+python3 tools/release.py bump minor   # ví dụ 2.0.9 -> 2.1.0 (hoặc bump patch / bump major / bump 2.1.0)
+git checkout -b release/v2.1.0
 
 # 2. Thêm ghi chú phát hành vào version.json (highlights, highlights_en, highlights_vi), commit và mở PR
-git add -A && git commit -m "release: v2.0.7 ..."
-python3 tools/release.py pr 2.0.7
+git add -A && git commit -m "release: v2.1.0 ..."
+python3 tools/release.py pr 2.1.0
 
 # 3. Sau khi CI xanh và Merge PR vào main trên GitHub, kéo main về rồi phát hành
 git checkout main && git pull --ff-only origin main
-python3 tools/release.py publish 2.0.7
+python3 tools/release.py publish 2.1.0
 ```
 
 Lệnh `publish` mặc định xác minh `main` khớp `origin/main` và bản `vX.Y.Z` đã được gộp thông qua PR (`release/vX.Y.Z`), không đẩy trực tiếp commit lên `main`. Trong tình huống khẩn cấp mới truyền thêm cờ `--allow-direct`.
@@ -45,13 +51,13 @@ npx --yes @tauri-apps/cli@2 build
 
 File thành phẩm nằm tại:
 - `desktop/src-tauri/target/release/bundle/macos/Muse2API.app`
-- `desktop/src-tauri/target/release/bundle/dmg/Muse2API_2.0.0_aarch64.dmg`
+- `desktop/src-tauri/target/release/bundle/dmg/Muse2API_<version>_aarch64.dmg`
 
 ## Build song song Mac + Windows bằng GitHub Actions
 
 Repo đã có sẵn workflow [.github/workflows/build-desktop.yml](../.github/workflows/build-desktop.yml):
 
-1. Đẩy code lên GitHub rồi chạy thủ công bằng nút **Run workflow** trong tab **Actions**, hoặc đẩy tag phiên bản mới (ví dụ `git tag v2.0.1 && git push origin v2.0.1`).
+1. Đẩy code lên GitHub rồi chạy thủ công bằng nút **Run workflow** trong tab **Actions**, hoặc phát hành qua `python3 tools/release.py publish X.Y.Z` (tự tạo và đẩy tag `vX.Y.Z`).
 2. GitHub Actions tự build song song:
    - macOS Apple Silicon (`.dmg`)
    - Windows x64 (`.exe` NSIS và `.msi`)
@@ -63,7 +69,7 @@ App sử dụng `tauri-plugin-updater` đọc manifest `latest.json` từ GitHub
 
 Để GitHub Actions ký gói cập nhật và tạo `latest.json` tự động mỗi khi đẩy tag `v*`:
 1. Thêm khóa bí mật `~/.config/muse2api/tauri-updater.key` vào GitHub Repository Secrets dưới tên `TAURI_SIGNING_PRIVATE_KEY` (và `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` nếu khóa có mật khẩu).
-2. Khi phát hành bản mới, tăng `version` đồng bộ ở `version.json` và `desktop/src-tauri/tauri.conf.json`, rồi đẩy tag `vX.Y.Z`.
+2. Khi phát hành bản mới, dùng `python3 tools/release.py bump patch|minor|major` để đồng bộ cả 6 tệp phiên bản, mở PR qua `release.py pr`, rồi chạy `release.py publish` sau khi merge.
 3. Người dùng đang mở Muse2API Desktop sẽ nhận thông báo bản mới hoặc bấm **Kiểm tra cập nhật** ở thanh menu / góc trên sidebar để tải, cài và khởi động lại ngay trong app.
 
 ## Lưu ý khi mở app chưa ký chứng chỉ (nội bộ)

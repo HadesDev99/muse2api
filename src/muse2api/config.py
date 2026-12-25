@@ -1,4 +1,4 @@
-"""muse2api 配置。"""
+"""muse2api configuration."""
 from __future__ import annotations
 
 import os
@@ -21,7 +21,7 @@ _DEFAULT_BASE_DIR = _detect_default_base_dir()
 
 
 def _load_dotenv():
-    """自动加载项目根目录下的 .env 文件（不覆盖已存在的系统环境变量）。"""
+    """Auto-load `.env` from the project root without overriding existing environment variables."""
     base = os.environ.get("MUSE2API_HOME") or _DEFAULT_BASE_DIR
     env_path = os.path.join(base, ".env")
     if not os.path.isfile(env_path):
@@ -49,7 +49,7 @@ def _env(key: str, default: str) -> str:
 
 
 def _detect_chromium() -> str:
-    """优先使用 MUSE2API_CHROMIUM；若未设置或路径不存在，则自动探测系统已安装的 Chromium/Chrome。"""
+    """Prefer MUSE2API_CHROMIUM; fall back to auto-detecting an installed Chromium/Chrome binary."""
     configured = os.environ.get("MUSE2API_CHROMIUM", "").strip()
     if configured and (os.path.isfile(configured) or shutil.which(configured)):
         return configured
@@ -83,7 +83,7 @@ class Config:
     host: str = field(default_factory=lambda: _env("MUSE2API_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: int(_env("MUSE2API_PORT", "18610")))
 
-    # 浏览器
+    # Browser
     chromium: str = field(default_factory=_detect_chromium)
     cdp_port: int = field(default_factory=lambda: int(_env("MUSE2API_CDP_PORT", "19210")))
     home_dir: str = field(default_factory=lambda: _env("MUSE2API_HOME_DIR", os.path.expanduser("~")))
@@ -91,35 +91,35 @@ class Config:
     site_url: str = field(default_factory=lambda: _env("MUSE2API_SITE", "https://muse.ai/"))
     login_wait: int = field(default_factory=lambda: int(_env("MUSE2API_LOGIN_WAIT", "60")))
 
-    # 浏览器 profile 根目录。
-    # 踩过的坑：snap 版 chromium 受 AppArmor 约束，只能读写 $HOME 下的路径。
-    # 传 --user-data-dir=/opt/... 或 /tmp/... 不会报错，但会被静默忽略，
-    # 浏览器回落到 ~/snap/chromium/common/chromium。
-    # 所以必须落在 $HOME 下（不要用点开头的隐藏目录，snap 的 home 接口排除隐藏文件）。
+    # Browser profile root directory.
+    # Caveat: snap Chromium is confined by AppArmor to paths under $HOME.
+    # Passing --user-data-dir=/opt/... or /tmp/... is silently ignored and falls back
+    # to ~/snap/chromium/common/chromium.
+    # Keep it directly under $HOME without a leading dot (snap's home plug skips dotfiles).
     profile_root: str = field(
         default_factory=lambda: _env("MUSE2API_PROFILE_ROOT",
                                      os.path.join(os.path.expanduser("~"),
                                                   "muse2api-profiles")))
 
-    # 鉴权
+    # Auth
     api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", ""))
     admin_password: str = field(default_factory=lambda: _env("MUSE2API_ADMIN_PASSWORD", ""))
 
-    # 对外地址（管理页面显示「接入地址」用；留空则页面用当前域名兜底）
+    # Public base URL (displayed in Admin UI connection info; empty falls back to current origin)
     public_base: str = field(
         default_factory=lambda: _env("MUSE2API_PUBLIC_BASE", ""))
 
-    # 允许跨域调用导入接口的来源（Cookie 助手脚本从 muse.ai 页面提交时用）
+    # Allowed CORS origins for cookie import requests (used by browser helper scripts on muse.ai)
     cors_origins: str = field(
         default_factory=lambda: _env("MUSE2API_CORS_ORIGINS",
                                      "https://muse.ai,https://www.muse.ai"))
 
-    # 生成
+    # Generation
     image_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_IMAGE_TIMEOUT", "240")))
     video_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_VIDEO_TIMEOUT", "600")))
     chat_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_CHAT_TIMEOUT", "300")))
     max_concurrency: int = field(default_factory=lambda: max(1, int(_env("MUSE2API_CONCURRENCY", "8"))))
-    # 传输通道: auto (优先零 Chromium Noise 协议，异常时回退浏览器), noise (仅 Noise), browser (旧浏览器模式)
+    # Transport: auto (prefer zero-Chromium Noise protocol, fall back to browser), noise (Noise only), browser (legacy browser mode)
     transport: str = field(default_factory=lambda: (_env("MUSE2API_TRANSPORT", "auto").strip().lower() or "auto"))
     max_tasks: int = field(default_factory=lambda: max(50, int(_env("MUSE2API_MAX_TASKS", "500"))))
     rust_worker_port: int = field(default_factory=lambda: int(_env("MUSE2API_RUST_WORKER_PORT", "18619")))
@@ -130,18 +130,18 @@ class Config:
         )
     )
 
-    # 参考图输入默认只允许调用方直接提供数据和公网 URL。
-    # 仅可信单用户部署可显式设为 1 恢复服务器本地文件或私网抓取。
+    # Reference inputs only accept inline data and public URLs by default.
+    # Trusted single-user deployments may explicitly set 1 to allow local files or private network fetches.
     ref_image_local_files: bool = field(
         default_factory=lambda: _env("MUSE2API_REF_IMAGE_LOCAL_FILES", "0").strip() == "1")
     ref_image_private_fetch: bool = field(
         default_factory=lambda: _env("MUSE2API_REF_IMAGE_PRIVATE_FETCH", "0").strip() == "1")
 
-    # 工具调用（function calling）协议适配开关，**默认关闭**。
-    # 实测 muse.ai 的助手会明确拒绝输出"伪工具调用"（原话：「我不会按这种 JSON
-    # 格式输出'伪工具调用'」），强行注入协议反而会污染正常回答。
-    # 所以默认只做「参数兼容」（客户端传 tools 不会 422），不注入、不解析。
-    # 若目标模型行为有变，可设 MUSE2API_TOOL_PROTOCOL=1 打开这层适配再试。
+    # Tool-calling (function calling) protocol adapter switch, off by default.
+    # Observed behavior: muse.ai's assistant refuses fake JSON tool-call formats and forcing
+    # the prompt pollutes normal replies. Default mode only accepts the `tools` parameter
+    # without 422 errors, without prompt injection or parsing.
+    # Set MUSE2API_TOOL_PROTOCOL=1 to opt in if upstream model behavior changes.
     tool_protocol: bool = field(
         default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
 
@@ -170,20 +170,20 @@ class Config:
     rtk_compress_enabled: bool = field(
         default_factory=lambda: _env("MUSE2API_RTK_COMPRESS", "1").strip() != "0")
 
-    # 用量估算（默认关闭）。muse.ai 网页不返回 token 数，所以 usage 默认全是 0。
-    # 设 MUSE2API_ESTIMATE_USAGE=1 后，对话类接口（/v1/chat/completions、/v1/responses、/v1/messages）
-    # 按字符粗估 token：CJK 字符每字算 1，其余每 4 个字符算 1；响应头带
-    # X-Muse2api-Usage: estimated，提醒下游这是估算值，不是上游计量。
+    # Token usage estimation (off by default). muse.ai web does not return token counts, so usage defaults to 0.
+    # When MUSE2API_ESTIMATE_USAGE=1, chat endpoints (/v1/chat/completions, /v1/responses, /v1/messages)
+    # estimate tokens heuristically (1 per CJK char, 1 per 4 other chars) and attach the
+    # `X-Muse2api-Usage: estimated` response header to distinguish estimates from upstream metering.
     estimate_usage: bool = field(
         default_factory=lambda: _env("MUSE2API_ESTIMATE_USAGE", "0").strip() == "1")
 
-    # 保活设置：是否对已禁用的账号执行自动保活，**默认关闭**。
-    # 开启后，被管理员在后台手动禁用的账号仍会由后台守护进程执行自动保活与 VM 唤醒，
-    # 保持会话活性不失效，但依然不会参与正常业务生图、生视频与对话轮转调度。
+    # Keep-alive setting: whether to run automatic keep-alive for disabled accounts (off by default).
+    # When enabled, manually disabled accounts still receive background keep-alive and VM wakeups
+    # to preserve session liveness, while remaining excluded from image/video/chat scheduling.
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
 
-    # 并发与代理池端口范围
+    # Concurrency and proxy pool port range
     wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
     wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18820")))
     wireproxy_bin: str = field(
@@ -195,13 +195,13 @@ class Config:
         default_factory=lambda: _env("MUSE2API_CLOUDFLARED_BIN", "").strip()
     )
 
-    # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
+    # Storage cleanup: temporary download dirs default to 2h TTL; historical media defaults to 0 (keep forever; set days to enable pruning)
     download_temp_ttl: int = field(
         default_factory=lambda: max(600, int(_env("MUSE2API_DOWNLOAD_TEMP_TTL", "7200"))))
     media_retention_days: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
 
-    # 保持代理池与 WireGuard 配置持久化
+    # Persist proxy pool and WireGuard configuration
     db_path: str = field(default_factory=lambda: _env("MUSE2API_DB_PATH", "").strip())
 
     @property
@@ -223,7 +223,7 @@ class Config:
 
     @property
     def profile_dir(self) -> str:
-        """生成用浏览器 profile。"""
+        """Browser profile directory for generation."""
         return os.path.join(self.profile_root, "generate")
 
     @property

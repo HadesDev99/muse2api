@@ -1479,7 +1479,7 @@ class NoiseClient:
                 os.unlink(tmp_path)
                 return None
             if digest in upload_hashes:
-                log.warning("Noise 命中上传参考素材，忽略并继续等待: %s", ws_path)
+                log.warning("Noise matched an uploaded reference asset, ignoring and continuing to wait: %s", ws_path)
                 os.unlink(tmp_path)
                 return None
             mime = cand.get("mime") or dl_hdrs.get("content-type", "").split(";", 1)[0].strip()
@@ -1582,7 +1582,7 @@ class NoiseClient:
             from muse2api.engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
             if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
                 raise
-            log.warning("Rust Noise worker 异常，回退 Python Noise 客户端: %s", rust_exc)
+            log.warning("Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=True)
 
@@ -1725,10 +1725,10 @@ class NoiseClient:
                                         and not self.engine._media_region_blocked(full_txt)
                                         and not self.engine._media_service_busy(full_txt)):
                                     builtin_sent += 1
-                                    log.info("【Noise 视频通道】助手询问通道选项，自动回复改用内置通道")
+                                    log.info("[Noise Video Channel] Assistant asked for channel selection, auto-replying to use built-in channel")
                                     self._send_req("POST", "/chat/stream", json.dumps({
                                         "session_id": session_id,
-                                        "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                                        "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                                     }).encode("utf-8"))
                                     task_done_at = None
                                     last_asst_txt = ""
@@ -1784,7 +1784,7 @@ class NoiseClient:
                         ev = self._recv_frame(timeout=wait_slice)
                     except (TimeoutError, socket.timeout, websocket.WebSocketTimeoutException):
                         if (time.monotonic() - last_event_at) >= 25.0:
-                            log.warning("Noise 订阅静默超时 (25s)，切回历史轮询恢复会话 %s", session_id[:8])
+                            log.warning("Noise subscription silent timeout (25s), falling back to history polling for session %s", session_id[:8])
                             try:
                                 self._send_reset(sub_sid)
                             except Exception:
@@ -1793,7 +1793,7 @@ class NoiseClient:
                             break
                         continue
                     except (websocket.WebSocketException, OSError, RuntimeError) as exc:
-                        log.warning("Noise 订阅流中断 (%s)，切回历史轮询恢复会话 %s", type(exc).__name__, session_id[:8])
+                        log.warning("Noise subscription stream interrupted (%s), falling back to history polling for session %s", type(exc).__name__, session_id[:8])
                         sub_sid = None
                         self.close()
                         if self._sleep_cancelable(1.0, stop_event):
@@ -1849,7 +1849,7 @@ class NoiseClient:
                     reconnects += 1
                     if reconnects > 3 or time.monotonic() >= deadline:
                         raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
-                    log.warning("Noise 轮询中断，第 %d 次重连并恢复会话 %s", reconnects, session_id[:8])
+                    log.warning("Noise polling interrupted, reconnect #%d to recover session %s", reconnects, session_id[:8])
                     self.close()
                     if self._sleep_cancelable(1.5, stop_event):
                         raise MuseGenerationError("Client disconnected, task stopped")
@@ -1921,10 +1921,10 @@ class NoiseClient:
                         and not self.engine._media_region_blocked(cur_txt)
                         and not self.engine._media_service_busy(cur_txt)):
                     builtin_sent += 1
-                    log.info("【Noise 视频通道】助手询问通道选项，自动回复改用内置通道")
+                    log.info("[Noise Video Channel] Assistant asked for channel selection, auto-replying to use built-in channel")
                     self.request("POST", "/chat/stream", {
                         "session_id": session_id,
-                        "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                        "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                     }, timeout=20.0)
                     last_txt, txt_stable = "", 0
                     continue
@@ -2011,7 +2011,7 @@ class NoiseClient:
             from muse2api.engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
             if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
                 raise
-            log.warning("Rust Noise chat worker 异常，回退 Python Noise 客户端: %s", rust_exc)
+            log.warning("Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=True)
 

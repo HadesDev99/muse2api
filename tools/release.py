@@ -2,10 +2,13 @@
 """Standardized PR-first release workflow for Muse2API (version sync, QA gate, release PR, local macOS + CI Windows, GitHub Release).
 
 Usage:
-  python3 tools/release.py bump 2.0.7
-  python3 tools/release.py check --version 2.0.7
-  python3 tools/release.py pr 2.0.7
-  python3 tools/release.py publish 2.0.7
+  python3 tools/release.py bump patch    # Bug fixes / UI polish (X.Y.Z -> X.Y.Z+1)
+  python3 tools/release.py bump minor    # Backward-compatible features (X.Y.Z -> X.Y+1.0)
+  python3 tools/release.py bump major    # Breaking data/API/architecture changes (X.Y.Z -> X+1.0.0)
+  python3 tools/release.py bump 2.1.0    # Or pass an explicit X.Y.Z version
+  python3 tools/release.py check --version 2.1.0
+  python3 tools/release.py pr 2.1.0
+  python3 tools/release.py publish 2.1.0
 """
 from __future__ import annotations
 
@@ -158,9 +161,27 @@ def check_version_highlights(version: str, root: Path = ROOT) -> None:
                 raise SystemExit(f"version.json {key} must not contain Chinese characters")
 
 
-def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -> None:
-    if not SEMVER_RE.match(version):
-        raise SystemExit(f"Invalid version '{version}', expected X.Y.Z (for example 2.0.3)")
+def resolve_bump_target(spec: str, root: Path = ROOT) -> str:
+    """Resolve 'patch' | 'minor' | 'major' or an explicit X.Y.Z version string."""
+    raw = spec.strip().lower()
+    if raw in ("patch", "minor", "major"):
+        current = check_versions(root=root)
+        major, minor, patch = (int(part) for part in current.split("."))
+        if raw == "patch":
+            return f"{major}.{minor}.{patch + 1}"
+        if raw == "minor":
+            return f"{major}.{minor + 1}.0"
+        return f"{major + 1}.0.0"
+    clean = spec.strip().lstrip("vV")
+    if not SEMVER_RE.match(clean):
+        raise SystemExit(
+            f"Invalid version '{spec}', expected patch, minor, major, or X.Y.Z (for example 2.1.0)"
+        )
+    return clean
+
+
+def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -> str:
+    version = resolve_bump_target(version, root=root)
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
@@ -206,6 +227,7 @@ def bump_versions(version: str, root: Path = ROOT, rebuild_admin: bool = True) -
             f"[release] Reminder: add {version} entries to version.json (highlights, highlights_en, highlights_vi) before publishing.",
             flush=True,
         )
+    return version
 
 
 def ensure_build_python() -> Path:
@@ -256,6 +278,7 @@ def run_checks(
     run([sys.executable, "tools/build_admin.py", "--check"])
     run(["node", "tests/test_vi_localization.mjs"])
     run(["node", "tests/test_admin_api_error_messages.mjs"])
+    run(["node", "tests/test_studio_poll.mjs"])
     run(["cargo", "test"], cwd=ROOT / "rust-worker")
 
     py_bin = Path(sys.executable) if use_current_python else ensure_build_python()
@@ -641,7 +664,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_bump = sub.add_parser("bump", help="Sync all 6 version files and rebuild admin.html")
-    p_bump.add_argument("version", help="Target semver version (for example 2.0.3)")
+    p_bump.add_argument("version", help="Bump kind (patch, minor, major) or explicit semver X.Y.Z (for example 2.1.0)")
     p_bump.add_argument("--no-admin", action="store_true", help="Skip rebuilding admin.html")
 
     p_check = sub.add_parser("check", help="Run version sync checks, localization checks, and test suites")
@@ -667,7 +690,7 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "bump":
-        bump_versions(args.version.lstrip("v"), rebuild_admin=not args.no_admin)
+        bump_versions(args.version, rebuild_admin=not args.no_admin)
     elif args.cmd == "check":
         run_checks(
             args.version.lstrip("v") if args.version else None,

@@ -16,7 +16,10 @@ parser.add_argument("--probe-only", action="store_true")
 args = parser.parse_args()
 
 html = Path(args.html).read_bytes()
-VERSION = json.loads((ROOT / "version.json").read_text())["version"]
+VERSION_DATA = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
+VERSION = VERSION_DATA["version"]
+PREV_VERSION_MATCH = re.match(r"^v?(\d+(?:\.\d+)+)", (VERSION_DATA.get("highlights_vi") or ["", ""])[1] if len(VERSION_DATA.get("highlights_vi") or []) > 1 else "")
+PREV_VERSION = PREV_VERSION_MATCH.group(1) if PREV_VERSION_MATCH else "1.6.10"
 now = int(time.time())
 accounts = [
     {
@@ -24,8 +27,8 @@ accounts = [
         "label": "Fixture-" + str(i),
         "enabled": True,
         "ok": True,
-        "essential_ok": True,
-        "cookie_count": 12,
+        "essential_ok": i != 7,
+        "cookie_count": 0 if i == 7 else 12,
         "proxy": None,
         "note": "会话有效 \u00b7 自动保活 (VM: RUNNING)" if i % 2 == 0 else "Session valid, auto keep-alive (VM standby)",
         "last_used": now - 43200,
@@ -33,6 +36,11 @@ accounts = [
         "video_enabled": True,
         "video_24h_count": 2 if i == 0 else (3 if i == 1 else (1 if i == 2 else 0)),
         "video_7d_count": 5 if i == 0 else (6 if i == 1 else (2 if i == 2 else 0)),
+        "video_24h_sec": 40 if i == 0 else (60 if i == 1 else (20 if i == 2 else 0)),
+        "video_7d_sec": 100 if i == 0 else (160 if i == 1 else (40 if i == 2 else (120 if i == 6 else 0))),
+        "video_cycle_reset_at": (now + 1800) if i == 6 else None,
+        "video_recovering_24h_sec": 20 if i == 0 else (40 if i == 1 else (120 if i == 6 else 0)),
+        "video_cooldown_left": 1800 if i == 6 else 0,
         "quota": {
             "found": True,
             "plan": "免費計劃" if i % 2 == 0 else "Free plan",
@@ -71,6 +79,8 @@ server_state = {
     "slow_seq": 0,
     "slow_release": False,
     "retry_429_hits": 0,
+    "queue_vid_polls": 0,
+    "seq_vid_release": False,
 }
 feature_errors = []
 
@@ -136,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {
                 "repo_url": "https://github.com/HadesDev99/muse2api",
                 "repo_ref": "main",
-                "local_version": "1.6.10",
+                "local_version": PREV_VERSION,
                 "remote_version": VERSION if known else "",
                 "local_sha": "aaaaaaa",
                 "remote_sha": "bbbbbbb" if known else "",
@@ -144,9 +154,17 @@ class Handler(BaseHTTPRequestHandler):
                 "has_update": known,
                 "check_error": "" if known else "fixture remote unavailable",
                 "managed_deployment": False,
-                "highlights": ["fixture update"],
-                "highlights_en": ["fixture update"],
-                "recent_commits": [],
+                "highlights": list(VERSION_DATA.get("highlights") or ["fixture update"]),
+                "highlights_en": list(VERSION_DATA.get("highlights_en") or ["fixture update"]),
+                "highlights_vi": list(VERSION_DATA.get("highlights_vi") or ["fixture update"]),
+                "recent_commits": [
+                    {
+                        "sha": "85424b8",
+                        "message": "Merge pull request #4 from HadesDev99/release/v2.0.9 release: 7-day video limit filter, parallel Studio queue, and live max_concurrency without restarting",
+                        "date": "2026-12-25T06:50:00Z",
+                        "url": "https://github.com/HadesDev99/muse2api/commit/85424b8",
+                    }
+                ],
             }
             if server_state["mode"] == "managed-commit":
                 data.update(managed_deployment=True, remote_version=data["local_version"])
@@ -169,6 +187,42 @@ class Handler(BaseHTTPRequestHandler):
             kind = "application/json"
         elif path == "/v1/videos/fixture-fail-vid":
             data = {"id": "fixture-fail-vid", "status": "failed", "error": "ProxyError: upstream dropped"}
+            kind = "application/json"
+        elif path == "/v1/videos/fixture-queue-vid":
+            server_state["queue_vid_polls"] += 1
+            if server_state["queue_vid_polls"] == 1:
+                data = {"id": "fixture-queue-vid", "status": "queued", "queue_elapsed": 4.0}
+            else:
+                data = {
+                    "id": "fixture-queue-vid",
+                    "status": "completed",
+                    "account": "fixture00000",
+                    "queue_elapsed": 4.0,
+                    "url": "/v1/media/clip-one.mp4",
+                    "result": {"url": "/v1/media/clip-one.mp4", "bytes": 4000},
+                }
+            kind = "application/json"
+        elif path == "/v1/videos/fixture-missing-404":
+            body_404 = json.dumps({"detail": "Task not found"}).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body_404)))
+            self.end_headers()
+            self.wfile.write(body_404)
+            return
+        elif path.startswith("/v1/videos/seq-vid-"):
+            tid = path.rsplit("/", 1)[-1]
+            if server_state["seq_vid_release"]:
+                clip = "clip-one.mp4" if tid.endswith("1") else "clip-two.mp4"
+                data = {
+                    "id": tid,
+                    "status": "completed",
+                    "account": "fixture00000",
+                    "url": "/v1/media/" + clip,
+                    "result": {"url": "/v1/media/" + clip, "bytes": 4000},
+                }
+            else:
+                data = {"id": tid, "status": "queued", "queue_elapsed": 2.0}
             kind = "application/json"
         elif path.startswith("/v1/images/tasks/slow-img-"):
             tid = path.rsplit("/", 1)[-1]
@@ -235,7 +289,17 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         events.append({"method": "POST", "path": path, "body": body})
         if path == "/v1/videos":
-            data = json.dumps({"id": "fixture-fail-vid", "status": "processing"}).encode()
+            prompt_txt = str(body.get("prompt") or "")
+            if prompt_txt.startswith("QUEUE_OK:"):
+                data = json.dumps({"id": "fixture-queue-vid", "status": "queued"}).encode()
+            elif prompt_txt.startswith("MISSING_404:"):
+                data = json.dumps({"id": "fixture-missing-404", "status": "queued"}).encode()
+            elif prompt_txt.startswith("SEQ_1:"):
+                data = json.dumps({"id": "seq-vid-1", "status": "queued"}).encode()
+            elif prompt_txt.startswith("SEQ_2:"):
+                data = json.dumps({"id": "seq-vid-2", "status": "queued"}).encode()
+            else:
+                data = json.dumps({"id": "fixture-fail-vid", "status": "processing"}).encode()
         elif path == "/v1/images/tasks":
             # 1x1 transparent PNG in base64 to exercise Studio's b64_json image rendering path
             tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
@@ -590,7 +654,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 batch_posts = [e for e in events if e["path"] == "/v1/images/tasks"]
                 check(
                     len(batch_posts) == 3
-                    and [p["body"].get("prompt") for p in batch_posts] == ["Batch scene one", "Batch scene two", "Batch scene three"],
+                    and {p["body"].get("prompt") for p in batch_posts} == {"Batch scene one", "Batch scene two", "Batch scene three"},
                     f"Studio batch parallel dispatch mismatch: {batch_posts}",
                 )
                 page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
@@ -630,6 +694,93 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     and page.js("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"failed\"]').length === 0"),
                     f"Expected 429 retry recovery without failure: hits={server_state['retry_429_hits']}, posts={len(retry_posts)}",
                 )
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+
+                # Verify Studio bug fixes: long prompt scroll cap, >600s video timeout, queued->completed lifecycle, 404 fast-fail, URL guard, and stale video_mode suppression
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-video\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/videos')")
+                # Clear refs while videoMode was previously 'edit'; next video POST must NOT send stale video_mode='edit'
+                page.js("Array.from(document.querySelectorAll('[data-testid=\"studio-workspace\"] button')).find(b => b.textContent?.includes('Xóa hết'))?.click()")
+                wait("!document.querySelector('[data-testid=\"studio-ref-list\"]')")
+                # Reject malformed URL containing trailing spaces
+                page.js("document.querySelector('[data-testid=\"studio-add-url-toggle\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-url-input\"]')")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-url-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, 'https://example.com/bad.png trailing'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-url-add-btn\"]').click()")
+                time.sleep(0.1)
+                check(not page.js("!!document.querySelector('[data-testid=\"studio-ref-list\"]')"), "Malformed URL with trailing spaces should be rejected")
+                page.js("document.querySelector('[data-testid=\"studio-add-url-toggle\"]').click()")
+                # Parallel slots > ready video accounts (6) shows account queue note
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-parallel-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '8'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!!document.querySelector('[data-testid=\"studio-account-queue-note\"]')")
+                # Long 60-line prompt must stay scrollable (<= 240px) and keep stage visible above the fold
+                long_prompt = "QUEUE_OK: " + "\n".join([f"Line {i} of a long review specification" for i in range(60)])
+                page.js(f"(() => {{ const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, {json.dumps(long_prompt)}); el.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()")
+                page.js("(() => { const el = document.querySelector('#studio-timeout'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '1200'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                prompt_h = page.js("document.querySelector('#studio-prompt').clientHeight")
+                stage_top = page.js("document.querySelector('[data-testid=\"studio-stage-canvas\"]').getBoundingClientRect().top")
+                check(prompt_h <= 240, f"Long prompt stretched #studio-prompt too tall: {prompt_h}px")
+                check(stage_top < 420, f"Stage canvas pushed below fold by long prompt: top={stage_top}px")
+                server_state["queue_vid_polls"] = 0
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"queued\"]').length === 1")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"completed\"]').length === 1 && !!document.querySelector('[data-testid=\"studio-stage-canvas\"] video')")
+                q_posts = [e for e in events if e["path"] == "/v1/videos"]
+                check(
+                    len(q_posts) == 1
+                    and q_posts[0]["body"].get("timeout") == 1200
+                    and "video_mode" not in q_posts[0]["body"],
+                    f"Video 1200s timeout or stale video_mode check failed: {q_posts}",
+                )
+                check(
+                    "Fixture-0" in (page.js("document.querySelector('[data-testid=\"studio-workspace\"]').innerText") or ""),
+                    "Completed video stage header should show assigned account label Fixture-0",
+                )
+                # Fast-fail on HTTP 404 poll (1 poll, not 6 retries)
+                network.clear()
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'MISSING_404: vanish'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"failed\"]').length === 1")
+                hits_404 = [n for n in network if n["path"] == "/v1/videos/fixture-missing-404"]
+                check(len(hits_404) == 1, f"HTTP 404 poll should fail immediately in 1 hit, got {len(hits_404)}")
+                # Switching from Video (timeout=1200) to Image must clamp timeout to 600 so native max=600 never blocks submit
+                page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-image\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/images/tasks')")
+                check(page.js("document.querySelector('#studio-timeout').value") == "600", "Switching to Image mode should clamp timeout from 1200 to 600")
+                # Generate an image, click 'Làm Video' on it: must reset prior sticky videoMode='edit' to 'auto' and switch to video with image ref
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'Ref seed image'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"studio-stage-canvas\"] img[src^=\"data:image/png;base64,\"]')")
+                page.js("Array.from(document.querySelectorAll('[data-testid=\"studio-workspace\"] button')).find(b => b.textContent?.trim() === 'Làm Video')?.click()")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/videos') && !!document.querySelector('[data-testid=\"studio-ref-list\"]')")
+                page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]')?.click()")
+                wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
+                # Sequential distinct prompts submitted while first video is still queued (cat -> chicken)
+                server_state["seq_vid_release"] = False
+                events.clear()
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'SEQ_1: cat chasing mouse'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"]').length === 1")
+                page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'SEQ_2: chicken eating grain'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"]').length === 2")
+                server_state["seq_vid_release"] = True
+                wait("document.querySelectorAll('[data-testid=\"studio-job-item\"][data-job-status=\"completed\"]').length === 2")
+                seq_posts = [e for e in events if e["path"] == "/v1/videos"]
+                check(
+                    len(seq_posts) == 2
+                    and [p["body"].get("prompt") for p in seq_posts] == ["SEQ_1: cat chasing mouse", "SEQ_2: chicken eating grain"]
+                    and all("video_mode" not in p["body"] for p in seq_posts),
+                    f"Sequential distinct prompt submission or attachMediaRef video_mode reset failed: {seq_posts}",
+                )
+                # Switching between completed video jobs updates <video src> cleanly
+                vid_src_a = page.js("document.querySelector('[data-testid=\"studio-stage-canvas\"] video')?.getAttribute('src')")
+                page.js("document.querySelectorAll('[data-testid=\"studio-job-item\"]')[1]?.querySelector('button')?.click()")
+                time.sleep(0.1)
+                vid_src_b = page.js("document.querySelector('[data-testid=\"studio-stage-canvas\"] video')?.getAttribute('src')")
+                check(vid_src_a != vid_src_b and bool(vid_src_a) and bool(vid_src_b), f"Switching video jobs should swap video src cleanly: {vid_src_a} vs {vid_src_b}")
                 page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]').click()")
                 wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
 
@@ -742,24 +893,36 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'"), "Collapse state did not persist across reload")
                 check(page.js("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')"), "Tool Call badge state lost after reload")
 
-            # Return to pool and check 7d video near-limit warnings, filter, and responsive viewports
+            # Return to pool and check 7d video capacity (seconds), warnings, filter, and responsive viewports
             page.js("document.querySelector('[data-nav=\"pool\"]').click()")
             wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
             if lang == "vi":
+                # 7 eligible accounts (i=7 missing cookies excluded): max = 7*120 = 840s.
+                # i=0 avail=20s, i=1 over-cap(160s) avail=0s, i=2 avail=80s, i=3..5 avail=360s, i=6 cooling avail=0s => total 460s.
+                # Recovering: i=0 -> +20s, i=1 over-cap(160-40=120 >= 120) -> +0s, i=6 cooling & resets in 30m -> +120s => total +140s!
+                cap_text = (page.js("document.querySelector('[data-testid=\"pool-capacity-sec\"]')?.innerText") or "").replace(".", "").replace(",", "")
+                check("460s / 840s" in cap_text, f"Expected pool capacity 460s / 840s, got {cap_text!r}")
+                rec_text = page.js("document.querySelector('[data-testid=\"pool-capacity-recovering\"]')?.innerText") or ""
+                check("+140s" in rec_text, f"Expected +140s recovering in 24h (i=0 +20s and resetting cooling i=6 +120s), got {rec_text!r}")
                 check(
                     page.js("document.querySelectorAll('[data-testid=\"badge-video-near-limit\"]').length === 2"),
-                    "Expected 2 near-video-limit badges for default 7d threshold 4",
+                    "Expected 2 near-video-limit badges for default 120s cap (i=0 100s, i=1 160s; cooling i=6 shows cooldown badge)",
                 )
                 page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===3")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '180'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===2")
-                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-warn-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '6'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
-                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===1")
                 check(
                     page.js("document.querySelector('[data-testid=\"pool-tbody\"]').innerText.includes('Fixture-1')"),
-                    "Threshold 6 filter should match Fixture-1",
+                    "Cap 180s (warn at 120s) filter should match Fixture-1",
                 )
-                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-warn-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '4'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
-                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===2")
+                # At cap=180s: max=7*180=1260s; avail = (80 + 20 + 140 + 3*180 + 0) = 780s; recovering = 20 + 40 + 180 = 240s.
+                cap_180 = (page.js("document.querySelector('[data-testid=\"pool-capacity-sec\"]')?.innerText") or "").replace(".", "").replace(",", "")
+                check("780s / 1260s" in cap_180, f"Expected updated pool capacity 780s / 1260s, got {cap_180!r}")
+                rec_180 = page.js("document.querySelector('[data-testid=\"pool-capacity-recovering\"]')?.innerText") or ""
+                check("+240s" in rec_180, f"Expected +240s recovering at 180s cap, got {rec_180!r}")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '120'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===3")
                 page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
 
@@ -791,6 +954,56 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             wait("!!document.querySelector('[data-testid=\"invite-dialog\"]') && document.querySelector('[data-testid=\"invite-dialog\"]').innerText.includes('Fixture-0')")
             page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
             wait("!document.querySelector('[data-testid=\"invite-dialog\"]')")
+
+            # Update dialog readability, zero horizontal overflow, badge vs close separation, and collapsible history
+            page.js("document.querySelector('[data-testid=\"update-banner\"] button:nth-of-type(2)').click()")
+            wait("!!document.querySelector('[data-testid=\"update-dialog\"]')")
+            upd_text = page.js("document.querySelector('[data-testid=\"update-dialog\"]').innerText")
+            check("\u00b7" not in upd_text and "\u2014" not in upd_text and "\u2013" not in upd_text, f"{lang}: forbidden dash/middot in UpdateDialog")
+            check(not re.search(r"[\u3400-\u9fff]", upd_text), f"{lang}: CJK leaked into UpdateDialog")
+            for uw in ([1440] if args.probe_only else [1440, 390]):
+                page.send("Emulation.setDeviceMetricsOverride", {"width": uw, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.12)
+                um = page.js(
+                    f"""(() => {{
+                        const dlg = document.querySelector('[data-testid="update-dialog"]');
+                        const badge = dlg.querySelector('[data-testid="repo-badge"]');
+                        const closeBtn = dlg.querySelector('button svg.lucide-x')?.closest('button');
+                        const footer = dlg.querySelector('[data-slot="dialog-footer"]');
+                        const card = dlg.querySelector('[data-testid="release-card-{VERSION}"]');
+                        const dr = dlg.getBoundingClientRect();
+                        const br = badge.getBoundingClientRect();
+                        const cr = closeBtn.getBoundingClientRect();
+                        const fr = footer.getBoundingClientRect();
+                        const overlap = !(br.right <= cr.left - 2 || br.left >= cr.right + 2 || br.bottom <= cr.top - 2 || br.top >= cr.bottom + 2);
+                        return {{
+                            scrollW: dlg.scrollWidth,
+                            clientW: dlg.clientWidth,
+                            badgeRightIn: br.right <= dr.right - 2,
+                            badgeCloseOverlap: overlap,
+                            footerVisible: fr.bottom <= dr.bottom + 2,
+                            cardBullets: card ? card.querySelectorAll('li').length : 0,
+                            earlierOpen: !!dlg.querySelector('[data-testid="earlier-versions-list"]'),
+                        }};
+                    }})()"""
+                )
+                check(um["scrollW"] <= um["clientW"] + 1, f"{lang}@{uw}: UpdateDialog horizontal overflow: {um}")
+                check(um["badgeRightIn"], f"{lang}@{uw}: UpdateDialog badge clipped at right edge: {um}")
+                check(not um["badgeCloseOverlap"], f"{lang}@{uw}: UpdateDialog badge overlaps close button: {um}")
+                check(um["footerVisible"], f"{lang}@{uw}: UpdateDialog footer pushed out of viewport: {um}")
+                check(um["cardBullets"] >= 2, f"{lang}@{uw}: UpdateDialog latest release should split into bullets: {um}")
+                check(not um["earlierOpen"], f"{lang}@{uw}: UpdateDialog earlier versions should start collapsed: {um}")
+            page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+            if lang == "vi" and args.screenshots:
+                args.screenshots.mkdir(parents=True, exist_ok=True)
+                shot = page.send("Page.captureScreenshot", {"format": "png"})
+                data_b64 = (shot.get("result") or shot).get("data", "")
+                if data_b64:
+                    (args.screenshots / "update_dialog_vi.png").write_bytes(base64.b64decode(data_b64))
+            page.js("document.querySelector('[data-testid=\"toggle-earlier-versions\"]')?.click()")
+            wait("!!document.querySelector('[data-testid=\"earlier-versions-list\"]')")
+            page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+            wait("!document.querySelector('[data-testid=\"update-dialog\"]')")
 
         assert not page.js("window.__errors"), page.js("window.__errors")
         assert not feature_errors, feature_errors

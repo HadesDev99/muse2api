@@ -205,8 +205,8 @@ class AnthropicMessagesTests(unittest.TestCase):
         self.assertEqual(res["status"], 200)
         prompt = self.captured_prompts[0]
         self.assertIn("Be concise.", prompt)
-        self.assertIn("【调用工具 weather】", prompt)
-        self.assertIn("【工具结果】", prompt)
+        self.assertIn("[Tool Call weather]", prompt)
+        self.assertIn("[Tool Result]", prompt)
         self.assertIn("Sunny 22C", prompt)
         body = json.loads(res["body"])
         self.assertEqual(body["stop_reason"], "end_turn")

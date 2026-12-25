@@ -701,7 +701,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             builtin_sent += 1;
                             let reply = json!({
                                 "session_id": session_id,
-                                "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                                "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                             })
                             .to_string();
                             let _ = conn.send_req("POST", "/chat/stream", reply.as_bytes()).await;
@@ -1020,7 +1020,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 builtin_sent += 1;
                 let reply = json!({
                     "session_id": session_id,
-                    "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                    "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                 })
                 .to_string();
                 let _ = conn.request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20)).await;

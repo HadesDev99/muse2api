@@ -1,9 +1,9 @@
 ---
 name: muse2api
 description: >-
-  Integrate and call Muse2API (OpenAI and Anthropic compatible API gateway for muse.ai):
+  Integrate and call Muse2API (OpenAI, Anthropic, Gemini, and MCP compatible API gateway for muse.ai):
   streaming chat with reasoning/thinking blocks and multi-turn thread cache (muse-spark),
-  structured JSON output (json_schema), Agent Tool Calling (tool_calls / tool_use),
+  structured JSON output (json_schema), Agent Tool Calling (tool_calls / function_call / tool_use / functionCall),
   2K image generation and editing (muse-image / muse-image-2.0), 4 to 30s AI video generation
   with native audio and @Image1/@Video1/@Audio1 references (muse-video / muse-video-2.0),
   built-in MCP server (POST /mcp), and Admin runtime settings API.
@@ -16,9 +16,9 @@ Use this skill whenever an application, script, or AI coding agent needs to call
 ## 1. Base URL & Authentication
 
 - **Base URL**: `http://127.0.0.1:18610` (OpenAI base: `http://127.0.0.1:18610/v1`, or your Cloudflare Tunnel / custom HTTPS domain).
-- **Auth header** (accepted on all `/v1/*`, `/mcp`, and `/admin/*` endpoints):
+- **Auth header** (accepted on all `/v1/*`, `/v1beta/*`, `/mcp`, and `/admin/*` endpoints):
   - `Authorization: Bearer $MUSE2API_KEY`
-  - or `x-api-key: $MUSE2API_KEY`
+  - or `x-api-key: $MUSE2API_KEY` (and `x-goog-api-key` on Gemini `/v1beta/*`)
 - **Health endpoints** (no auth):
   - `GET /healthz` (process liveness)
   - `GET /readyz` (idle image/video accounts, queued tasks, Rust Noise worker status)
@@ -29,11 +29,11 @@ Common OpenAI and Anthropic model names (`gpt-4o`, `claude-sonnet-4`, `dall-e-3`
 
 | Model ID | Aliases | Endpoints |
 |---|---|---|
-| `muse-spark` | any chat model name | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` |
+| `muse-spark` | any chat model name | `POST /v1/chat/completions`, `POST /v1/responses` (+ `/compact`), `POST /v1/messages` (+ `/count_tokens`), `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` |
 | `muse-image-2.0` | `muse-image`, `muse-image-2` | `POST /v1/images/tasks` (recommended), `POST /v1/images/generations`, `POST /v1/images/edits` |
 | `muse-video-2.0` | `muse-video`, `muse-video-2` | `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` |
 
-## 3. Chat Completions (OpenAI, Anthropic, Responses)
+## 3. Chat Completions (OpenAI, Anthropic, Responses, Gemini)
 
 ### OpenAI Streaming Chat (`POST /v1/chat/completions`)
 
@@ -101,7 +101,7 @@ curl -X POST "http://127.0.0.1:18610/v1/chat/completions" \
 
 ## 4. Tool Calling (Agent / Function Calling)
 
-Supported on `/v1/chat/completions` (`tool_calls`) and `/v1/messages` (`tool_use`), including streaming, `tool_choice` (`auto`, `required`, `none`, named function), `parallel_tool_calls`, and multi-turn `role: "tool"` / `tool_result` exchanges. (Note: `/v1/responses` currently returns text or structured JSON rather than `function_call` items.)
+Supported across `/v1/chat/completions` (`tool_calls`), `/v1/responses` (`function_call` / `function_call_output`, plus `POST /v1/responses/compact`), `/v1/messages` (`tool_use` / `tool_result`, plus `POST /v1/messages/count_tokens`), and Gemini `/v1beta/models` (`functionCall` / `functionResponse`), including streaming, `tool_choice` (`auto`, `required`, `none`, named function), `parallel_tool_calls`, session-bound nonce injection protection, and optional RTK tool-output compression.
 
 Enable Tool Calling in any of three ways:
 1. Toggle **Tool Calling Protocol** live in `/admin` Settings (or `PUT /admin/runtime-settings` with `{"tool_protocol": true}`).
@@ -169,7 +169,7 @@ Sync shortcuts:
 
 ## 6. AI Video Generation (4 to 30s, Native Audio)
 
-- **Duration**: integer `4` to `30` seconds (default `5`).
+- **Duration**: integer `4` to `30` seconds (defaults to `6` when omitted). Video accounts are scheduled by fewest seconds used in each account's Meta weekly reset cycle (`weekly_reset_at`).
 - **Aspect ratios (`size`)**: `16:9`, `9:16`, `1:1`, `21:9`, `4:3`, `3:4`.
 - **Multi-reference tags**: pass `images[]`, `videos[]`, `audios[]`, or `files[]` and cite `@Image1`, `@Image2`, `@Video1`, `@Audio1` in `prompt`. A single image without tags serves as Frame 0 (I2V).
 - **Video edit or extend**: set `"video_mode": "edit"` or `"video_mode": "extend"` together with `"videos": [{"url": "..."}]`.
@@ -245,7 +245,7 @@ while True:
 
 Muse2API ships with a zero-dependency JSON-RPC 2.0 MCP server (also reachable through Cloudflare Tunnel in API-only mode with valid auth).
 
-- **Tools exposed**: `ask_muse`, `muse_generate_image`, `muse_edit_image`, `muse_quota`.
+- **Tools exposed**: `ask_muse`, `muse_generate_image`, `muse_edit_image`, `muse_generate_video`, `muse_quota`.
 - **Streamable HTTP MCP client config**:
 
 ```json
@@ -266,8 +266,8 @@ Muse2API ships with a zero-dependency JSON-RPC 2.0 MCP server (also reachable th
 All `/admin/*` endpoints require `Authorization: Bearer $MUSE2API_KEY` (or an authenticated `/admin` session cookie):
 
 - `GET /admin/status`: pool overview, engine status, active tasks, tunnel status, and `runtime_settings`.
-- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `estimate_usage`, `public_base`, `max_concurrency`, `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
-- `GET/POST /admin/accounts`, `PATCH/DELETE /admin/accounts/{id}`, `POST /admin/accounts/{id}/test`, `POST /admin/accounts/{id}/quota`, `POST /admin/accounts/{id}/reset-vm`.
+- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `rtk_compress_enabled`, `estimate_usage`, `public_base`, `max_concurrency`, `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
+- `GET/POST /admin/accounts` (includes `video_7d_sec`, `video_24h_sec`, `video_cycle_reset_at`, `video_recovering_24h_sec`, `video_enabled`), `PATCH/DELETE /admin/accounts/{id}`, `POST /admin/accounts/{id}/test`, `POST /admin/accounts/{id}/quota`, `POST /admin/accounts/{id}/reset-vm`.
 - `GET/POST /admin/proxies`, `PUT /admin/proxies/settings`, `POST /admin/proxies/auto-assign`, `POST /admin/proxies/test-all`.
 - `GET /admin/tasks`, `POST /admin/tasks/clear`, `GET /admin/media`, `POST /admin/media/delete`.
 - `GET /admin/tunnel`, `POST /admin/tunnel/start`, `POST /admin/tunnel/stop`, `PUT /admin/tunnel/config`.

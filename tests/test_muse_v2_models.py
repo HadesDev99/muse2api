@@ -33,11 +33,11 @@ def main():
             assert app.resolve_model(name) == want, (name, app.resolve_model(name))
         print("PASS: Muse Video 2 / Image 2 model ids and aliases")
 
-        # 2. duration 4–30 s
+        # 2. duration 4 to 30 s
         assert [app.video_seconds(x) for x in (None, 0, 2, 4, 10, 25, 30, 45)] == [6, 6, 4, 4, 10, 25, 30, 30]
-        assert "时长严格为 25 秒" in app.build_video_prompt(V(prompt="x", duration=25, aspect_ratio="9:16"))
-        assert "时长严格为 30 秒" in app.build_video_prompt(V(prompt="x", duration=60))
-        print("PASS: duration clamps to 4–30 seconds")
+        assert "duration strictly 25 seconds" in app.build_video_prompt(V(prompt="x", duration=25, aspect_ratio="9:16"))
+        assert "duration strictly 30 seconds" in app.build_video_prompt(V(prompt="x", duration=60))
+        print("PASS: duration clamps to 4 to 30 seconds")
 
         # 3. six aspect ratios
         cases = {"21:9": "21:9", "16:9": "16:9", "4:3": "4:3", "1:1": "1:1", "3:4": "3:4", "9:16": "9:16",
@@ -59,17 +59,17 @@ def main():
 
         # 4. official @Image1 / @Video1 / @Audio1 tags
         tags = app.build_video_prompt(V(prompt="@Image2 walks into @Image1", images=["a", "b"]), ["image", "image"])
-        assert "[图1] / @Image1 是第 1 个附件（图片）" in tags and "[图2] / @Image2 是第 2 个附件（图片）" in tags
-        assert "各图片的用途以下面的描述为准" in tags
+        assert "@Image1 is attachment 1 (image)" in tags and "@Image2 is attachment 2 (image)" in tags
+        assert "follow the description below for each image's role" in tags
         mixed = app.build_video_prompt(V(prompt="x", images=["a"], videos=["v"], audios=["s"]),
                                        ["image", "video", "audio"])
-        assert "@Video1 是第 2 个附件（视频）" in mixed and "@Audio1 是第 3 个附件（音频）" in mixed
+        assert "@Video1 is attachment 2 (video)" in mixed and "@Audio1 is attachment 3 (audio clip)" in mixed
         print("PASS: @Image/@Video/@Audio tags and legend")
 
         # 5. video_mode
         edit = app.build_video_prompt(V(prompt="make the dress red", videos=["v"], images=["i"], video_mode="edit"),
                                       ["video", "image"])
-        assert "do not continue it" in edit and "这是视频编辑任务" in edit
+        assert "do not continue it" in edit and "Video editing task" in edit
         extend = app.build_video_prompt(V(prompt="she walks away", videos=["v"], video_mode="extend"), ["video"])
         assert "Continue seamlessly from the end of @Video1" in extend
         plain = app.build_video_prompt(V(prompt="x", videos=["v"]), ["video"])
