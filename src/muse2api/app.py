@@ -2827,14 +2827,16 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     try:
         if on_acquired:
             on_acquired()
-        # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
-        # instant failovers onto fresh accounts; global 503 gets BUSY_RETRIES after a pause.
-        attempt_limit, busy_used, quota_used, attempt, first_busy = 2, 0, 0, -1, None
+        # Two attempts for ordinary failures (including 1 retry on video policy false positives);
+        # quota exhaustion gets up to QUOTA_RETRIES instant failovers onto fresh accounts;
+        # global 503 gets BUSY_RETRIES after a pause.
+        attempt_limit, busy_used, quota_used, policy_used, attempt, first_busy = 2, 0, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
             region_hit = _is_region_error(last_exc)
+            policy_retry = (kind == "video" and _is_policy_error(last_exc) and not account_id and policy_used < 1)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
@@ -2843,20 +2845,23 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
                 attempt_limit += 1
+            if policy_retry:
+                policy_used += 1
             if attempt >= attempt_limit:
                 break
             if cancelled():
                 raise MuseCancelledError("Cancelled because parallel attempt finished first")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            # In pool mode, rotate away from a region/IP-blocked account so another clean proxy can succeed.
+            # In pool mode, rotate away from a region/IP-blocked account, and give video policy
+            # rejections one retry on another account to absorb stochastic filter false positives.
             if (
-                (isinstance(last_exc, MuseModelRefusalError) and not (region_hit and not account_id))
+                (isinstance(last_exc, MuseModelRefusalError) and not ((region_hit and not account_id) or policy_retry))
                 or time.monotonic() >= deadline
             ):
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("Generation time limit reached")
-            if quota_hit and deadline - time.monotonic() < 60:
+            if (quota_hit or policy_retry) and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
@@ -2942,6 +2947,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 
 def _is_region_error(exc: Exception | None) -> bool:
     return isinstance(exc, MuseGenerationError) and "region or ip" in str(exc).lower()
+
+
+def _is_policy_error(exc: Exception | None) -> bool:
+    return isinstance(exc, MuseModelRefusalError) and "content policy" in str(exc).lower()
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:

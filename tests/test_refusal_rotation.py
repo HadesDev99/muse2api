@@ -36,4 +36,35 @@ with tempfile.TemporaryDirectory() as home:
         else:
             raise AssertionError("refusal was not propagated")
     assert calls == ["one"], calls
-print("PASS: model refusal is propagated without rotating to another account")
+
+    # In pool mode, video content policy refusal gets 1 retry on a fresh account
+    # to absorb stochastic filter false positives, then stops if the retry also refuses.
+    app.store.add_account({"hatch_sess": "three", "hatch_vml": "three",
+                           "hatch_native_auth_device": "three"}, "three")
+    policy_calls = []
+    def policy_then_ok(cookies, prompt, **kwargs):
+        policy_calls.append(cookies["hatch_sess"])
+        if len(policy_calls) == 1:
+            raise app.MuseModelRefusalError("Prompt rejected by Muse content policy")
+        return {"filename": "ok.mp4", "size": 1, "kind": "video"}
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "generate", side_effect=policy_then_ok), \
+         patch.object(app.engine, "reset_thread"), patch.object(app.engine, "close_current_page"):
+        res, _acc = app._run_generation_locked("video", "video", 180, deadline=app.time.monotonic() + 180)
+    assert res["filename"] == "ok.mp4" and len(policy_calls) == 2 and len(set(policy_calls)) == 2, policy_calls
+
+    always_policy_calls = []
+    def always_policy(cookies, prompt, **kwargs):
+        always_policy_calls.append(cookies["hatch_sess"])
+        raise app.MuseModelRefusalError("Prompt rejected by Muse content policy")
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "generate", side_effect=always_policy), \
+         patch.object(app.engine, "reset_thread"), patch.object(app.engine, "close_current_page"):
+        try:
+            app._run_generation_locked("video", "video", 180, deadline=app.time.monotonic() + 180)
+        except app.MuseModelRefusalError:
+            pass
+        else:
+            raise AssertionError("persistent policy refusal was not propagated")
+    assert len(always_policy_calls) == 2 and len(set(always_policy_calls)) == 2, always_policy_calls
+print("PASS: model refusal is propagated without rotating to another account, and video policy retries once")

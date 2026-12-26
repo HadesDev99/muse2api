@@ -191,7 +191,12 @@ pub fn is_policy_rejected(text: &str) -> bool {
 }
 
 pub fn is_media_status_pending(text: &str) -> bool {
-    if is_quota_exhausted(text) || is_region_blocked(text) || is_service_busy(text) || pending_neg_re().is_match(text) {
+    if is_quota_exhausted(text)
+        || is_region_blocked(text)
+        || is_policy_rejected(text)
+        || is_service_busy(text)
+        || pending_neg_re().is_match(text)
+    {
         return false;
     }
     pending_pos_re().is_match(text)
@@ -212,9 +217,14 @@ pub fn is_service_busy(text: &str) -> bool {
 }
 
 pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
-    if matches!(parse_err_tag(text), Some("REGION" | "POLICY")) {
+    if let Some(tag @ ("REGION" | "POLICY")) = parse_err_tag(text) {
         let clean = clean_text(text, 240);
-        return Some(if clean.is_empty() { text.trim().to_string() } else { clean });
+        // Preserve structured tag so downstream summarize_model_error keeps the exact cause.
+        return Some(if clean.is_empty() {
+            format!("[MUSE_ERR:{tag}]")
+        } else {
+            format!("[MUSE_ERR:{tag}] {clean}")
+        });
     }
     let re = if expect == "video" { refusal_video_re() } else { refusal_image_re() };
     for line in text.lines().rev() {
@@ -277,7 +287,7 @@ fn policy_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)违规|政策|安全策略|不允许|違規|不允許|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности"
+            r"(?i)违规|政策|安全策略|不允许|違規|不允許|(?:(?:视频|图片|图像|媒体)(?:生成)?服务|生成服务|安全策略?|内容审核|风控|安全)(?:拦截|屏蔽|过滤)|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности"
         )
         .unwrap()
     })
@@ -311,7 +321,7 @@ pub fn is_streaming_quota_ready(text: &str) -> bool {
 
 pub fn summarize_model_error(text: &str, kind: &str) -> String {
     let tag = parse_err_tag(text);
-    let clean = clean_text(text, 600);
+    let clean = clean_text(text, 2000);
     if kind == "busy" || tag == Some("BUSY") {
         return "Muse media service overloaded (503)".to_string();
     }
@@ -848,6 +858,23 @@ mod tests {
         let (kind2, msg2) = classify_failure("Chưa có file video để giao.", &user_only_hist, "video");
         assert_eq!(kind2, "generation");
         assert!(msg2.starts_with("Muse returned text only:"));
+
+        // Tagged refusals must survive media_refusal_text -> summarize_model_error even without keyword prose
+        let tagged_policy = "[MUSE_ERR:POLICY] 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。";
+        let refusal_p = media_refusal_text(tagged_policy, "video").expect("tagged policy refusal");
+        assert_eq!(summarize_model_error(&refusal_p, "refusal"), "Prompt rejected by Muse content policy");
+        assert!(!is_media_status_pending(tagged_policy));
+
+        let tagged_region = "[MUSE_ERR:REGION] 视频无法生成。";
+        let refusal_r = media_refusal_text(tagged_region, "video").expect("tagged region refusal");
+        assert_eq!(summarize_model_error(&refusal_r, "refusal"), "Region or IP not supported by Muse");
+
+        // Untagged Chinese service interception and late-offset history signals (>600 chars)
+        let untagged_block = "生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。";
+        assert!(is_policy_rejected(untagged_block));
+        assert_eq!(summarize_model_error(untagged_block, "refusal"), "Prompt rejected by Muse content policy");
+        let long_policy = format!("{} safety filter triggered", "甲".repeat(700));
+        assert_eq!(summarize_model_error(&long_policy, "refusal"), "Prompt rejected by Muse content policy");
     }
 }
 
