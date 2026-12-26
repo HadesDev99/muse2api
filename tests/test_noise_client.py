@@ -346,6 +346,24 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
             nc._raise_classified_failure(self.engine, "Chưa có file video để giao.", hist_user_only, "video")
         self.assertTrue(str(ctx2.exception).startswith("Muse returned text only:"))
 
+        # Tagged refusals must survive _media_refusal_text -> _summarize_model_error even without keyword prose
+        tagged_policy = "[MUSE_ERR:POLICY] 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
+        refusal_p = MuseEngine._media_refusal_text(tagged_policy, "video")
+        self.assertEqual(MuseEngine._summarize_model_error(refusal_p, "refusal"), "Prompt rejected by Muse content policy")
+        self.assertFalse(MuseEngine._media_status_pending(tagged_policy))
+
+        tagged_region = "[MUSE_ERR:REGION] 视频无法生成。"
+        refusal_r = MuseEngine._media_refusal_text(tagged_region, "video")
+        self.assertEqual(MuseEngine._summarize_model_error(refusal_r, "refusal"), "Region or IP not supported by Muse")
+
+        untagged_block = "生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
+        self.assertTrue(MuseEngine._media_policy_rejected(untagged_block))
+        self.assertEqual(MuseEngine._summarize_model_error(untagged_block, "refusal"), "Prompt rejected by Muse content policy")
+        self.assertEqual(
+            MuseEngine._summarize_model_error("甲" * 700 + " safety filter triggered", "refusal"),
+            "Prompt rejected by Muse content policy",
+        )
+
 
 class StorePruneAndWireproxyEnvTests(unittest.TestCase):
     def test_store_prunes_old_finished_tasks_keeps_active_and_writes_compact(self):

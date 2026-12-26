@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.2-brightgreen" alt="Version 2.1.2" />
+  <img src="https://img.shields.io/badge/Version-2.1.3-brightgreen" alt="Version 2.1.3" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -18,7 +18,7 @@ Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối tr�
 
 ---
 
-## Tính năng nổi bật (v2.1.2)
+## Tính năng nổi bật (v2.1.3)
 
 - **Rust Tokio Noise Worker & Đường nóng không Chromium**: Hội thoại SSE, tạo/sửa ảnh và tạo video chạy trực tiếp qua bể kết nối WebSocket Noise giữ ấm, tự khởi động lại khi lỗi, hỗ trợ tải tư liệu tới 150 MiB và chỉ dùng Chromium khi đăng nhập có hướng dẫn, tự động nhập hàng loạt hoặc dự phòng.
 - **Hạn mức & Dung lượng Video theo giây chuẩn chu kỳ tuần (`v2.1.0`)**: Đo trực tiếp thời lượng thật từ phần header file MP4/WebM (không nạp cả file vào RAM), bám đúng mốc `weekly_reset_at` của từng tài khoản từ Meta (tự tịnh tiến khi tắt máy qua ngày reset và tự phát hiện server reset sớm giữa tuần). Bộ điều phối ưu tiên tài khoản tiêu ít giây nhất; tab Pool hiển thị thẻ **Dung lượng video 7 ngày** theo giây khả dụng trên tổng sức chứa, số giây sắp hồi trong 24 giờ tới, cảnh báo sắp chạm trần và ô chỉnh trần mặc định `120s/acc`.

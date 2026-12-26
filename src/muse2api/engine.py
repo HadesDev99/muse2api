@@ -2888,7 +2888,9 @@ class MuseEngine:
         re.I,
     )
     _POLICY_WORD_RE = re.compile(
-        r"违规|政策|安全策略|不允许|違規|不允許|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|"
+        r"违规|政策|安全策略|不允许|違規|不允許|"
+        r"(?:(?:视频|图片|图像|媒体)(?:生成)?服务|生成服务|安全策略?|内容审核|风控|安全)(?:拦截|屏蔽|过滤)|"
+        r"content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|"
         r"vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|"
         r"ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности",
         re.I,
@@ -2933,7 +2935,12 @@ class MuseEngine:
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
-        if cls._media_quota_exhausted(text) or cls._media_region_blocked(text) or cls._media_service_busy(text):
+        if (
+            cls._media_quota_exhausted(text)
+            or cls._media_region_blocked(text)
+            or cls._media_policy_rejected(text)
+            or cls._media_service_busy(text)
+        ):
             return False
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
@@ -3021,8 +3028,11 @@ class MuseEngine:
         """Return only an explicit media refusal line, never an arbitrary page tail."""
         if not text:
             return ""
-        if cls._parse_err_tag(text) in ("REGION", "POLICY"):
-            return cls._clean_model_text(text, limit=240) or text.strip()
+        tag = cls._parse_err_tag(text)
+        if tag in ("REGION", "POLICY"):
+            clean = cls._clean_model_text(text, limit=240)
+            # Preserve structured tag so downstream _summarize_model_error keeps the exact cause.
+            return f"[MUSE_ERR:{tag}] {clean}" if clean else f"[MUSE_ERR:{tag}]"
         patterns = [
             r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}"
             r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
@@ -3046,7 +3056,7 @@ class MuseEngine:
     def _summarize_model_error(cls, text: str, kind: str = "text_only") -> str:
         """Convert raw Muse prose (including Chinese) into concise English for errors/notes."""
         tag = cls._parse_err_tag(text)
-        clean = cls._clean_model_text(text, limit=600)
+        clean = cls._clean_model_text(text, limit=2000)
         if kind == "busy" or tag == "BUSY":
             return "Muse media service overloaded (503)"
         if tag == "QUOTA_7D":
