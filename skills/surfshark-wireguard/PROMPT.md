@@ -10,7 +10,7 @@ Hướng dẫn dùng cho khách:
 Bạn là trợ lý tự động tạo hàng loạt tệp cấu hình WireGuard (.conf) từ tài khoản Surfshark VPN của tôi.
 
 THÔNG SỐ CỦA TÔI:
-- Số lượng tệp .conf cần tạo: [ĐIỀN SỐ LƯỢNG, VÍ DỤ: 50] (tối đa 500 trên 1 tài khoản)
+- Số lượng tệp .conf cần tạo: [ĐIỀN SỐ LƯỢNG, KHUYÊN DÙNG AN TOÀN TỐI ĐA 25 ĐẾN 30 PROXY HOẠT ĐỘNG MỖI TÀI KHOẢN] (giới hạn kỹ thuật 500)
 - Quốc gia mong muốn (để trống = tự chọn vùng quốc tế ổn định US, CA, GB, AU, JP, SG...): [ĐỂ TRỐNG HOẶC ĐIỀN MÃ, VÍ DỤ: US, CA, JP, SG]
 - Thư mục lưu kết quả (để trống = ./surfshark-wg-<số lượng>): [ĐỂ TRỐNG HOẶC ĐIỀN ĐƯỜNG DẪN]
 
@@ -58,6 +58,6 @@ Bước 4: Đăng ký Public Key lên Surfshark (hạn 10 năm)
 
 Bước 5: Kiểm tra và bàn giao
 - Xác nhận đủ số tệp .conf trong thư mục đầu ra, không trùng Endpoint, quyền tệp 0600.
-- Báo cáo gọn: đường dẫn thư mục, thống kê số lượng theo quốc gia, số Key Pair đã đăng ký.
-- Nếu số lượng > 30 tệp, nhắc tôi bật chế độ Keepalive = 0 (ngủ khi rảnh) khi chạy trên WireMux và không bấm Probe All đồng loạt trên hơn 30 cổng cùng lúc để tránh chạm ngưỡng giới hạn bắt tay đồng thời của Surfshark (~36 kết nối giữ liên tục).
+- Báo cáo gọn: đường dẫn thư mục, thống kê số lượng theo quốc gia, số Key Pair đã đăng ký, và hướng dẫn nạp thẳng vào Muse2API (tab Proxy > Thêm proxy > WireGuard .conf; WireMux chỉ là tùy chọn nếu dùng ngoài Muse2API).
+- Nhắc ngưỡng an toàn: chỉ nên chạy hoạt động tối đa 25 đến 30 proxy trên 1 tài khoản Surfshark (trần ngầm ~36 phiên đồng thời); nếu xuất trên 30 tệp thì tắt chờ phần dự phòng (hoặc bật Keepalive = 0 nếu dùng WireMux tùy chọn) và không kiểm tra/probe đồng loạt trên 30 cổng cùng lúc.
 ```

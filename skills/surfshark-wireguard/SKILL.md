@@ -2,11 +2,12 @@
 name: surfshark-wireguard
 description: >-
   Tự động tạo hàng loạt tệp cấu hình WireGuard (.conf) từ tài khoản Surfshark VPN theo số lượng
-  khách yêu cầu (1 đến 500 tệp): lấy danh sách cụm máy chủ Surfshark, mở rộng nhiều IP đầu ra
-  khác dải /24 qua DNS khi số lượng vượt số thành phố, sinh cặp khóa Curve25519 cục bộ (tối đa
-  10 tệp mỗi Key Pair), đăng ký khóa công khai thời hạn 10 năm (manual: true) qua phiên đăng nhập
-  trình duyệt Surfshark và xuất thư mục .conf bảo mật 0600 sẵn sàng kéo thả vào WireMux hoặc
-  WireGuard. Dùng khi người dùng nói "tạo wireguard surfshark", "xuất config surfshark",
+  khách yêu cầu (khuyên dùng an toàn tối đa 25 đến 30 proxy hoạt động mỗi tài khoản, giới hạn kỹ
+  thuật 500 tệp): lấy danh sách cụm máy chủ Surfshark, mở rộng nhiều IP đầu ra khác dải /24 qua
+  DNS khi số lượng vượt số thành phố, sinh cặp khóa Curve25519 cục bộ (tối đa 10 tệp mỗi Key Pair),
+  đăng ký khóa công khai thời hạn 10 năm (manual: true) qua phiên đăng nhập trình duyệt Surfshark
+  và xuất thư mục .conf bảo mật 0600 để nạp thẳng vào tab Proxy tích hợp sẵn của Muse2API (hoặc
+  dùng WireMux tùy chọn). Dùng khi người dùng nói "tạo wireguard surfshark", "xuất config surfshark",
   "export wireguard từ surfshark", "tạo N proxy surfshark", hoặc cần sinh nhiều file .conf
   Surfshark tự động chỉ bằng cách nhập số lượng.
 ---
@@ -39,8 +40,10 @@ Nếu người dùng chỉ dán link `curl` tới `SKILL.md` này vào chat (ch�
 
 ## 1. Nhận thông số từ người dùng (ít hỏi nhất)
 
-- **Bắt buộc**: Số lượng tệp `.conf` cần tạo (`N`, từ `1` đến `500` trên một tài khoản Surfshark). Nếu người dùng chưa nêu số lượng, chỉ hỏi đúng 1 câu ngắn xin số lượng (và quốc gia mong muốn nếu có).
-- **Cổng an toàn tài khoản khi `N > 100`**: Nếu người dùng nhập `N > 100` trên cùng 1 tài khoản (hơn 10 Key Pair trong 1 đợt), cảnh báo ngắn về rủi ro Fair Use (nên giữ mức an toàn 10 đến 100 tệp mỗi tài khoản, cần nhiều hơn thì chia thêm tài khoản) và hỏi xác nhận 1 lần trước khi đăng ký khóa.
+- **Bắt buộc**: Số lượng tệp `.conf` cần tạo (`N`, giới hạn kỹ thuật `1` đến `500` trên 1 tài khoản Surfshark; **khuyên dùng an toàn tối đa `25` đến `30` proxy chạy hoạt động mỗi tài khoản**). Nếu người dùng chưa nêu số lượng, chỉ hỏi đúng 1 câu ngắn xin số lượng (gợi ý 25 đến 30 tệp cho 1 tài khoản, kèm quốc gia mong muốn nếu có).
+- **Cổng an toàn tài khoản khi `N > 30`**:
+  - Nếu `31 <= N <= 100`: nhắc rõ Surfshark có trần ngầm khoảng 36 phiên đồng thời, nên chỉ bật hoạt động tối đa 25 đến 30 cổng cùng lúc (tắt chờ phần dự phòng hoặc bật `keepalive = 0`).
+  - Nếu `N > 100` trên cùng 1 tài khoản: cảnh báo rủi ro Fair Use và hỏi xác nhận 1 lần trước khi đăng ký khóa (khuyên chia đều sang nhiều tài khoản Surfshark, mỗi tài khoản 25 đến 30 cổng).
 - **Tùy chọn (có mặc định thông minh, không hỏi thêm nếu người dùng không nhắc)**:
   - Quốc gia (`--countries`): ví dụ `US,CA,GB,AU,JP,SG`. Nếu bỏ trống, script tự ưu tiên các vùng quốc tế sạch, ổn định trước (`US`, `CA`, `GB`, `AU`, `JP`, `SG`, `DE`, `NL`, `FR`, `CH`...) và đẩy `HK` xuống cuối cùng.
   - Thư mục đầu ra (`--out`): mặc định `./surfshark-wg-<N>`.
@@ -108,7 +111,7 @@ Quy tắc bắt buộc khi đăng ký:
 1. Xác nhận đủ đúng `N` tệp `.conf` trong `<out>` và quyền tệp là `0600` (trên macOS/Linux).
 2. Báo kết quả gọn gồm: đường dẫn thư mục `.conf`, tổng số tệp theo từng quốc gia, số Key Pair đã đăng ký thời hạn 10 năm.
 3. Nhắc rõ cách đưa vào sử dụng và giữ an toàn cho tài khoản Surfshark:
-   - Kéo thả toàn bộ tệp `.conf` trong `<out>` vào **WireMux Desktop / Web UI**, hoặc chạy CLI:
-     `wiremux run --confs <out> --keepalive 0 --web 127.0.0.1:18080`
-   - **Lưu ý quan trọng khi `N > 30`**: Surfshark có ngưỡng giới hạn ngầm khoảng 36 đường hầm bắt tay đồng thời cùng lúc trên 1 tài khoản. Luôn bật **`keepalive = 0`** (ngủ khi rảnh) trong WireMux và **không bấm `Probe All IPs` đồng loạt trên hơn 30 cổng cùng lúc** (dễ bắn hàng chục đến hàng trăm gói bắt tay trong vài giây từ 1 IP).
+   - **Cách chính (nạp thẳng vào Muse2API)**: Mở **Muse2API > tab Proxy > Thêm proxy > WireGuard (`.conf`)** rồi chọn các tệp `.conf` trong `<out>`. Muse2API đã tích hợp sẵn bộ chạy WireGuard bên trong, không cần cài thêm phần mềm nào khác.
+   - **Tùy chọn (Optional, dùng ngoài Muse2API)**: Nếu muốn tách thành proxy HTTP/SOCKS5 cho trình duyệt, tool khác hoặc VPS riêng, kéo thả `<out>` vào **WireMux** (hoặc chạy `wiremux run --confs <out> --keepalive 0 --web 127.0.0.1:18080`).
+   - **Mức an toàn khuyến nghị cho 1 tài khoản Surfshark**: chỉ nên chạy hoạt động **tối đa 25 đến 30 proxy trên 1 tài khoản** (trần ngầm của Surfshark là khoảng 36 phiên bắt tay đồng thời; vượt ngưỡng dễ bị thả gói tin hoặc dính Fair Use). Nếu xuất trên 30 tệp làm dự phòng thì chỉ bật từng nhóm dưới 25 đến 30 cổng (đặt `keepalive = 0` và không kiểm tra/probe đồng loạt trên 30 cổng cùng lúc); cần chạy song song nhiều hơn thì chia đều sang nhiều tài khoản Surfshark.
    - **Tránh tạo/xóa khóa liên tục**: mỗi khóa có hạn 10 năm, nên tạo 1 lần dùng lâu dài; sau khi xuất xong có thể tắt công tắc `Allow remote debugging` trên Chrome cho tới lần xuất tiếp theo.

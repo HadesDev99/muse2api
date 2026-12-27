@@ -477,12 +477,13 @@ def run_generation(args: argparse.Namespace) -> dict:
     safety_warnings: list[str] = []
     if len(items) > 30:
         safety_warnings.append(
-            "Use keepalive=0 (on-demand) in WireMux and avoid running Probe All across >30 tunnels at once "
-            "(Surfshark caps ~36 simultaneous active handshakes per account)."
+            "Recommended safe limit is 25 to 30 active proxies per Surfshark account "
+            "(Surfshark caps ~36 simultaneous handshakes). Keep extras disabled/standby in Muse2API "
+            "(or set keepalive=0 if using optional standalone WireMux) and avoid probing >30 tunnels at once."
         )
     if len(items) > 100:
         safety_warnings.append(
-            "Over 100 configs on a single Surfshark account increases Fair Use risk; consider splitting across multiple accounts."
+            "Over 100 configs on a single Surfshark account increases Fair Use risk; split across multiple Surfshark accounts (25 to 30 active per account)."
         )
 
     return {

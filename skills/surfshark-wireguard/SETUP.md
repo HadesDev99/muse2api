@@ -4,12 +4,12 @@ Bản hướng dẫn gọn cho người mới thiết lập 1 lần duy nhất (
 
 ## 1. Những thứ cần có sẵn trên máy
 
-1. **Tài khoản Surfshark VPN** đang còn hạn sử dụng (mỗi tài khoản tạo được tối đa **50 Key Pair**, tương ứng tối đa **500 tệp `.conf`**).
+1. **Tài khoản Surfshark VPN** đang còn hạn sử dụng (giới hạn kỹ thuật 50 Key Pair = 500 tệp `.conf`, **khuyên dùng an toàn tối đa 25 đến 30 proxy chạy hoạt động mỗi tài khoản**).
 2. **Google Chrome phiên bản 144 trở lên** (vào `chrome://settings/help` để kiểm tra và cập nhật nếu cần).
 3. **Node.js bản 20.19+ hoặc 22 LTS** (để chạy `npx chrome-devtools-mcp@latest`). Kiểm tra bằng lệnh `node -v`.
 4. **Python 3** kèm **OpenSSL** (macOS và Linux có sẵn; trên Windows nên cài Python 3 + Git for Windows hoặc gói Python `cryptography` bằng `pip install cryptography`).
 5. **AI Agent hỗ trợ Skill và MCP**: Google Antigravity, Claude Code, Cursor hoặc Codex.
-6. *(Khuyên dùng để chạy tệp `.conf` thành proxy)* **WireMux** (Desktop app hoặc CLI) để biến toàn bộ tệp `.conf` thành cổng proxy HTTP/SOCKS5.
+6. **Muse2API** (đã có sẵn trình chạy WireGuard tích hợp ngay trong tab **Proxy**, không cần cài thêm WireMux). *(Tùy chọn: chỉ cài **WireMux** riêng nếu bạn muốn dùng proxy cho trình duyệt, tool ngoài Muse2API hoặc triển khai VPS riêng.)*
 
 ## 2. Thiết lập 1 lần duy nhất (khoảng 2 phút)
 
@@ -50,20 +50,20 @@ Sau đó bấm **Reload MCP** (hoặc mở lại ứng dụng AI). Trên Antigra
 
 ## 3. Cách sử dụng hằng ngày
 
-Chỉ cần nhắn cho AI một câu kèm số lượng (và mã quốc gia nếu muốn):
-- `"Tạo 50 wireguard surfshark"`
-- `"Tạo 100 wireguard surfshark quốc gia US, CA, GB, AU, JP, SG"`
+Chỉ cần nhắn cho AI một câu kèm số lượng (khuyên dùng **25 đến 30 tệp** trên 1 tài khoản Surfshark):
+- `"Tạo 25 wireguard surfshark"`
+- `"Tạo 30 wireguard surfshark quốc gia US, CA, GB, AU, JP, SG"`
 - `"Tạo 20 wireguard surfshark lưu vào ./my-confs"`
 
-Lần đầu tiên AI kết nối vào Chrome, trình duyệt sẽ hiện hộp thoại xác nhận quyền: bấm **Allow** là xong. AI sẽ tự kiểm tra hạn mức khóa, tạo cặp khóa cục bộ (`0600`), mở rộng IP khác dải `/24` nếu cần, đăng ký khóa công khai hạn 10 năm (`manual: true`) lên Surfshark và bàn giao thư mục `.conf`.
+Lần đầu tiên AI kết nối vào Chrome, trình duyệt sẽ hiện hộp thoại xác nhận quyền: bấm **Allow** là xong. AI sẽ tự kiểm tra hạn mức khóa, tạo cặp khóa cục bộ (`0600`), mở rộng IP khác dải `/24` nếu cần, đăng ký khóa công khai hạn 10 năm (`manual: true`) lên Surfshark và bàn giao thư mục `.conf`. Xong chỉ cần mở **Muse2API > tab Proxy > Thêm proxy > WireGuard (`.conf`)** để nạp thẳng vào dùng ngay (WireMux chỉ là tùy chọn nếu dùng ngoài Muse2API).
 
-## 4. Lưu ý an toàn cho tài khoản Surfshark và máy cá nhân
+## 4. Khuyến nghị an toàn cho tài khoản Surfshark và máy cá nhân
 
-- **Mức quy mô an toàn trên 1 tài khoản**:
-  - **An toàn cao (khuyên dùng)**: `10` đến `50` tệp `.conf` (1 đến 5 Key Pair), lưu lượng chạy thực tế dưới ~20 cổng cùng lúc.
-  - **Trung bình (cần cẩn thận)**: `50` đến `100` tệp `.conf` (5 đến 10 Key Pair), bắt buộc dùng `keepalive = 0` và chỉ bật/gán từng cụm nhỏ khi dùng.
-  - **Rủi ro cao**: nhồi `150` đến `500` tệp trên duy nhất 1 tài khoản (dễ bị hệ thống chống chia sẻ tài khoản / Fair Use để ý nếu chạy nhiều từ cùng một IP VPS). Nếu cần chạy đồng thời hàng trăm cổng, nên chia đều ra nhiều tài khoản Surfshark.
-- **Bắt buộc bật Keepalive = `0` và tránh `Probe All` đồng loạt khi có trên 30 cổng**: Surfshark có ngưỡng giới hạn ngầm khoảng 36 phiên bắt tay đồng thời trên 1 tài khoản. Luôn chọn **Keepalive = `0`** (ngủ khi rảnh) trong WireMux và **tránh bấm `Probe All IPs` một phát trên cả trăm cổng cùng lúc** (hành động đó bắn đồng loạt hàng trăm gói bắt tay trong vài giây từ 1 IP, rất dễ dính siết nhịp hoặc bị đánh dấu bất thường).
+- **Tối đa bao nhiêu proxy trên 1 tài khoản Surfshark là an toàn?**
+  - **Khuyên dùng an toàn (tối đa 25 đến 30 proxy chạy hoạt động / tài khoản)**: Qua kiểm chứng thực tế, Surfshark có trần ngầm khoảng **36 phiên bắt tay đồng thời** trên 1 tài khoản (cổng thứ 37 trở đi dễ bị thả gói tin). Giữ ở mức **25 đến 30 cổng** vừa đủ khoảng đệm an toàn, vừa giảm rủi ro bị hệ thống chống chia sẻ tài khoản (Fair Use) đánh dấu.
+  - **Xuất dự phòng (30 đến 50 tệp / tài khoản)**: Chỉ nên bật hoạt động cùng lúc tối đa 25 đến 30 cổng, các cổng còn lại để tắt chờ (hoặc đặt `keepalive = 0` nếu dùng WireMux tùy chọn).
+  - **Cần trên 50 đến 100+ proxy chạy song song**: Hãy **chia đều sang nhiều tài khoản Surfshark** (mỗi tài khoản 25 đến 30 cổng) thay vì nhồi hết vào 1 tài khoản duy nhất.
+- **Tránh kiểm tra/probe đồng loạt trên 30 cổng cùng lúc**: Dù dùng trên Muse2API hay WireMux tùy chọn, không nên bấm kiểm tra đồng loạt cả trăm cổng Surfshark trong cùng một giây từ một IP vì sẽ bắn hàng loạt gói bắt tay cùng lúc chạm trần của Surfshark.
 - **Không spam tạo rồi xóa khóa liên tục**: Mỗi Key Pair có hạn 10 năm, nên tính trước số lượng, xuất 1 lần và dùng lâu dài. Skill cũng tự giãn nhịp `0,7` đến `1,2` giây giữa mỗi lệnh đăng ký khóa và dừng ngay nếu gặp `429`/`403`.
 - **Bảo mật khóa riêng và trình duyệt**:
   - Skill không bao giờ hỏi mật khẩu Surfshark, không đọc hay lưu cookie/JWT ra ổ đĩa; khóa riêng (`PrivateKey`) chỉ nằm cục bộ trong `.conf` và `.keys/` (quyền `0600`, không tải lên GitHub hay ổ đĩa dùng chung).
