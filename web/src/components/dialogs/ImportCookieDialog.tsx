@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { AlertTriangle } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
 import { Button } from "@/components/ui/button"
@@ -18,6 +19,7 @@ import type { Lang } from "@/lib/types"
 
 interface ImportCookieDialogProps {
   open: boolean
+  hasProxies?: boolean
   onOpenChange: (open: boolean) => void
   lang: Lang
   api: ApiFn
@@ -27,6 +29,7 @@ interface ImportCookieDialogProps {
 
 export function ImportCookieDialog({
   open,
+  hasProxies = false,
   onOpenChange,
   lang,
   api,
@@ -54,6 +57,7 @@ export function ImportCookieDialog({
         body,
       })
       if (r.warning) toast.warning(translateServerMessage(r.warning, lang))
+      else if (hasProxies) toast.warning(tr("toast_imported_no_proxy", { n: r.count || 1 }))
       else toast.success(tr("toast_imported_count", { n: r.count || 1 }))
       setRaw("")
       setLabel("")
@@ -100,6 +104,16 @@ export function ImportCookieDialog({
                 placeholder={tr("placeholder_label")}
               />
             </div>
+
+            {hasProxies && (
+              <div
+                data-testid="import-cookie-no-proxy-warn"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                <span>{tr("cookie_no_proxy_warn")}</span>
+              </div>
+            )}
           </div>
 
           <DialogFooter className="pt-1">

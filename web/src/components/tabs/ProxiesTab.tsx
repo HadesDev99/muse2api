@@ -130,12 +130,13 @@ export function ProxiesTab({
       })
       onApplied(r)
       await onRefreshPool()
-      toast.success(
-        tr("toast_auto_assign_done", {
-          assigned: r.assigned_count || 0,
-          rem: r.remaining_unassigned || 0,
-        })
-      )
+      const assigned = r.assigned_count || 0
+      const rem = r.remaining_unassigned || 0
+      if (rem > 0) {
+        toast.warning(tr("toast_auto_assign_partial", { assigned, rem }))
+      } else {
+        toast.success(tr("toast_auto_assign_done", { assigned, rem }))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
     } finally {

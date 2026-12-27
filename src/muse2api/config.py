@@ -123,12 +123,7 @@ class Config:
     transport: str = field(default_factory=lambda: (_env("MUSE2API_TRANSPORT", "auto").strip().lower() or "auto"))
     max_tasks: int = field(default_factory=lambda: max(50, int(_env("MUSE2API_MAX_TASKS", "500"))))
     rust_worker_port: int = field(default_factory=lambda: int(_env("MUSE2API_RUST_WORKER_PORT", "18619")))
-    rust_worker_bin: str = field(
-        default_factory=lambda: _env(
-            "MUSE2API_RUST_WORKER_BIN",
-            "muse-noise-worker.exe" if os.name == "nt" else "/usr/local/bin/muse-noise-worker",
-        )
-    )
+    rust_worker_bin: str = field(default_factory=lambda: _env("MUSE2API_RUST_WORKER_BIN", ""))
 
     # Reference inputs only accept inline data and public URLs by default.
     # Trusted single-user deployments may explicitly set 1 to allow local files or private network fetches.

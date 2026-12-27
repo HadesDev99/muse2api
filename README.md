@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.2.0-brightgreen" alt="Version 2.2.0" />
+  <img src="https://img.shields.io/badge/Version-2.2.1-brightgreen" alt="Version 2.2.1" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,7 +22,7 @@ Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối tr�
 
 ---
 
-## Tính năng nổi bật (v2.2.0)
+## Tính năng nổi bật (v2.2.1)
 
 - **Kiến trúc bất đồng bộ 10.000 luồng & Rust Noise Worker 64 nhánh (`v2.2.0`)**: Toàn bộ luồng tạo ảnh, tạo video và 4 cổng chat SSE đi thẳng qua cầu nối HTTP keep-alive bất đồng bộ trên `uvloop` (không giữ thread Python khi chờ), `NoisePool` chia 64 shard (16.384 kết nối ấm), bộ nhớ đệm ảnh/video tham chiếu đổ đĩa (`ref_spool`) tránh phình RAM, ghi gom lô SQLite nền và khóa tài khoản `O(1)` hỗ trợ chỉnh nóng `max_concurrency` từ `1 đến 10000`.
 - **Chẩn đoán tài khoản bị chặn, tự đăng nhập lại & thao tác hàng loạt (`v2.2.0`)**: Tự nhận diện trạng thái `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist` và `reactivation` ngay lúc nhập/đăng nhập có hướng dẫn lẫn lúc chạy; lưu thông tin đăng nhập cục bộ để tự đăng nhập lại khi hết phiên (hỗ trợ tự đọc mã OTP 6 số từ `tempmail.plus` và URL OTP); tab Tài khoản hỗ trợ chọn nhiều tài khoản để bật/tắt, cập nhật hạn mức, gỡ tạm nghỉ, tự đăng nhập lại hoặc xóa hàng loạt.

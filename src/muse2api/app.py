@@ -10111,6 +10111,14 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
             except Exception:
                 pass
             try:
+                rust_bridge.stop()
+            except Exception:
+                pass
+            try:
+                proxy_pool.stop_all()
+            except Exception:
+                pass
+            try:
                 engine.stop()
             except Exception:
                 pass

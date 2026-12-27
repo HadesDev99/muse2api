@@ -1145,6 +1145,7 @@ export function App() {
 
         <ImportCookieDialog
           open={importCookieOpen}
+          hasProxies={proxies.length > 0}
           onOpenChange={setImportCookieOpen}
           lang={lang}
           api={api}

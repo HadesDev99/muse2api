@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.2.0-brightgreen" alt="Version 2.2.0" />
+  <img src="https://img.shields.io/badge/Version-2.2.1-brightgreen" alt="Version 2.2.1" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,7 +22,7 @@ Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects 
 
 ---
 
-## Key Features (v2.2.0)
+## Key Features (v2.2.1)
 
 - **10,000-Concurrency Async Architecture & 64-Shard Rust Noise Worker (`v2.2.0`)**: Image generation, video generation, and all 4 SSE chat endpoints stream directly through a non-blocking HTTP keep-alive bridge on `uvloop` (zero Python threads held while waiting), backed by a 64-shard `NoisePool` (16,384 warm connections), disk-spooled reference media (`ref_spool`) to keep RAM flat, coalesced background SQLite batching, and `O(1)` account pool waiters supporting live `max_concurrency` tuning from `1 to 10000`.
 - **Account Block Detection, Auto Re-Login & Pool Bulk Actions (`v2.2.0`)**: Detects `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist`, and `reactivation` states during guided login, auto-import, and live execution; stores credentials locally for automatic re-login on session expiry (including automatic 6-digit OTP polling for `tempmail.plus` and OTP URLs); adds multi-select bulk actions in the Pool tab (enable, disable, refresh quota, clear cooldown, auto re-login, and delete).

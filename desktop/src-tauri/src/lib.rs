@@ -208,9 +208,18 @@ fn ensure_api_key(data_dir: &Path) -> Result<String, String> {
     Ok(fresh)
 }
 
+fn is_port_free(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Active connect probe catches legacy Windows SO_REUSEADDR listeners where bind alone succeeds.
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+        return false;
+    }
+    TcpListener::bind(addr).is_ok()
+}
+
 fn pick_available_port(preferred: u16, span: u16) -> u16 {
     for candidate in preferred..=preferred.saturating_add(span) {
-        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+        if is_port_free(candidate) {
             return candidate;
         }
     }
@@ -1093,9 +1102,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_external_openable_scheme, redact_sensitive_text, should_emit_download_progress,
-        PROGRESS_EMIT_INTERVAL,
+        is_external_openable_scheme, is_port_free, pick_available_port, redact_sensitive_text,
+        should_emit_download_progress, PROGRESS_EMIT_INTERVAL,
     };
+    use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1150,5 +1160,15 @@ mod tests {
         assert!(!is_external_openable_scheme("about"));
         assert!(!is_external_openable_scheme("javascript"));
         assert!(!is_external_openable_scheme("file"));
+    }
+
+    #[test]
+    fn pick_available_port_skips_active_listener() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let busy_port = occupied.local_addr().expect("local addr").port();
+        assert!(!is_port_free(busy_port));
+        let picked = pick_available_port(busy_port, 10);
+        assert_ne!(picked, busy_port);
+        drop(occupied);
     }
 }
