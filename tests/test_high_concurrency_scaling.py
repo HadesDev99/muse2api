@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -411,6 +412,244 @@ class HighConcurrencyScalingTests(unittest.TestCase):
                 srv.close()
                 await srv.wait_closed()
                 rust_bridge._BASE_URL = orig_base
+
+        asyncio.run(_run())
+
+    def test_legacy_rust_worker_health_and_http_422_fallback_inline_refs(self):
+        from types import SimpleNamespace
+
+        raw_large = _make_png_bytes(96 * 1024)
+        expected_b64 = base64.b64encode(raw_large).decode("ascii")
+        large_url = f"data:image/png;base64,{expected_b64}"
+        spooled, files = app._spool_queued_refs([large_url])
+
+        orig_supports = rust_bridge._WORKER_SUPPORTS_REF_PATH
+        orig_warned = rust_bridge._LEGACY_REF_WARNED
+        orig_base = rust_bridge._BASE_URL
+
+        async def _run():
+            seen_gen_refs: list[list[dict]] = []
+            seen_chat_refs: list[list[dict]] = []
+
+            async def legacy_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    while True:
+                        raw = await reader.readuntil(b"\r\n\r\n")
+                        lines = raw[:-4].decode("latin-1").split("\r\n")
+                        req_path = lines[0].split(" ", 2)[1]
+                        hdrs = {}
+                        for ln in lines[1:]:
+                            if ":" in ln:
+                                k, v = ln.split(":", 1)
+                                hdrs[k.strip().lower()] = v.strip()
+                        clen = int(hdrs.get("content-length") or 0)
+                        body_bytes = await reader.readexactly(clen) if clen else b""
+                        if req_path == "/health":
+                            body = b'{"status":"ok","engine":"rust-noise-tokio","active_tasks":0,"warm_noise_conns":0}'
+                            writer.write(
+                                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                                + body
+                            )
+                            await writer.drain()
+                            continue
+
+                        req_obj = json.loads(body_bytes.decode("utf-8"))
+                        refs = req_obj.get("refs") or []
+                        if req_path == "/v1/generate":
+                            seen_gen_refs.append(refs)
+                        elif req_path == "/v1/chat/stream":
+                            seen_chat_refs.append(refs)
+
+                        if any("data_base64" not in item for item in refs):
+                            err = b"Failed to deserialize the JSON body into the target type: refs[0]: missing field `data_base64` at line 1 column 7033"
+                            writer.write(
+                                f"HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: text/plain\r\nContent-Length: {len(err)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                                + err
+                            )
+                            await writer.drain()
+                            continue
+
+                        if req_path == "/v1/generate":
+                            ok_body = b'{"ok":true,"result":{"filename":"ok.mp4","kind":"video","size":123}}'
+                            writer.write(
+                                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(ok_body)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                                + ok_body
+                            )
+                            await writer.drain()
+                        elif req_path == "/v1/chat/stream":
+                            ev1 = b'{"type":"delta","text":"ok"}\n'
+                            ev2 = b'{"type":"done","session_id":"s1","seq":1}\n'
+                            writer.write(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                                + f"{len(ev1):x}\r\n".encode() + ev1 + b"\r\n"
+                                + f"{len(ev2):x}\r\n".encode() + ev2 + b"\r\n"
+                                + b"0\r\n\r\n"
+                            )
+                            await writer.drain()
+                except Exception:
+                    pass
+                finally:
+                    writer.close()
+
+            srv = await asyncio.start_server(legacy_handler, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            rust_bridge._BASE_URL = f"http://127.0.0.1:{port}"
+            fake_client = SimpleNamespace(
+                account_id="a1", proxy=None, engine=app.engine, _cache_key=lambda: ("a1", "")
+            )
+            try:
+                # 1. Simulate unknown capability (no /health yet): first async generate hits 422,
+                #    auto-inlines data_base64, retries once, succeeds, and caches legacy mode.
+                rust_bridge._WORKER_SUPPORTS_REF_PATH = None
+                rust_bridge._LEGACY_REF_WARNED = False
+                res = await rust_bridge.agenerate_via_rust(
+                    fake_client, {"vm_id": "v", "token": "t"}, "make video", "video", 15.0, spooled
+                )
+                self.assertEqual(res["filename"], "ok.mp4")
+                self.assertEqual(len(seen_gen_refs), 2)
+                self.assertIn("path", seen_gen_refs[0][0])
+                self.assertNotIn("data_base64", seen_gen_refs[0][0])
+                self.assertEqual(seen_gen_refs[1][0]["data_base64"], expected_b64)
+                self.assertNotIn("path", seen_gen_refs[1][0])
+                self.assertFalse(rust_bridge._supports_ref_path())
+                self.assertTrue(rust_bridge._refs_need_thread_prep(spooled))
+
+                # 2. Subsequent call sends data_base64 immediately with zero 422 retries.
+                res2 = await rust_bridge.agenerate_via_rust(
+                    fake_client, {"vm_id": "v", "token": "t"}, "make video 2", "video", 15.0, spooled
+                )
+                self.assertEqual(res2["filename"], "ok.mp4")
+                self.assertEqual(len(seen_gen_refs), 3)
+                self.assertEqual(seen_gen_refs[2][0]["data_base64"], expected_b64)
+
+                # 3. Async chat stream also recovers from HTTP 422 missing data_base64.
+                rust_bridge._WORKER_SUPPORTS_REF_PATH = None
+                chunks = []
+                async for ch in rust_bridge.achat_stream_via_rust(
+                    fake_client, {"vm_id": "v", "token": "t"}, "describe", 15.0, spooled
+                ):
+                    chunks.append(ch)
+                self.assertEqual("".join(chunks), "ok")
+                self.assertEqual(len(seen_chat_refs), 2)
+                self.assertNotIn("data_base64", seen_chat_refs[0][0])
+                self.assertEqual(seen_chat_refs[1][0]["data_base64"], expected_b64)
+
+                # 4. Sync generate_via_rust recovers from HTTP 422 as well.
+                rust_bridge._WORKER_SUPPORTS_REF_PATH = None
+                res_sync = await asyncio.to_thread(
+                    rust_bridge.generate_via_rust,
+                    fake_client, {"vm_id": "v", "token": "t"}, "sync video", "video", 15.0, spooled,
+                )
+                self.assertEqual(res_sync["filename"], "ok.mp4")
+                self.assertEqual(len(seen_gen_refs), 5)
+                self.assertEqual(seen_gen_refs[4][0]["data_base64"], expected_b64)
+
+                # 5. Probing /health on legacy rust-noise-tokio marks supports_ref_path=False up front.
+                rust_bridge._WORKER_SUPPORTS_REF_PATH = None
+                h = await asyncio.to_thread(rust_bridge.health, app.CFG, 2.0)
+                self.assertIsNotNone(h)
+                self.assertFalse(rust_bridge._supports_ref_path())
+                payload_legacy = rust_bridge._prepare_refs_payload(app.engine, spooled)
+                self.assertEqual(payload_legacy[0]["data_base64"], expected_b64)
+                self.assertNotIn("path", payload_legacy[0])
+            finally:
+                rust_bridge.close_async_pool()
+                srv.close()
+                await srv.wait_closed()
+
+        try:
+            asyncio.run(_run())
+        finally:
+            engine_mod.cleanup_spooled_refs(files)
+            rust_bridge._WORKER_SUPPORTS_REF_PATH = orig_supports
+            rust_bridge._LEGACY_REF_WARNED = orig_warned
+            rust_bridge._BASE_URL = orig_base
+
+    def test_async_noise_falls_back_to_python_only_on_local_rust_worker_errors(self):
+        from muse2api import noise_client
+
+        client = noise_client.NoiseClient(app.engine, {"hatch_sess": "tok"}, account_id="acc_fb")
+
+        async def _fake_creds(force_refresh=False):
+            return {"vm_id": "vm1", "token": "tok1", "notary_token": ""}
+
+        async def _run():
+            # 1. Local Rust worker disconnect falls back to Python generate(..., _use_rust=False).
+            fallback_calls: list[dict] = []
+
+            def _fake_py_gen(prompt, **kwargs):
+                fallback_calls.append({"prompt": prompt, **kwargs})
+                return {"filename": "py_ok.mp4", "kind": "video", "size": 50}
+
+            with (
+                patch.object(client, "afetch_credentials", side_effect=_fake_creds),
+                patch.object(rust_bridge, "agenerate_via_rust", side_effect=ConnectionRefusedError("worker down")),
+                patch.object(client, "generate", side_effect=_fake_py_gen),
+            ):
+                res = await client.agenerate("draw cat", expect="video", timeout=30.0, reference_images=["r1"])
+            self.assertEqual(res["filename"], "py_ok.mp4")
+            self.assertEqual(len(fallback_calls), 1)
+            self.assertFalse(fallback_calls[0]["_use_rust"])
+            self.assertEqual(fallback_calls[0]["reference_images"], ["r1"])
+
+            # 2. Domain/Muse errors and timeouts MUST NOT fall back to Python Noise.
+            for err in (
+                engine_mod.MuseAuthError("expired"),
+                engine_mod.MuseProxyError("bad proxy"),
+                engine_mod.MuseQuotaExhaustedError("limit"),
+                engine_mod.MuseModelRefusalError("policy"),
+                asyncio.TimeoutError("timed out"),
+            ):
+                fallback_calls.clear()
+                with (
+                    patch.object(client, "afetch_credentials", side_effect=_fake_creds),
+                    patch.object(rust_bridge, "agenerate_via_rust", side_effect=err),
+                    patch.object(client, "generate", side_effect=_fake_py_gen),
+                ):
+                    with self.assertRaises(type(err)):
+                        await client.agenerate("draw cat", expect="video", timeout=30.0)
+                self.assertEqual(fallback_calls, [])
+
+            # 3. Async chat falls back to Python Noise before yielding, never after yielding.
+            chat_fb_calls: list[dict] = []
+
+            def _fake_py_chat(prompt, **kwargs):
+                chat_fb_calls.append({"prompt": prompt, **kwargs})
+                yield "hello "
+                yield "python"
+
+            async def _failing_rust_chat(*args, **kwargs):
+                raise ConnectionRefusedError("worker down")
+                yield ""  # pragma: no cover
+
+            with (
+                patch.object(client, "afetch_credentials", side_effect=_fake_creds),
+                patch.object(rust_bridge, "achat_stream_via_rust", side_effect=_failing_rust_chat),
+                patch.object(client, "chat_stream", side_effect=_fake_py_chat),
+            ):
+                chunks = [c async for c in client.achat_stream("hi", timeout=30.0)]
+            self.assertEqual("".join(chunks), "hello python")
+            self.assertEqual(len(chat_fb_calls), 1)
+            self.assertFalse(chat_fb_calls[0]["_use_rust"])
+
+            # Once a chunk has been yielded, a mid-stream Rust drop must raise rather than duplicate.
+            chat_fb_calls.clear()
+
+            async def _mid_drop_rust_chat(*args, **kwargs):
+                yield "partial"
+                raise ConnectionResetError("dropped mid stream")
+
+            with (
+                patch.object(client, "afetch_credentials", side_effect=_fake_creds),
+                patch.object(rust_bridge, "achat_stream_via_rust", side_effect=_mid_drop_rust_chat),
+                patch.object(client, "chat_stream", side_effect=_fake_py_chat),
+            ):
+                got = []
+                with self.assertRaises(ConnectionResetError):
+                    async for c in client.achat_stream("hi", timeout=30.0):
+                        got.append(c)
+            self.assertEqual(got, ["partial"])
+            self.assertEqual(chat_fb_calls, [])
 
         asyncio.run(_run())
 

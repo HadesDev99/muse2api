@@ -5,6 +5,7 @@ using OpenSSL libcrypto (X25519 + AES-256-GCM), curl_cffi, and websocket-client.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 from collections import OrderedDict
@@ -1775,29 +1776,59 @@ class NoiseClient:
                 return "".join(parts).strip()
         return str(pl.get("display_text") or pl.get("content") or "").strip()
 
+    @staticmethod
+    def _is_local_rust_worker_error(exc: Exception) -> bool:
+        from muse2api.engine import (
+            MuseAuthError, MuseGenerationError, MuseModelRefusalError,
+            MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
+            MuseSessionUnavailable,
+        )
+        if isinstance(exc, (
+            MuseAuthError, MuseProxyError, MuseQuotaExhaustedError,
+            MuseServiceBusyError, MuseModelRefusalError, MuseGenerationError,
+            MuseSessionUnavailable, NoiseFallbackError, asyncio.TimeoutError, TimeoutError,
+        )):
+            return False
+        return True
+
     async def agenerate(self, prompt: str, expect: str = "image", timeout: float = 240.0,
                         on_progress=None, reference_images: list[str] | None = None) -> dict:
-        """Async zero-thread generation via Rust Noise worker (10k+ concurrent)."""
+        """Async zero-thread generation via Rust Noise worker (10k+ concurrent) with Python fallback."""
         from muse2api import rust_bridge
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
         creds = await self.afetch_credentials(force_refresh=False)
         try:
-            return await rust_bridge.agenerate_via_rust(
-                self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                refs_list, on_progress=on_progress,
-            )
-        except NoiseFallbackError:
-            invalidate_token_cache(self.account_id)
-            creds = await self.afetch_credentials(force_refresh=True)
-            return await rust_bridge.agenerate_via_rust(
-                self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                refs_list, on_progress=on_progress,
+            try:
+                return await rust_bridge.agenerate_via_rust(
+                    self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                    refs_list, on_progress=on_progress,
+                )
+            except NoiseFallbackError:
+                invalidate_token_cache(self.account_id)
+                creds = await self.afetch_credentials(force_refresh=True)
+                return await rust_bridge.agenerate_via_rust(
+                    self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                    refs_list, on_progress=on_progress,
+                )
+        except Exception as rust_exc:
+            rem = deadline - time.monotonic()
+            if not self._is_local_rust_worker_error(rust_exc) or rem <= 5.0:
+                raise
+            log.warning("Async Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
+            return await asyncio.to_thread(
+                self.generate,
+                prompt,
+                expect=expect,
+                timeout=rem,
+                on_progress=on_progress,
+                reference_images=refs_list,
+                _use_rust=False,
             )
 
     def generate(self, prompt: str, expect: str = "image", timeout: float = 240.0,
                  on_progress=None, reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, *, _use_rust: bool = True) -> dict:
         from muse2api.engine import (
             MuseGenerationError, MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError,
         )
@@ -1805,29 +1836,27 @@ class NoiseClient:
         refs_list = list(reference_images or ())
 
         # Fast-path: delegate to Rust tokio Noise worker when running (zero GIL, 1000+ concurrent).
-        try:
-            from muse2api import rust_bridge
-            if rust_bridge.is_running(self.engine.cfg) and stop_event is None:
-                creds = self._fetch_credentials(force_refresh=False)
-                try:
-                    return rust_bridge.generate_via_rust(
-                        self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                        refs_list, on_progress=on_progress,
-                    )
-                except NoiseFallbackError:
-                    invalidate_token_cache(self.account_id)
-                    creds = self._fetch_credentials(force_refresh=True)
-                    return rust_bridge.generate_via_rust(
-                        self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                        refs_list, on_progress=on_progress,
-                    )
-        except (MuseGenerationError, MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError, NoiseFallbackError):
-            raise
-        except Exception as rust_exc:
-            from muse2api.engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
-            if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
-                raise
-            log.warning("Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
+        if _use_rust:
+            try:
+                from muse2api import rust_bridge
+                if rust_bridge.is_running(self.engine.cfg) and stop_event is None:
+                    creds = self._fetch_credentials(force_refresh=False)
+                    try:
+                        return rust_bridge.generate_via_rust(
+                            self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                            refs_list, on_progress=on_progress,
+                        )
+                    except NoiseFallbackError:
+                        invalidate_token_cache(self.account_id)
+                        creds = self._fetch_credentials(force_refresh=True)
+                        return rust_bridge.generate_via_rust(
+                            self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                            refs_list, on_progress=on_progress,
+                        )
+            except Exception as rust_exc:
+                if not self._is_local_rust_worker_error(rust_exc):
+                    raise
+                log.warning("Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=True)
 
@@ -2228,78 +2257,120 @@ class NoiseClient:
         if atts_list:
             rust_kwargs["attachments"] = atts_list
         try:
-            async for piece in rust_bridge.achat_stream_via_rust(
-                self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                refs_list, **rust_kwargs,
-            ):
-                yielded = True
-                yield piece
-            return
-        except NoiseFallbackError:
-            if yielded:
+            try:
+                async for piece in rust_bridge.achat_stream_via_rust(
+                    self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                    refs_list, **rust_kwargs,
+                ):
+                    yielded = True
+                    yield piece
+                return
+            except NoiseFallbackError:
+                if yielded:
+                    raise
+                invalidate_token_cache(self.account_id)
+                creds = await self.afetch_credentials(force_refresh=True)
+                async for piece in rust_bridge.achat_stream_via_rust(
+                    self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                    refs_list, **rust_kwargs,
+                ):
+                    yielded = True
+                    yield piece
+                return
+        except Exception as rust_exc:
+            rem = deadline - time.monotonic()
+            if yielded or not self._is_local_rust_worker_error(rust_exc) or rem <= 5.0:
                 raise
-            invalidate_token_cache(self.account_id)
-            creds = await self.afetch_credentials(force_refresh=True)
-            async for piece in rust_bridge.achat_stream_via_rust(
-                self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                refs_list, **rust_kwargs,
-            ):
-                yield piece
+            log.warning("Async Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
+            stop_ev = threading.Event()
+            sync_gen = self.chat_stream(
+                prompt,
+                timeout=rem,
+                stop_event=stop_ev,
+                reference_images=refs_list,
+                emit_events=emit_events,
+                session_id=session_id,
+                baseline_seq=baseline_seq,
+                turn_meta=turn_meta,
+                attachments=atts_list or None,
+                _use_rust=False,
+            )
+            _end = object()
+
+            def _next_piece():
+                try:
+                    return next(sync_gen)
+                except StopIteration:
+                    return _end
+
+            try:
+                while True:
+                    piece = await asyncio.to_thread(_next_piece)
+                    if piece is _end:
+                        return
+                    yielded = True
+                    yield piece
+            finally:
+                stop_ev.set()
+                try:
+                    await asyncio.to_thread(sync_gen.close)
+                except Exception:
+                    pass
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
                     stop_event=None, reference_images: list[str] | None = None,
                     emit_events: bool = False,
                     session_id: str | None = None, baseline_seq: int = 0,
                     turn_meta: dict | None = None,
-                    attachments: list[dict] | None = None):
+                    attachments: list[dict] | None = None,
+                    *, _use_rust: bool = True):
         from muse2api.engine import MuseGenerationError
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
         atts_list = list(attachments or ())
 
         # Fast-path: delegate real-time chat stream to Rust tokio Noise worker when running.
-        try:
-            from muse2api import rust_bridge
-            if rust_bridge.is_running(self.engine.cfg):
-                creds = self._fetch_credentials(force_refresh=False)
-                yielded = False
-                rust_kwargs: dict = {}
-                if emit_events:
-                    rust_kwargs["emit_events"] = True
-                if session_id:
-                    rust_kwargs["session_id"] = session_id
-                if baseline_seq:
-                    rust_kwargs["baseline_seq"] = baseline_seq
-                if turn_meta is not None:
-                    rust_kwargs["turn_meta"] = turn_meta
-                if atts_list:
-                    rust_kwargs["attachments"] = atts_list
-                try:
-                    for piece in rust_bridge.chat_stream_via_rust(
-                        self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event, **rust_kwargs,
-                    ):
-                        yielded = True
-                        yield piece
-                    return
-                except NoiseFallbackError:
-                    if yielded:
-                        raise
-                    invalidate_token_cache(self.account_id)
-                    creds = self._fetch_credentials(force_refresh=True)
-                    for piece in rust_bridge.chat_stream_via_rust(
-                        self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event, **rust_kwargs,
-                    ):
-                        yield piece
-                    return
-        except (MuseGenerationError, NoiseFallbackError):
-            raise
-        except Exception as rust_exc:
-            from muse2api.engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
-            if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
-                raise
-            log.warning("Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
+        if _use_rust:
+            yielded = False
+            try:
+                from muse2api import rust_bridge
+                if rust_bridge.is_running(self.engine.cfg):
+                    creds = self._fetch_credentials(force_refresh=False)
+                    rust_kwargs: dict = {}
+                    if emit_events:
+                        rust_kwargs["emit_events"] = True
+                    if session_id:
+                        rust_kwargs["session_id"] = session_id
+                    if baseline_seq:
+                        rust_kwargs["baseline_seq"] = baseline_seq
+                    if turn_meta is not None:
+                        rust_kwargs["turn_meta"] = turn_meta
+                    if atts_list:
+                        rust_kwargs["attachments"] = atts_list
+                    try:
+                        for piece in rust_bridge.chat_stream_via_rust(
+                            self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                            refs_list, stop_event=stop_event, **rust_kwargs,
+                        ):
+                            yielded = True
+                            yield piece
+                        return
+                    except NoiseFallbackError:
+                        if yielded:
+                            raise
+                        invalidate_token_cache(self.account_id)
+                        creds = self._fetch_credentials(force_refresh=True)
+                        for piece in rust_bridge.chat_stream_via_rust(
+                            self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                            refs_list, stop_event=stop_event, **rust_kwargs,
+                        ):
+                            yielded = True
+                            yield piece
+                        return
+            except Exception as rust_exc:
+                if yielded or not self._is_local_rust_worker_error(rust_exc):
+                    raise
+                log.warning("Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=True)
 

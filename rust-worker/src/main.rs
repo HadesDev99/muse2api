@@ -508,6 +508,8 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "engine": "rust-noise-tokio",
+        "version": env!("CARGO_PKG_VERSION"),
+        "supports_ref_path": true,
         "active_tasks": st.active_tasks.load(Ordering::Relaxed),
         "warm_noise_conns": st.pool.warm_count().await,
     }))
@@ -1659,9 +1661,30 @@ async fn handle_delete_session(
     Json(json!({"ok": deleted}))
 }
 
+fn start_parent_stdin_watchdog() {
+    if std::env::var("MUSE_RUST_WATCH_STDIN").as_deref() != Ok("1") {
+        return;
+    }
+    // Exit automatically when parent Python process closes stdin (including kill or crash).
+    std::thread::spawn(|| {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => std::process::exit(0),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => std::process::exit(0),
+            }
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    start_parent_stdin_watchdog();
     let bind = std::env::var("MUSE_RUST_BIND").unwrap_or_else(|_| "127.0.0.1:18619".to_string());
     let addr: SocketAddr = bind.parse().expect("invalid MUSE_RUST_BIND");
     let state = Arc::new(AppState {
@@ -1684,6 +1707,7 @@ async fn main() {
         tokio::net::TcpSocket::new_v4()
     }
     .expect("create muse-noise-worker socket failed");
+    #[cfg(unix)]
     let _ = socket.set_reuseaddr(true);
     socket.bind(addr).expect("bind muse-noise-worker failed");
     let listener = socket.listen(16384).expect("listen muse-noise-worker failed");
@@ -1792,5 +1816,26 @@ mod tests {
         };
         let got_b64 = load_ref_bytes(&from_b64, 0).await.unwrap();
         assert_eq!(got_b64, sample);
+
+        let parsed: RefInput = serde_json::from_value(json!({
+            "mime": "image/png",
+            "path": "/tmp/sample.png",
+            "ext": ".png"
+        }))
+        .unwrap();
+        assert!(parsed.data_base64.is_empty());
+        assert_eq!(parsed.path.as_deref(), Some("/tmp/sample.png"));
+    }
+
+    #[tokio::test]
+    async fn test_health_advertises_ref_path_capability() {
+        let state = Arc::new(AppState {
+            pool: NoisePool::new(),
+            active_tasks: AtomicUsize::new(0),
+        });
+        let Json(payload) = health(State(state)).await;
+        assert_eq!(payload["status"], "ok");
+        assert_eq!(payload["supports_ref_path"], true);
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
     }
 }
