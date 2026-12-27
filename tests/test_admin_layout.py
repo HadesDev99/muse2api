@@ -81,6 +81,7 @@ runtime_settings = {
 server_state = {
     "mode": "update",
     "max_accounts_per_proxy": 5,
+    "proxies": [],
     "slow_seq": 0,
     "slow_release": False,
     "retry_429_hits": 0,
@@ -113,12 +114,19 @@ class Handler(BaseHTTPRequestHandler):
             data = {"accounts": accounts, "stats": {"total": 8, "healthy": 8}}
             kind = "application/json"
         elif path == "/admin/proxies":
+            px_list = list(server_state["proxies"])
             data = {
-                "proxies": [],
+                "proxies": px_list,
                 "wireproxy_available": True,
                 "port_range": [18801, 18820],
                 "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
-                "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
+                "stats": {
+                    "total": len(px_list),
+                    "enabled": len(px_list),
+                    "healthy": len(px_list),
+                    "wireguard": 0,
+                    "bound_accounts": 0,
+                },
             }
             kind = "application/json"
         elif path == "/admin/apikey":
@@ -403,27 +411,29 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(err_body)
             return
         elif path == "/admin/proxies/auto-assign":
+            server_state["proxies"] = [
+                {
+                    "id": "px_fixture1",
+                    "kind": "http",
+                    "name": "us-demo-1",
+                    "server": "http://127.0.0.1:18801",
+                    "enabled": True,
+                    "running": True,
+                    "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.7", "latency_ms": 42},
+                    "assigned_accounts": [],
+                }
+            ]
+            px_list = list(server_state["proxies"])
             data = json.dumps({
                 "ok": True,
                 "assigned": [],
                 "assigned_count": 5,
                 "remaining_unassigned": 3,
-                "proxies": [
-                    {
-                        "id": "px_fixture1",
-                        "kind": "http",
-                        "name": "us-demo-1",
-                        "server": "http://127.0.0.1:18801",
-                        "enabled": True,
-                        "running": True,
-                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.7", "latency_ms": 42},
-                        "assigned_accounts": [],
-                    }
-                ],
+                "proxies": px_list,
                 "wireproxy_available": True,
                 "port_range": [18801, 18820],
                 "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
-                "stats": {"total": 1, "enabled": 1, "healthy": 1, "wireguard": 0, "bound_accounts": 0},
+                "stats": {"total": len(px_list), "enabled": len(px_list), "healthy": len(px_list), "wireguard": 0, "bound_accounts": 0},
             }).encode()
         else:
             data = json.dumps(
@@ -862,6 +872,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 wait("!!document.querySelector('[data-testid=\"guided-default-proxy-warn\"]')")
                 page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
                 wait("!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
+                server_state["proxies"] = []
 
             # Docs tab: verify Full Docs / Agent Skill card, GitHub curl commands, preview toggle, and responsive width
             page.js("document.querySelector('[data-nav=\"docs\"]').click()")
