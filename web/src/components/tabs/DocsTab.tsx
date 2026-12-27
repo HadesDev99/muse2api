@@ -132,12 +132,12 @@ export function DocsTab({
     image: `curl -X POST "${effectiveBase}/v1/images/generations" \\
   -H "Authorization: Bearer $MUSE2API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"muse-image","prompt":"A Shiba Inu astronaut","size":"1:1","response_format":"url"}'`,
+  -d '{"model":"muse-image-2.0","prompt":"A Shiba Inu astronaut","size":"1:1","response_format":"url"}'`,
     video: `# 1. Create video task
 curl -X POST "${effectiveBase}/v1/videos" \\
   -H "Authorization: Bearer $MUSE2API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"muse-video","prompt":"Orange kitten on sunny grass","duration":5,"size":"16:9"}'
+  -d '{"model":"muse-video-2.0","prompt":"Orange kitten on sunny grass","duration":5,"size":"16:9"}'
 
 # 2. Poll result
 curl "${effectiveBase}/v1/videos/<task_id>" \\
@@ -147,7 +147,7 @@ curl "${effectiveBase}/v1/videos/<task_id>" \\
 client = OpenAI(base_url="${effectiveBase}/v1", api_key="m2a_...")
 
 img = client.images.generate(
-    model="muse-image",
+    model="muse-image-2.0",
     prompt="A Shiba Inu astronaut",
 )
 print(img.data[0].url)`,
@@ -279,7 +279,9 @@ print(img.data[0].url)`,
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="muse-spark">muse-spark</SelectItem>
+                  <SelectItem value="muse-image-2.0">muse-image-2.0</SelectItem>
                   <SelectItem value="muse-image">muse-image</SelectItem>
+                  <SelectItem value="muse-video-2.0">muse-video-2.0</SelectItem>
                   <SelectItem value="muse-video">muse-video</SelectItem>
                 </SelectContent>
               </Select>
@@ -408,13 +410,13 @@ print(img.data[0].url)`,
                   </TableCell>
                 </TableRow>
                 <TableRow>
-                  <TableCell className="font-mono font-medium whitespace-nowrap">muse-image</TableCell>
+                  <TableCell className="font-mono font-medium whitespace-nowrap">muse-image-2.0, muse-image</TableCell>
                   <TableCell className="font-mono text-[11px] text-muted-foreground">
                     POST /v1/images/generations, /v1/images/edits, /v1/images/tasks
                   </TableCell>
                 </TableRow>
                 <TableRow>
-                  <TableCell className="font-mono font-medium whitespace-nowrap">muse-video</TableCell>
+                  <TableCell className="font-mono font-medium whitespace-nowrap">muse-video-2.0, muse-video</TableCell>
                   <TableCell className="font-mono text-[11px] text-muted-foreground">
                     POST /v1/videos, GET /v1/videos/{"{id}"}
                   </TableCell>

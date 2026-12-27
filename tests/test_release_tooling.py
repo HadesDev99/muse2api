@@ -145,12 +145,20 @@ def main() -> None:
             "  - Indented bullet item is allowed\n",
             encoding="utf-8",
         )
+        (tmp / "README_EN.md").write_text(
+            '<img src="https://img.shields.io/badge/Version-2.0.3-brightgreen" alt="Version 2.0.3" />\n'
+            "## Key Features (v2.0.3)\n"
+            "  - Indented bullet item is allowed\n",
+            encoding="utf-8",
+        )
         (tmp / ".env.example").write_text("# Mẫu cấu hình biến môi trường MUSE2API v2.0.3\n", encoding="utf-8")
         release.bump_versions("2.0.3", root=tmp, rebuild_admin=False)
         release.check_docs_sync("2.0.3", root=tmp)
         assert release.bump_versions("minor", root=tmp, rebuild_admin=False) == "2.1.0"
         release.check_docs_sync("2.1.0", root=tmp)
         assert "Version-2.1.0-brightgreen" in (tmp / "README.md").read_text(encoding="utf-8")
+        assert "Version-2.1.0-brightgreen" in (tmp / "README_EN.md").read_text(encoding="utf-8")
+        assert "## Key Features (v2.1.0)" in (tmp / "README_EN.md").read_text(encoding="utf-8")
         assert "MUSE2API v2.1.0" in (tmp / ".env.example").read_text(encoding="utf-8")
 
         # Stale README badge fails check_docs_sync.

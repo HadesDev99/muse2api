@@ -261,10 +261,9 @@ export function InviteDialog({
                   return (
                     <TableRow key={r.id}>
                       <TableCell className="px-3.5 py-2.5">
-                        <div className="max-w-[400px] truncate font-medium text-foreground" title={r.label}>
+                        <div className="max-w-[400px] truncate font-medium text-foreground" title={`${r.label}\nID: ${r.id}`}>
                           {r.label}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">{r.id}</div>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 font-mono whitespace-nowrap">
                         {r.code ? (

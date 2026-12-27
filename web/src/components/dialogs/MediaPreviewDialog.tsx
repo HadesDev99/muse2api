@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react"
+import { Download, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -14,6 +15,7 @@ export interface MediaPreviewItem {
   title: string
   url: string
   revokeOnClose?: boolean
+  onDelete?: () => void
 }
 
 interface MediaPreviewDialogProps {
@@ -90,7 +92,32 @@ export function MediaPreviewDialog({ item, tr, onClose }: MediaPreviewDialogProp
           ) : null}
         </div>
 
-        <DialogFooter className="shrink-0">
+        <DialogFooter className="shrink-0 gap-2 sm:justify-between">
+          <div className="flex items-center gap-1.5">
+            {item?.url && (
+              <Button type="button" variant="outline" size="sm" asChild>
+                <a href={item.url} download>
+                  <Download className="size-3.5" />
+                  {tr("studio_btn_download")}
+                </a>
+              </Button>
+            )}
+            {item?.onDelete && (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => {
+                  const del = item.onDelete
+                  onClose()
+                  del?.()
+                }}
+              >
+                <Trash2 className="size-3.5" />
+                {tr("btn_delete")}
+              </Button>
+            )}
+          </div>
           <Button type="button" variant="outline" size="sm" onClick={onClose}>
             {tr("btn_close")}
           </Button>

@@ -76,7 +76,10 @@ struct AppState {
 #[derive(Deserialize)]
 struct RefInput {
     mime: String,
+    #[serde(default)]
     data_base64: String,
+    #[serde(default)]
+    path: Option<String>,
     #[serde(default)]
     ext: String,
     #[serde(default)]
@@ -153,6 +156,43 @@ fn default_timeout() -> f64 {
     240.0
 }
 
+fn is_transient_proxy_connect_err(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("407") || low.contains("auth") {
+        return false;
+    }
+    low.starts_with("proxy_err:")
+        && (low.contains(" 502")
+            || low.contains(" 503")
+            || low.contains("timed out")
+            || low.contains("closed connection")
+            || low.contains("reset"))
+}
+
+async fn checkout_with_proxy_retry(
+    pool: &NoisePool,
+    account_id: &str,
+    proxy: Option<&ProxyConfig>,
+    creds: &NoiseCreds,
+    allow_reuse: bool,
+    deadline: Instant,
+) -> Result<NoiseConn, String> {
+    match pool.checkout(account_id, proxy, creds, allow_reuse).await {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            if proxy.is_some()
+                && is_transient_proxy_connect_err(&e)
+                && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
+            {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                pool.checkout(account_id, proxy, creds, false).await
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 fn classify_conn_err(msg: &str, has_proxy: bool) -> (&'static str, String) {
     let low = msg.to_ascii_lowercase();
     if has_proxy
@@ -199,6 +239,17 @@ async fn upload_chunked(conn: &mut NoiseConn, rel_path: &str, raw: &[u8]) -> Res
     Ok(())
 }
 
+async fn load_ref_bytes(r: &RefInput, idx: usize) -> Result<Vec<u8>, String> {
+    if let Some(p) = r.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return tokio::fs::read(p)
+            .await
+            .map_err(|e| format!("failed to read ref {} from disk: {e}", idx + 1));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(r.data_base64.trim())
+        .map_err(|e| format!("invalid base64 ref {}: {e}", idx + 1))
+}
+
 async fn prepare_items(
     conn: &mut NoiseConn,
     prompt: &str,
@@ -208,9 +259,7 @@ async fn prepare_items(
     let mut hashes = HashSet::new();
     let mut uploaded = Vec::new();
     for (i, r) in refs.iter().enumerate() {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(r.data_base64.trim())
-            .map_err(|e| format!("invalid base64 ref {}: {e}", i + 1))?;
+        let raw = load_ref_bytes(r, i).await?;
         let mut h = Sha256::new();
         h.update(&raw);
         hashes.insert(format!("{:x}", h.finalize()));
@@ -223,10 +272,15 @@ async fn prepare_items(
             .map(str::to_string)
             .unwrap_or_else(|| format!("reference_{}{}", i + 1, ext));
         if r.mime.starts_with("image/") && raw.len() <= INLINE_IMAGE_MAX {
+            let b64 = if r.data_base64.trim().is_empty() {
+                base64::engine::general_purpose::STANDARD.encode(&raw)
+            } else {
+                r.data_base64.clone()
+            };
             items.push(json!({
                 "type": "image",
                 "mime_type": r.mime,
-                "data_base64": r.data_base64,
+                "data_base64": b64,
                 "filename": fname,
             }));
         } else {
@@ -495,11 +549,16 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         .await
         .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}")))?;
 
-    let mut conn = st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
-        .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
+    let mut conn = checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
+    .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
 
     let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
@@ -901,12 +960,20 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     r
                 }
                 Err(e) => {
+                    const RECONNECT_DELAYS_MS: [u64; 5] = [2000, 4000, 6000, 8000, 10000];
+                    let attempt_idx = reconnects as usize;
                     reconnects += 1;
-                    if reconnects > 4 || Instant::now() >= deadline {
+                    if attempt_idx >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
                         result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    let wait_ms = RECONNECT_DELAYS_MS[attempt_idx];
+                    let rem_wait = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(rem_wait.min(Duration::from_millis(wait_ms))).await;
+                    if Instant::now() >= deadline {
+                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
+                        break;
+                    }
                     match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(&mut conn, fresh);
@@ -915,7 +982,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             continue;
                         }
                         Err(ce) => {
-                            if reconnects >= 4 || Instant::now() >= deadline {
+                            if (reconnects as usize) >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
                                 result = Some(Err(("generation", format!("Failed to reconnect to Muse VM session: {ce}"))));
                                 break;
                             }
@@ -1146,10 +1213,15 @@ async fn run_chat_stream(
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
-    let mut conn = match st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
+    let mut conn = match checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
     {
         Ok(c) => c,
         Err(e) => {
@@ -1544,15 +1616,21 @@ async fn handle_delete_session(
     State(st): State<Arc<AppState>>,
     Json(req): Json<DeleteSessionReq>,
 ) -> Json<Value> {
-    let mut conn = match st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
+    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
+    let deadline = Instant::now() + timeout;
+    let mut conn = match checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
     {
         Ok(c) => c,
         Err(e) => return Json(json!({"ok": false, "message": e})),
     };
-    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
     let body = json!({"method": "/api/session/delete", "session_id": req.session_id}).to_string();
     let mut deleted = false;
     let mut can_reuse = false;
@@ -1600,9 +1678,15 @@ async fn main() {
         .layer(DefaultBodyLimit::max(150 * 1024 * 1024))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind muse-noise-worker failed");
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()
+    } else {
+        tokio::net::TcpSocket::new_v4()
+    }
+    .expect("create muse-noise-worker socket failed");
+    let _ = socket.set_reuseaddr(true);
+    socket.bind(addr).expect("bind muse-noise-worker failed");
+    let listener = socket.listen(16384).expect("listen muse-noise-worker failed");
     eprintln!("muse-noise-worker listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve failed");
 }
@@ -1670,5 +1754,43 @@ mod tests {
             extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "search"})),
             Some("Searching the web".to_string())
         );
+    }
+
+    #[test]
+    fn test_transient_proxy_connect_err_classification() {
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP CONNECT rejected (HTTP/1.1 502 Bad Gateway)"));
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP proxy TCP connect timed out"));
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP proxy closed connection"));
+        assert!(!is_transient_proxy_connect_err("proxy_err: HTTP CONNECT rejected (HTTP/1.1 407 Proxy Authentication Required)"));
+        assert!(!is_transient_proxy_connect_err("proxy_err: invalid proxy url: bad"));
+    }
+
+    #[tokio::test]
+    async fn test_load_ref_bytes_from_path_and_base64() {
+        let tmp = std::env::temp_dir().join(format!("muse_ref_test_{}.bin", Uuid::new_v4().simple()));
+        let sample = b"spooled reference payload bytes";
+        tokio::fs::write(&tmp, sample).await.unwrap();
+        let from_path = RefInput {
+            mime: "image/png".to_string(),
+            data_base64: String::new(),
+            path: Some(tmp.to_string_lossy().to_string()),
+            ext: ".png".to_string(),
+            filename: None,
+            kind: None,
+        };
+        let got_path = load_ref_bytes(&from_path, 0).await.unwrap();
+        assert_eq!(got_path, sample);
+        let _ = tokio::fs::remove_file(&tmp).await;
+
+        let from_b64 = RefInput {
+            mime: "image/png".to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(sample),
+            path: None,
+            ext: ".png".to_string(),
+            filename: None,
+            kind: None,
+        };
+        let got_b64 = load_ref_bytes(&from_b64, 0).await.unwrap();
+        assert_eq!(got_b64, sample);
     }
 }

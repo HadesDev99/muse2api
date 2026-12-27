@@ -445,10 +445,10 @@ export function SettingsTab({
   ]
 
   const tunnelOpen = isSectionOpen("tunnel", tunnelActiveOrError)
-  const chatOpen = isSectionOpen("chat", true)
+  const chatOpen = isSectionOpen("chat", false)
   const connOpen = isSectionOpen("conn", true)
   const authOpen = isSectionOpen("auth", !passwordConfigured)
-  const runtimeOpen = isSectionOpen("runtime", true)
+  const runtimeOpen = isSectionOpen("runtime", false)
 
   return (
     <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
@@ -613,13 +613,8 @@ export function SettingsTab({
             </div>
           </form>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="secondary" className="font-mono font-normal">muse-spark</Badge>
-              <Badge variant="secondary" className="font-mono font-normal">muse-image</Badge>
-              <Badge variant="secondary" className="font-mono font-normal">muse-video</Badge>
-            </div>
-            {onCopyDiagnostics && (
+          {onCopyDiagnostics && (
+            <div className="flex items-center justify-end pt-1">
               <Button
                 type="button"
                 variant="outline"
@@ -631,8 +626,8 @@ export function SettingsTab({
                 <Copy className="size-3.5" />
                 {tr("btn_copy_diagnostics")}
               </Button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </CollapsibleCard>
 
@@ -744,7 +739,7 @@ export function SettingsTab({
                   data-testid="input-max-concurrency"
                   type="number"
                   min={1}
-                  max={Math.max(1000, eff.max_concurrency)}
+                  max={Math.max(10000, eff.max_concurrency)}
                   required
                   value={maxConcurrencyInput}
                   onChange={(e) => setMaxConcurrencyInput(e.target.value)}

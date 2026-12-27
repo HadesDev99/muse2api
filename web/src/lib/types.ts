@@ -52,18 +52,24 @@ export interface Account {
   label: string
   enabled: boolean
   ok?: boolean | null
+  block_reason?: string | null
   essential_ok?: boolean
   cookie_count: number
   proxy?: AccountProxyInfo | null
   proxy_status?: AccountProxyStatus | null
   note?: string | null
   last_used?: number | null
+  use_count?: number | null
+  last_keepalive?: number | null
   expires_at?: number | null
   expires_estimated?: boolean
   vml_expires_at?: number | null
   sess_expires_at?: number | null
   onetap_expires_at?: number | null
   one_tap_ready?: boolean
+  has_credentials?: boolean
+  has_2fa?: boolean
+  cred_email?: string | null
   quota?: AccountQuota | null
   invite?: AccountInviteInfo | null
   video_enabled?: boolean
@@ -295,6 +301,7 @@ export interface AutoImportRow {
   index: number
   email: string
   has_2fa?: boolean
+  has_email_otp?: boolean
   existing_id?: string | null
   proxy?: { server: string } | null
   proxy_source?: string | null

@@ -30,7 +30,9 @@ use crate::proto::{
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_AESGCM_SHA256";
 const CONN_IDLE_TTL: Duration = Duration::from_secs(180);
-const CONN_POOL_MAX: usize = 1024;
+const POOL_SHARDS: usize = 64;
+const CONN_POOL_MAX_PER_SHARD: usize = 256;
+const POOL_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_NOISE_BUF: usize = 65535;
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -59,9 +61,40 @@ pub struct NoiseConn {
     last_used: Instant,
 }
 
+struct PoolShard {
+    map: HashMap<(String, String), NoiseConn>,
+    last_prune: Instant,
+}
+
+impl PoolShard {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            last_prune: Instant::now(),
+        }
+    }
+
+    fn prune_if_due(&mut self, now: Instant, force: bool) {
+        if force || now.duration_since(self.last_prune) >= POOL_PRUNE_INTERVAL {
+            self.map
+                .retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
+            self.last_prune = now;
+        }
+    }
+}
+
 pub struct NoisePool {
-    inner: Mutex<HashMap<(String, String), NoiseConn>>,
+    shards: Vec<Mutex<PoolShard>>,
     tls: Arc<TlsConnector>,
+}
+
+fn shard_index(account_id: &str) -> usize {
+    let mut h: u64 = 14695981039346656037;
+    for b in account_id.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(1099511628211);
+    }
+    (h as usize) & (POOL_SHARDS - 1)
 }
 
 fn pool_key(account_id: &str, proxy: Option<&ProxyConfig>) -> (String, String) {
@@ -87,22 +120,27 @@ impl NoisePool {
         let cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        let shards = (0..POOL_SHARDS).map(|_| Mutex::new(PoolShard::new())).collect();
         Self {
-            inner: Mutex::new(HashMap::new()),
+            shards,
             tls: Arc::new(TlsConnector::from(Arc::new(cfg))),
         }
     }
 
     pub async fn warm_count(&self) -> usize {
-        let mut g = self.inner.lock().await;
         let now = Instant::now();
-        g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
-        g.len()
+        let mut total = 0usize;
+        for shard in &self.shards {
+            let mut g = shard.lock().await;
+            g.prune_if_due(now, true);
+            total += g.map.len();
+        }
+        total
     }
 
     pub async fn evict(&self, account_id: &str) {
-        let mut g = self.inner.lock().await;
-        g.retain(|(aid, _), _| aid != account_id);
+        let mut g = self.shards[shard_index(account_id)].lock().await;
+        g.map.retain(|(aid, _), _| aid != account_id);
     }
 
     pub async fn checkout(
@@ -114,13 +152,19 @@ impl NoisePool {
     ) -> Result<NoiseConn, String> {
         let key = pool_key(account_id, proxy);
         if allow_pool {
-            let mut g = self.inner.lock().await;
             let now = Instant::now();
-            g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
-            if let Some(mut conn) = g.remove(&key) {
-                conn.reused = true;
-                conn.assemblies.clear();
-                return Ok(conn);
+            let popped = {
+                let mut g = self.shards[shard_index(account_id)].lock().await;
+                g.prune_if_due(now, false);
+                g.map.remove(&key)
+            };
+            if let Some(mut conn) = popped {
+                if now.duration_since(conn.last_used) < CONN_IDLE_TTL {
+                    conn.reused = true;
+                    conn.assemblies.clear();
+                    return Ok(conn);
+                }
+                conn.close().await;
             }
         }
         self.open_fresh(creds, proxy).await
@@ -131,21 +175,33 @@ impl NoisePool {
             let _ = conn.ws.close(None).await;
             return;
         }
-        conn.last_used = Instant::now();
-        let key = pool_key(account_id, proxy);
-        let mut g = self.inner.lock().await;
         let now = Instant::now();
-        g.retain(|_, c| now.duration_since(c.last_used) < CONN_IDLE_TTL);
-        if g.len() >= CONN_POOL_MAX {
-            if let Some(oldest_key) = g
-                .iter()
-                .min_by_key(|(_, c)| c.last_used)
-                .map(|(k, _)| k.clone())
-            {
-                g.remove(&oldest_key);
+        conn.last_used = now;
+        let key = pool_key(account_id, proxy);
+        let evicted = {
+            let mut g = self.shards[shard_index(account_id)].lock().await;
+            let is_full = g.map.len() >= CONN_POOL_MAX_PER_SHARD;
+            g.prune_if_due(now, is_full);
+            let mut dropped = None;
+            if g.map.len() >= CONN_POOL_MAX_PER_SHARD {
+                if let Some(oldest_key) = g
+                    .map
+                    .iter()
+                    .min_by_key(|(_, c)| c.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    dropped = g.map.remove(&oldest_key);
+                }
             }
+            let replaced = g.map.insert(key, conn);
+            (dropped, replaced)
+        };
+        if let Some(c) = evicted.0 {
+            c.close().await;
         }
-        g.insert(key, conn);
+        if let Some(c) = evicted.1 {
+            c.close().await;
+        }
     }
 
     async fn connect_tcp_through_proxy(
@@ -707,5 +763,16 @@ mod tests {
         assert_ne!(pool_key("acc1", Some(&p1)), pool_key("acc1", Some(&p3)));
         assert_eq!(pool_key("acc1", Some(&p1)), pool_key("acc1", Some(&p1)));
         assert_ne!(pool_key("acc1", Some(&p1)), pool_key("acc1", None));
+    }
+
+    #[test]
+    fn test_shard_index_spreads_accounts_across_shards() {
+        let mut used = std::collections::HashSet::new();
+        for i in 0..1000 {
+            let idx = shard_index(&format!("acc_{i:06}"));
+            assert!(idx < POOL_SHARDS);
+            used.insert(idx);
+        }
+        assert!(used.len() >= POOL_SHARDS / 2);
     }
 }

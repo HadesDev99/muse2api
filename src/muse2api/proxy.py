@@ -107,6 +107,19 @@ def request_proxies(proxy: dict | None) -> dict:
     return {"proxies": {"http": url, "https": url}}
 
 
+def cffi_request_proxies(proxy: dict | None) -> dict | None:
+    """Native libcurl proxy dict supporting HTTP and SOCKS5 without spawning local relay threads."""
+    if not proxy:
+        return None
+    parsed = urlsplit(proxy["server"])
+    scheme = parsed.scheme if parsed.scheme in ("http", "socks5", "socks5h") else "http"
+    auth = ""
+    if proxy.get("username") or proxy.get("password"):
+        auth = quote(proxy.get("username", ""), safe="") + ":" + quote(proxy.get("password", ""), safe="") + "@"
+    url = f"{scheme}://{auth}{parsed.netloc}"
+    return {"http": url, "https": url}
+
+
 @contextmanager
 def request_proxy_context(proxy: dict | None):
     """requests uses its native HTTP path or a short-lived local SOCKS adapter."""

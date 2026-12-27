@@ -121,7 +121,7 @@ export function GuidedLoginDialog({
 
   const pollStatus = async (sid: string) => {
     try {
-      const s = await api<{ status?: string; message?: string; error?: string }>(
+      const s = await api<{ status?: string; message?: string; error?: string; account_id?: string }>(
         `/admin/guided-login/status/${encodeURIComponent(sid)}`
       )
       if (!openRef.current) return
@@ -139,6 +139,9 @@ export function GuidedLoginDialog({
         setSessionId(null)
         if (s.status === "failed") {
           toast.error(translateServerMessage(s.error || s.message || "Error", lang))
+          if (s.account_id) {
+            await onCompleted()
+          }
         }
       }
     } catch {
@@ -239,7 +242,7 @@ export function GuidedLoginDialog({
                   <SelectItem value="__new__">{tr("opt_new_account")}</SelectItem>
                   {accounts.map((a) => (
                     <SelectItem key={a.id} value={a.id}>
-                      {`${a.label} (${a.id})`}
+                      {a.label}
                     </SelectItem>
                   ))}
                 </SelectContent>

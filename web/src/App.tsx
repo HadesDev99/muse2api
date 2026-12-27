@@ -116,15 +116,15 @@ export function App() {
     () => new Set<AdminTab>(["pool", activeTab])
   )
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const [pageHidden, setPageHidden] = useState(() => document.hidden)
 
   // Data state
   const [accounts, setAccounts] = useState<Account[]>([])
   const [poolStats, setPoolStats] = useState<PoolStats>({})
   const [mediaCount, setMediaCount] = useState(0)
+  const [activeTaskCount, setActiveTaskCount] = useState(0)
+  const [tasksSearchOverride, setTasksSearchOverride] = useState<string | null>(null)
   const [serviceOk, setServiceOk] = useState<boolean | null>(null)
   const [engineLabel, setEngineLabel] = useState("")
-  const [engineActive, setEngineActive] = useState(false)
   const [baseUrl, setBaseUrl] = useState("")
   const [realApiKey, setRealApiKey] = useState("")
   const [queueSettings, setQueueSettings] = useState<GenerationQueueSettings | null>(null)
@@ -314,19 +314,23 @@ export function App() {
       if (typeof d.base_url === "string") setBaseUrl(d.base_url)
       if (d.tunnel && typeof d.tunnel.mode === "string") setTunnelStatus(d.tunnel)
 
+      const statusTasks = Array.isArray((d as { tasks?: TaskItem[] }).tasks)
+        ? ((d as { tasks?: TaskItem[] }).tasks || []).filter((t) =>
+            ["processing", "running", "queued", "pending"].includes(String(t.status || ""))
+          ).length
+        : 0
+      const rustActive = Number(d.rust_active_tasks || 0)
+      setActiveTaskCount(Math.max(rustActive, statusTasks))
+
       if (d.rust_worker) {
-        const active = Number(d.rust_active_tasks || 0)
-        setEngineActive(true)
         setEngineLabel(
           d.browser_running
             ? translate(langRef.current, "engine_rust_browser")
-            : `${translate(langRef.current, "engine_rust")}${active ? ` (${active})` : ""}`
+            : `${translate(langRef.current, "engine_rust")}${rustActive ? ` (${rustActive})` : ""}`
         )
       } else if (d.browser_running) {
-        setEngineActive(true)
         setEngineLabel(translate(langRef.current, "engine_browser"))
       } else {
-        setEngineActive(false)
         setEngineLabel(translate(langRef.current, "engine_idle"))
       }
 
@@ -584,7 +588,6 @@ export function App() {
 
   useEffect(() => {
     const onVis = () => {
-      setPageHidden(document.hidden)
       if (!document.hidden && authOkRef.current === true) {
         void loadStatus().then((merged) => {
           if (!merged) void loadPool()
@@ -685,7 +688,7 @@ export function App() {
     {
       label: tr("nav_group_activity"),
       items: [
-        { id: "tasks", label: tr("tab_tasks"), icon: ListChecks },
+        { id: "tasks", label: tr("tab_tasks"), icon: ListChecks, count: activeTaskCount },
         { id: "media", label: tr("tab_media"), icon: ImageIcon, count: mediaCount },
       ],
     },
@@ -702,7 +705,12 @@ export function App() {
   const currentTabTitle =
     navGroups.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || tr("tab_pool")
 
-  const livePaused = pageHidden || authOK !== true
+  const serverStatusText =
+    serviceOk === false
+      ? tr("server_offline")
+      : activeTaskCount > 0
+        ? tr("server_busy", { n: activeTaskCount })
+        : tr("server_ready")
 
   const renderSidebarNav = () => (
     <div className="flex h-full flex-col">
@@ -754,9 +762,18 @@ export function App() {
                     <span className="truncate">{item.label}</span>
                   </span>
                   {typeof item.count === "number" && item.count > 0 && (
-                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {item.count}
-                    </span>
+                    item.id === "tasks" ? (
+                      <span
+                        data-testid="sidebar-active-tasks"
+                        className="rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400 tabular-nums"
+                      >
+                        {item.count}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {item.count}
+                      </span>
+                    )
                   )}
                 </button>
               )
@@ -766,18 +783,22 @@ export function App() {
       </nav>
 
       <div className="border-t p-3 space-y-2 text-[11px]">
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5">
-          <span className="flex items-center gap-1.5 text-muted-foreground">
-            <Activity className="size-3.5" />
-            <span>{engineLabel || tr("engine_idle")}</span>
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5"
+          title={engineLabel || tr("engine_idle")}
+          data-testid="sidebar-server-status"
+        >
+          <span className="flex items-center gap-1.5 text-muted-foreground truncate">
+            <Activity className="size-3.5 shrink-0" />
+            <span className="truncate">{serverStatusText}</span>
           </span>
           <span
-            className={`size-2 rounded-full ${
+            className={`size-2 rounded-full shrink-0 ${
               serviceOk === false
                 ? "bg-red-500"
-                : engineActive
-                  ? "bg-emerald-500"
-                  : "bg-muted-foreground/50"
+                : activeTaskCount > 0
+                  ? "bg-amber-500 animate-pulse"
+                  : "bg-emerald-500"
             }`}
           />
         </div>
@@ -809,11 +830,7 @@ export function App() {
           </button>
         )}
 
-        <div className="flex items-center justify-between px-1 text-muted-foreground">
-          <span className="inline-flex items-center gap-1.5">
-            <span className={`size-1.5 rounded-full ${livePaused ? "bg-amber-500" : "bg-emerald-500"}`} />
-            <span>{livePaused ? tr("live_paused") : tr("live_on")}</span>
-          </span>
+        <div className="flex items-center justify-end px-1 text-muted-foreground">
           <a
             href={repoStatus?.repo_url || "https://github.com/HadesDev99/muse2api"}
             target="_blank"
@@ -943,8 +960,8 @@ export function App() {
               <div className={activeTab === "pool" ? "" : "hidden"} data-tab-panel="pool">
                 <PoolTab
                   accounts={accounts}
+                  proxies={proxies}
                   stats={poolStats}
-                  mediaCount={mediaCount}
                   lang={lang}
                   api={api}
                   tr={tr}
@@ -957,6 +974,11 @@ export function App() {
                   onOpenAutoImport={() => setAutoImportOpen(true)}
                   onOpenInvites={() => setInvitesOpen(true)}
                   onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
+                  onOpenProxies={() => switchTab("proxies")}
+                  onViewAccountTasks={(q) => {
+                    setTasksSearchOverride(q)
+                    switchTab("tasks")
+                  }}
                   onConfirm={setConfirmState}
                   onPrompt={setPromptState}
                 />
@@ -990,10 +1012,13 @@ export function App() {
                   tasks={tasks}
                   accounts={accounts}
                   isActive={activeTab === "tasks"}
+                  searchOverride={tasksSearchOverride}
+                  onSearchOverrideConsumed={() => setTasksSearchOverride(null)}
                   lang={lang}
                   api={api}
                   tr={tr}
                   onRefresh={loadTasks}
+                  onPreview={setPreviewItem}
                   onConfirm={setConfirmState}
                 />
               </div>

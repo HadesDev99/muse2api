@@ -26,9 +26,16 @@ from muse2api import app  # noqa: E402
 from muse2api.auto_import import (  # noqa: E402
     AutoImportManager,
     DEFAULT_DEMO_LINE,
+    ParsedCredential,
+    _resolve_otp_api_url,
+    extract_email_otp,
+    fetch_otp_url_latest,
     generate_totp,
+    is_tempmail_plus_email,
     normalize_totp_secret,
     parse_import_lines,
+    poll_otp_url_once,
+    poll_tempmail_plus_otp_once,
 )
 from muse2api.guided_login import GuidedLoginManager, detect_chromium  # noqa: E402
 from muse2api.proxy_pool import ProxyPoolManager  # noqa: E402
@@ -745,6 +752,533 @@ class LocalMockChromiumTests(unittest.TestCase):
             asyncio.run(_run())
         finally:
             app.store.accounts = saved_accounts
+
+    def test_saved_credentials_auto_relogin_and_redaction(self):
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        saved_last_try = dict(app._AUTO_RELOGIN_LAST_TRY)
+        try:
+            app.store.accounts = []
+            app._AUTO_RELOGIN_LAST_TRY.clear()
+            headers = {"Authorization": "Bearer auto-import-test-key"}
+            secret_pw = "UltraSecretPass999!"
+            secret_2fa = "JBSWY3DPEHPK3PXP"
+
+            # 1. Manager saves credentials when save_credentials=True and skips when False
+            mgr = AutoImportManager()
+            acc_saved = app.store.add_account({"hatch_sess": "old"}, label="custom-acc-1")
+            aid = acc_saved["id"]
+
+            class FakeGuided:
+                def __init__(self):
+                    self.calls = []
+                def get_capabilities(self, configured_chromium=""):
+                    return {"available": True}
+                async def start_session(self, **kw):
+                    self.calls.append(kw)
+                    return {"session_id": f"s-{len(self.calls)}", "login_url": "/guided-login/s"}
+                async def wait_session(self, sid):
+                    return {"status": "succeeded", "account_id": aid, "updated": True, "cookie_count": 3}
+
+            async def ok_test(_aid):
+                return {"ok": True, "message": "ok"}
+
+            guided = FakeGuided()
+            cred_nosave = ParsedCredential(line=1, email="u@example.com", password=secret_pw, totp_secret=secret_2fa, account_id=aid)
+
+            async def _run_mgr():
+                j1 = await mgr.start_job(
+                    creds=[cred_nosave], store=app.store, proxy_pool=app.proxy_pool,
+                    guided_manager=guided, http_test_fn=ok_test, browser_test_fn=ok_test,
+                    save_credentials=False, proxy_mode="default",
+                )
+                await mgr.wait_job(j1["job_id"])
+                self.assertNotIn("credentials", app.store.get_account(aid))
+
+                cred_save = ParsedCredential(line=1, email="u@example.com", password=secret_pw, totp_secret=secret_2fa, account_id=aid)
+                j2 = await mgr.start_job(
+                    creds=[cred_save], store=app.store, proxy_pool=app.proxy_pool,
+                    guided_manager=guided, http_test_fn=ok_test, browser_test_fn=ok_test,
+                    save_credentials=True, proxy_mode="default",
+                )
+                await mgr.wait_job(j2["job_id"])
+                self.assertEqual(guided.calls[-1]["label"], "custom-acc-1")
+
+            asyncio.run(_run_mgr())
+            raw_acc = app.store.get_account(aid)
+            self.assertEqual(raw_acc["credentials"]["email"], "u@example.com")
+            self.assertEqual(raw_acc["credentials"]["password"], secret_pw)
+            self.assertEqual(raw_acc["credentials"]["totp_secret"], secret_2fa)
+
+            # 2. Public account API never leaks password or 2FA secret
+            pub = app.store.public_account(raw_acc)
+            self.assertNotIn("credentials", pub)
+            self.assertTrue(pub["has_credentials"])
+            self.assertTrue(pub["has_2fa"])
+            self.assertEqual(pub["cred_email"], "u@example.com")
+            self.assertNotIn(secret_pw, json.dumps(app.store.list_accounts()))
+            self.assertNotIn(secret_2fa, json.dumps(app.store.list_accounts()))
+
+            # 3. API endpoints: /credentials update + clear + /auto-relogin
+            started_jobs = []
+            async def fake_start_job(**kw):
+                started_jobs.append(kw)
+                return {"job_id": "relogin-job-1", "status": "running", "rows": []}
+
+            async def _run_api():
+                async with Client(app.app, headers) as client:
+                    # Reject bad 2FA
+                    r_bad = await client.post(f"/admin/accounts/{aid}/credentials", json_data={
+                        "line": "u@example.com|Pass123!|NOT_BASE32!!!",
+                    })
+                    self.assertEqual(r_bad.status_code, 400)
+
+                    # Save via line
+                    r_ok = await client.post(f"/admin/accounts/{aid}/credentials", json_data={
+                        "line": f"new@example.com|{secret_pw}|{secret_2fa}",
+                    })
+                    self.assertEqual(r_ok.status_code, 200, r_ok.body)
+                    self.assertTrue(r_ok.json()["has_credentials"])
+                    self.assertNotIn(secret_pw, r_ok.body.decode("utf-8", "ignore"))
+                    self.assertNotIn(secret_2fa, r_ok.body.decode("utf-8", "ignore"))
+
+                    # Trigger auto-relogin
+                    with patch.object(app.auto_import_manager, "start_job", side_effect=fake_start_job):
+                        r_rel = await client.post("/admin/accounts/auto-relogin", json_data={
+                            "account_ids": [aid],
+                        })
+                    self.assertEqual(r_rel.status_code, 200, r_rel.body)
+                    self.assertEqual(len(started_jobs), 1)
+                    self.assertEqual(started_jobs[0]["creds"][0].account_id, aid)
+                    self.assertEqual(started_jobs[0]["creds"][0].email, "new@example.com")
+
+                    # Clear credentials
+                    r_clr = await client.post(f"/admin/accounts/{aid}/credentials", json_data={"line": ""})
+                    self.assertEqual(r_clr.status_code, 200)
+                    self.assertTrue(r_clr.json()["cleared"])
+                    self.assertFalse(r_clr.json()["has_credentials"])
+
+                    # Auto-relogin without saved credentials fails cleanly
+                    r_none = await client.post("/admin/accounts/auto-relogin", json_data={"account_ids": [aid]})
+                    self.assertEqual(r_none.status_code, 400)
+
+            asyncio.run(_run_api())
+
+            # 4. Background keepalive auto-relogin triggers once for session_expired account with cooldown
+            app.store.update_account(
+                aid,
+                ok=False,
+                block_reason="session_expired",
+                credentials={"email": "bg@example.com", "password": secret_pw, "totp_secret": secret_2fa},
+            )
+            bg_calls = []
+            async def fake_bg_start(**kw):
+                bg_calls.append(kw)
+                return {"job_id": "bg-1", "status": "running"}
+
+            with patch.object(app, "_probe_account_sync", return_value={"id": aid, "ok": False}), \
+                 patch.object(app.auto_import_manager, "_active_job", return_value=None), \
+                 patch.object(app.auto_import_manager, "start_job", side_effect=fake_bg_start):
+                asyncio.run(app.run_keepalive_all(force=False))
+                asyncio.run(app.run_keepalive_all(force=False))
+            self.assertEqual(len(bg_calls), 1)
+            self.assertEqual(bg_calls[0]["creds"][0].account_id, aid)
+        finally:
+            app.store.accounts = saved_accounts
+            app._AUTO_RELOGIN_LAST_TRY.clear()
+            app._AUTO_RELOGIN_LAST_TRY.update(saved_last_try)
+
+    def test_tempmail_plus_parser_otp_extract_poll_and_cookie_import_creds(self):
+        self.assertTrue(is_tempmail_plus_email("Lunzo@merepost.com"))
+        self.assertTrue(is_tempmail_plus_email("u@mailto.plus"))
+        self.assertTrue(is_tempmail_plus_email("u@fexpost.com"))
+        self.assertFalse(is_tempmail_plus_email("u@gmail.com"))
+
+        raw = "\n".join([
+            "Lunzo@merepost.com|Pass123!|AB12CD|hatch_sess=s1; hatch_vml=v1",
+            "other@gmail.com | Pass456! | XY98ZW | hatch_sess=s2; dpr=1",
+            "Lunzo2@merepost.com|Pass789!|QW12ER",
+            "ste@sc.us|Pass=Eq!1|hatch_sess=s4; dpr=1.25|E3AMQO",
+            "demo.nopass@fexpost.com|https://tempmail.plus/en/?demo.nopass@fexpost.com",
+            "onlycookie@mailto.plus|hatch_sess=s5; hatch_vml=v5",
+            "gmailonlycookie@gmail.com|hatch_sess=s6; hatch_vml=v6",
+        ])
+        creds, errs = parse_import_lines(raw)
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0]["email"], "gmailonlycookie@gmail.com")
+        self.assertEqual(errs[0]["error"], "Password cannot be empty")
+        self.assertEqual(len(creds), 6)
+        self.assertEqual(creds[0].email, "Lunzo@merepost.com")
+        self.assertEqual(creds[0].password, "Pass123!")
+        self.assertEqual(creds[0].totp_secret, "")
+        self.assertTrue(creds[0].has_email_otp)
+        self.assertFalse(creds[1].has_email_otp)
+        self.assertEqual(creds[1].password, "Pass456!")
+        self.assertEqual(creds[1].totp_secret, "")
+        self.assertTrue(creds[2].has_email_otp)
+        self.assertEqual(creds[2].totp_secret, "")
+        self.assertEqual(creds[3].password, "Pass=Eq!1")
+        self.assertEqual(creds[4].email, "demo.nopass@fexpost.com")
+        self.assertEqual(creds[4].password, "")
+        self.assertEqual(creds[4].otp_url, "")
+        self.assertTrue(creds[4].has_email_otp)
+        self.assertEqual(creds[5].email, "onlycookie@mailto.plus")
+        self.assertEqual(creds[5].password, "")
+        self.assertTrue(creds[5].has_email_otp)
+
+        # OTP extraction ignores email digits, CSS hex colors, and timestamps
+        self.assertEqual(extract_email_otp("<div><span>482910</span></div>"), "482910")
+        noisy = (
+            "<style>.c { color: #654321; }</style>"
+            "<p>Hi user123456@merepost.com, m=+111111.2 t=999999 your Muse code is 739201.</p>"
+        )
+        self.assertEqual(extract_email_otp(noisy), "739201")
+
+        # Polling ignores seen IDs and prefers Muse/Meta verification email
+        fake_list = [
+            {"mail_id": 102, "from_mail": "noreply@muse.ai", "from_name": "Muse", "subject": "Verification code", "timestamp": 2000},
+            {"mail_id": 101, "from_mail": "news@promo.test", "from_name": "Promo", "subject": "Sale 111222", "timestamp": 2000},
+            {"mail_id": 100, "from_mail": "noreply@muse.ai", "from_name": "Muse", "subject": "Old code 000000", "timestamp": 1990},
+        ]
+        fake_detail = {"mail_id": 102, "subject": "Your code", "html": "<span>849201</span>", "text": ""}
+        with patch("muse2api.auto_import.fetch_tempmail_plus_list", return_value=fake_list), \
+             patch("muse2api.auto_import.fetch_tempmail_plus_mail", return_value=fake_detail):
+            code, mid = poll_tempmail_plus_otp_once("Lunzo@merepost.com", {"100"}, min_timestamp=1995)
+        self.assertEqual((code, mid), ("849201", "102"))
+
+        # Cookie import saves credentials when line has email|password|invite_code|cookie
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        try:
+            app.store.accounts = []
+            headers = {"Authorization": "Bearer auto-import-test-key"}
+
+            async def _check():
+                async with Client(app.app, headers) as client:
+                    rp = await client.post("/admin/auto-import/parse", json_data={
+                        "lines": "Lunzo@merepost.com|Pass123!|AB12CD|hatch_sess=s1",
+                    })
+                    self.assertEqual(rp.status_code, 200, rp.body)
+                    self.assertTrue(rp.json()["items"][0]["has_email_otp"])
+                    self.assertFalse(rp.json()["items"][0]["has_2fa"])
+
+                    rb = await client.post("/admin/accounts", json_data={
+                        "batch": "\n".join([
+                            "Lunzo@merepost.com|SecretTemp1!|AB12CD|hatch_sess=ck1; hatch_vml=v1",
+                            "nat@sc.us|_fbp=1; hatch_sess=ck2|BQQ7EI",
+                            "onlycookie@mailto.plus|hatch_sess=ck3; hatch_vml=v3",
+                        ]),
+                    })
+                    self.assertEqual(rb.status_code, 200, rb.body)
+                    body = rb.json()
+                    self.assertNotIn("SecretTemp1!", rb.body.decode("utf-8", "ignore"))
+                    a0 = app.store.get_account(body["added"][0]["id"])
+                    a1 = app.store.get_account(body["added"][1]["id"])
+                    a2 = app.store.get_account(body["added"][2]["id"])
+                    self.assertEqual(a0["credentials"], {
+                        "email": "Lunzo@merepost.com",
+                        "password": "SecretTemp1!",
+                        "totp_secret": "",
+                        "email_otp": True,
+                    })
+                    self.assertNotIn("credentials", a1)
+                    self.assertEqual(a2["credentials"], {
+                        "email": "onlycookie@mailto.plus",
+                        "password": "",
+                        "totp_secret": "",
+                        "email_otp": True,
+                    })
+
+            asyncio.run(_check())
+        finally:
+            app.store.accounts = saved_accounts
+
+    def test_real_chromium_tempmail_plus_email_otp_flow(self):
+        chrome = detect_chromium("")
+        if not chrome:
+            self.skipTest("Chrome/Chromium not installed")
+
+        state = {"events": [], "inbox": {
+            "lunzo@merepost.com": [{"mail_id": 10, "from_mail": "noreply@muse.ai", "subject": "Old 000000", "timestamp": 1000}],
+            "postpw@fexpost.com": [],
+        }, "details": {}}
+
+        class MockTempMailHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send_html(self, html: str, cookie: str | None = None):
+                data = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/":
+                    self._send_html(
+                        "<html><body><h1>Log in</h1>"
+                        "<form method='POST' action='/step1'>"
+                        "<input aria-label='Mobile number or email' name='id'>"
+                        "<button type='submit'>Continue</button>"
+                        "</form></body></html>"
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                form = parse_qs(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/step1":
+                    val = (form.get("id") or [""])[0]
+                    state["events"].append(("email", val))
+                    if val.lower() == "lunzo@merepost.com":
+                        # Deliver fresh OTP into mock tempmail.plus inbox after snapshot
+                        state["inbox"]["lunzo@merepost.com"].insert(0, {
+                            "mail_id": 11, "from_mail": "noreply@muse.ai", "subject": "Your Muse code", "timestamp": 9999999999,
+                        })
+                        state["details"][("lunzo@merepost.com", "11")] = {
+                            "mail_id": 11, "subject": "Your Muse code", "html": "<p>Code: <span>654321</span></p>", "text": "",
+                        }
+                        self._send_html(
+                            "<html><body><h1>Enter your code to log in</h1>"
+                            "<p>Enter the 6-digit code we sent to your email.</p>"
+                            "<form method='POST' action='/email-otp'>"
+                            "<input type='text' autocomplete='one-time-code' aria-label='6-digit security code' name='email_code'>"
+                            "<button type='submit'>Next</button>"
+                            "</form>"
+                            "<button type='button'>Try another way</button>"
+                            "</body></html>"
+                        )
+                    else:
+                        self._send_html(
+                            f"<html><body><h1>Enter password</h1>"
+                            f"<form method='POST' action='/pw?u={val}'>"
+                            f"<input type='password' aria-label='Password' name='pass'>"
+                            f"<button type='submit'>Next</button>"
+                            f"</form></body></html>"
+                        )
+                elif self.path == "/email-otp":
+                    code = (form.get("email_code") or [""])[0]
+                    state["events"].append(("email_otp", code))
+                    self._send_html(
+                        "<html><body><h1>Signed in</h1></body></html>",
+                        cookie=f"hatch_sess=otp-{code}; HttpOnly; Path=/",
+                    )
+                elif self.path.startswith("/pw"):
+                    who = self.path.split("u=", 1)[-1].lower()
+                    state["events"].append(("password", who))
+                    if who == "postpw@fexpost.com":
+                        self._send_html(
+                            "<html><body><h1>Choose verification</h1>"
+                            "<form method='POST' action='/method'>"
+                            "<label><input type='radio' name='two-factor-method' value='sms' checked> SMS</label>"
+                            "<label><input type='radio' name='two-factor-method' value='email'> Send code to email</label>"
+                            "<button type='submit'>Next</button>"
+                            "</form></body></html>"
+                        )
+                    else:
+                        self._send_html(
+                            "<html><body><h1>Check your email</h1>"
+                            "<p>We sent a code to your email.</p>"
+                            "<form method='POST' action='/email-otp'>"
+                            "<input type='text' aria-label='Confirmation code' name='email_code'>"
+                            "<button type='submit'>Next</button>"
+                            "</form></body></html>"
+                        )
+                elif self.path == "/method":
+                    choice = (form.get("two-factor-method") or [""])[0]
+                    state["events"].append(("method", choice))
+                    state["inbox"]["postpw@fexpost.com"].insert(0, {
+                        "mail_id": 21, "from_mail": "noreply@muse.ai", "subject": "Code 778899", "timestamp": 9999999999,
+                    })
+                    self._send_html(
+                        "<html><body><h1>Check your email</h1>"
+                        "<p>We sent a code to your email.</p>"
+                        "<form method='POST' action='/email-otp'>"
+                        "<input type='text' aria-label='Confirmation code' name='email_code'>"
+                        "<button type='submit'>Next</button>"
+                        "</form></body></html>"
+                    )
+
+        def fake_list(email, **_kw):
+            return list(state["inbox"].get(email.lower(), []))
+
+        def fake_detail(email, mail_id, **_kw):
+            return dict(state["details"].get((email.lower(), str(mail_id)), {}))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockTempMailHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/"
+            store = Store(app.CFG)
+            store.accounts = []
+            pool = ProxyPoolManager(app.CFG)
+            pool.entries = []
+            guided = GuidedLoginManager()
+            mgr = AutoImportManager()
+
+            creds, errs = parse_import_lines("\n".join([
+                "Lunzo@merepost.com|Pass123!|AB12CD|hatch_sess=old1",
+                "postpw@fexpost.com|Pass456!|XY98ZW|hatch_sess=old2",
+                "manual@gmail.com|Pass789!",
+            ]))
+            self.assertEqual(errs, [])
+
+            async def run():
+                with patch("muse2api.auto_import.fetch_tempmail_plus_list", side_effect=fake_list), \
+                     patch("muse2api.auto_import.fetch_tempmail_plus_mail", side_effect=fake_detail):
+                    job = await mgr.start_job(
+                        creds=creds,
+                        store=store,
+                        proxy_pool=pool,
+                        guided_manager=guided,
+                        http_test_fn=lambda aid: asyncio.sleep(0, result={"ok": True}),
+                        browser_test_fn=lambda aid: asyncio.sleep(0, result={"ok": True}),
+                        proxy_mode="default",
+                        start_url=url,
+                        site_host="127.0.0.1",
+                        timeout=60,
+                        action_cooldown=0.3,
+                        stall_seconds=8.0,
+                    )
+                    jid = job["job_id"]
+                    saw_manual_pause = False
+                    for _ in range(120):
+                        cur = mgr.get_job(jid)
+                        if cur["rows"][2]["status"] == "needs_human":
+                            saw_manual_pause = True
+                            await mgr.skip_current(jid, guided)
+                            break
+                        if cur["status"] != "running":
+                            break
+                        await asyncio.sleep(0.5)
+                    done = await mgr.wait_job(jid)
+                    return done, saw_manual_pause
+
+            done, saw_manual_pause = asyncio.run(run())
+            self.assertEqual(done["rows"][0]["status"], "succeeded", done)
+            self.assertEqual(done["rows"][1]["status"], "succeeded", done)
+            self.assertEqual(done["rows"][2]["status"], "skipped", done)
+            self.assertTrue(saw_manual_pause, done)
+            self.assertEqual(store.accounts[0]["cookies"]["hatch_sess"], "otp-654321")
+            self.assertEqual(store.accounts[1]["cookies"]["hatch_sess"], "otp-778899")
+            self.assertEqual(store.accounts[0]["credentials"]["email"], "Lunzo@merepost.com")
+            self.assertIn(("method", "email"), state["events"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_otp_url_format_polling_ssrf_and_credential_storage(self):
+        good_url = "https://otp.example.test/read?email=demo.otp%40example.test&key=SecretOtpKey123"
+        self.assertEqual(
+            _resolve_otp_api_url(good_url),
+            "https://otp.example.test/otp?email=demo.otp%40example.test&key=SecretOtpKey123",
+        )
+        creds, errs = parse_import_lines("\n".join([
+            f"demo.otp@example.test|{good_url}|hatch_sess=abc123",
+            "badssrf@example.test|https://127.0.0.1/read?key=SecretLeak99|hatch_sess=x",
+            "badlocal@example.test|https://localhost/read?key=SecretLeak98|hatch_sess=x",
+        ]))
+        self.assertEqual(len(creds), 1)
+        self.assertEqual(len(errs), 2)
+        self.assertEqual(creds[0].email, "demo.otp@example.test")
+        self.assertEqual(creds[0].password, "")
+        self.assertEqual(creds[0].otp_url, good_url)
+        self.assertTrue(creds[0].has_email_otp)
+        err_blob = json.dumps(errs)
+        self.assertNotIn("SecretLeak99", err_blob)
+        self.assertNotIn("SecretLeak98", err_blob)
+
+        with patch("muse2api.auto_import.fetch_otp_url_latest", return_value=("654321", "url:654321:2026-12-27T01:00:00Z")):
+            self.assertEqual(poll_otp_url_once(good_url, {"url:654321:2026-12-27T01:00:00Z"}), (None, None))
+            self.assertEqual(poll_otp_url_once(good_url, set()), ("654321", "url:654321:2026-12-27T01:00:00Z"))
+
+        # DNS-resolved private IP must be rejected before making any HTTP request
+        fake_loopback_dns = [(2, 1, 6, "", ("127.0.0.1", 443))]
+        with patch("muse2api.auto_import.socket.getaddrinfo", return_value=fake_loopback_dns), \
+             patch("muse2api.auto_import.requests.Session.get") as mock_get:
+            with self.assertRaises(ValueError):
+                fetch_otp_url_latest("https://rebind.example.test/otp?key=1")
+            mock_get.assert_not_called()
+
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        saved_entries = copy.deepcopy(app.proxy_pool.entries)
+        saved_last_try = dict(app._AUTO_RELOGIN_LAST_TRY)
+        try:
+            app.store.accounts = []
+            app.proxy_pool.entries = [
+                {"id": "p1", "name": "us-1", "server": "http://127.0.0.1:18801", "enabled": True},
+            ]
+            app._AUTO_RELOGIN_LAST_TRY.clear()
+            headers = {"Authorization": "Bearer auto-import-test-key"}
+
+            async def _check():
+                async with Client(app.app, headers) as client:
+                    rb = await client.post("/admin/accounts", json_data={
+                        "batch": f"demo.otp@example.test|{good_url}|hatch_sess=ck_otp_1",
+                    })
+                    self.assertEqual(rb.status_code, 200, rb.body)
+                    self.assertNotIn("SecretOtpKey123", rb.body.decode("utf-8", "ignore"))
+                    aid = rb.json()["added"][0]["id"]
+                    raw_acc = app.store.get_account(aid)
+                    self.assertEqual(raw_acc["credentials"]["otp_url"], good_url)
+                    pub = app.store.public_account(raw_acc)
+                    self.assertTrue(pub["has_credentials"])
+                    self.assertNotIn("SecretOtpKey123", json.dumps(pub))
+                    relogin_creds = app._build_relogin_creds([aid])
+                    self.assertEqual(len(relogin_creds), 1)
+                    self.assertEqual(relogin_creds[0].otp_url, good_url)
+
+                    # Non-tempmail.plus JSON email_otp without password/otp_url is rejected; tempmail.plus is accepted
+                    r_rej = await client.post(f"/admin/accounts/{aid}/credentials", json_data={
+                        "email": "user@gmail.com",
+                        "email_otp": True,
+                    })
+                    self.assertEqual(r_rej.status_code, 400)
+                    r_ok = await client.post(f"/admin/accounts/{aid}/credentials", json_data={
+                        "email": "user@fexpost.com",
+                        "email_otp": True,
+                    })
+                    self.assertEqual(r_ok.status_code, 200)
+
+                    # Manual auto-relogin picks proxy_mode="pool" when proxy_pool.entries has enabled proxies
+                    seen_modes = []
+                    async def fake_start(**kw):
+                        seen_modes.append(kw["proxy_mode"])
+                        return {"job_id": "pool-check", "status": "running"}
+
+                    with patch.object(app.auto_import_manager, "start_job", side_effect=fake_start):
+                        r_rel = await client.post("/admin/accounts/auto-relogin", json_data={"account_ids": [aid]})
+                    self.assertEqual(r_rel.status_code, 200, r_rel.body)
+                    self.assertEqual(seen_modes, ["pool"])
+
+                    # Background keepalive does not burn 6h cooldown if start_job raises RuntimeError
+                    app.store.update_account(aid, ok=False, block_reason="session_expired")
+                    attempts = {"n": 0}
+                    async def flaky_start(**kw):
+                        attempts["n"] += 1
+                        if attempts["n"] == 1:
+                            raise RuntimeError("An auto-import job is already running")
+                        seen_modes.append(kw["proxy_mode"])
+                        return {"job_id": "bg-ok", "status": "running"}
+
+                    with patch.object(app, "_probe_account_sync", return_value={"id": aid, "ok": False}), \
+                         patch.object(app.auto_import_manager, "_active_job", return_value=None), \
+                         patch.object(app.auto_import_manager, "start_job", side_effect=flaky_start):
+                        await app.run_keepalive_all(force=False)
+                        await app.run_keepalive_all(force=False)
+                    self.assertEqual(attempts["n"], 2)
+                    self.assertEqual(seen_modes, ["pool", "pool"])
+
+            asyncio.run(_check())
+        finally:
+            app.store.accounts = saved_accounts
+            app.proxy_pool.entries = saved_entries
+            app._AUTO_RELOGIN_LAST_TRY.clear()
+            app._AUTO_RELOGIN_LAST_TRY.update(saved_last_try)
 
 
 if __name__ == "__main__":

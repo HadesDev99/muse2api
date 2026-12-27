@@ -334,9 +334,11 @@ export function TunnelCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] text-muted-foreground">
-            {tunnel?.binary_installed ? tr("tunnel_bin_ready") : tr("tunnel_bin_auto")}
-          </span>
+          {!tunnel?.binary_installed && (
+            <span className="text-[11px] text-muted-foreground">
+              {tr("tunnel_bin_auto")}
+            </span>
+          )}
           {isActive ? (
             <Button
               type="button"

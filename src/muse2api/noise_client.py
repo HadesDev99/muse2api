@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 import ctypes
 import ctypes.util
 import hashlib
@@ -26,7 +27,7 @@ import uuid
 
 import websocket
 
-from muse2api.proxy import HTTPProxyRelay, request_proxy_context
+from muse2api.proxy import HTTPProxyRelay, cffi_request_proxies, request_proxy_context
 
 log = logging.getLogger("muse2api.noise")
 
@@ -454,10 +455,33 @@ def decode_service_response(raw_service_resp: bytes) -> dict:
 # 4. Token Cache & Direct Noise Client
 # ---------------------------------------------------------------------------
 _TOKEN_CACHE_LOCK = threading.Lock()
-_TOKEN_CACHE: dict[tuple[str, str], dict] = {}
+_TOKEN_CACHE: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+_TOKEN_CACHE_BY_ACCOUNT: dict[str, set[tuple[str, str]]] = {}
+_TOKEN_CACHE_MAX = 50000
 _TOKEN_TTL_SEC = 900.0  # Refresh /api/hatch/token every 15 minutes
 _INLINE_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 _FS_WRITE_CHUNK = 512 * 1024
+
+
+def _token_cache_set_locked(ckey: tuple[str, str], val: dict) -> None:
+    if ckey in _TOKEN_CACHE:
+        _TOKEN_CACHE.move_to_end(ckey)
+    _TOKEN_CACHE[ckey] = val
+    _TOKEN_CACHE_BY_ACCOUNT.setdefault(ckey[0], set()).add(ckey)
+    while len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+        old_key, _ = _TOKEN_CACHE.popitem(last=False)
+        bucket = _TOKEN_CACHE_BY_ACCOUNT.get(old_key[0])
+        if bucket is not None:
+            bucket.discard(old_key)
+            if not bucket:
+                _TOKEN_CACHE_BY_ACCOUNT.pop(old_key[0], None)
+
+
+def _token_cache_get_locked(ckey: tuple[str, str]) -> dict | None:
+    val = _TOKEN_CACHE.get(ckey)
+    if val is not None:
+        _TOKEN_CACHE.move_to_end(ckey)
+    return val
 
 # Warm Noise WebSocket pool: reuse authenticated Noise_XX connections for idle accounts.
 _CONN_POOL_LOCK = threading.Lock()
@@ -551,9 +575,16 @@ def invalidate_token_cache(account_id: str | None = None):
     with _TOKEN_CACHE_LOCK:
         if not account_id:
             _TOKEN_CACHE.clear()
+            _TOKEN_CACHE_BY_ACCOUNT.clear()
         else:
-            for k in [k for k in _TOKEN_CACHE if k[0] == account_id]:
-                _TOKEN_CACHE.pop(k, None)
+            keys = _TOKEN_CACHE_BY_ACCOUNT.pop(account_id, None)
+            if keys:
+                for k in keys:
+                    _TOKEN_CACHE.pop(k, None)
+            elif _TOKEN_CACHE:
+                # Handle direct test mutations of _TOKEN_CACHE that bypassed _token_cache_set_locked.
+                for k in [k for k in _TOKEN_CACHE if k[0] == account_id]:
+                    _TOKEN_CACHE.pop(k, None)
     close_warm_connections(account_id)
     try:
         from muse2api import rust_bridge
@@ -569,17 +600,18 @@ def seed_session_vm(account_id: str | None, proxy: dict | None, vm_id: str | Non
         return
     psrv = (proxy or {}).get("server") or ""
     ep = endpoint_url or f"wss://{vm_id}.metaaivm.com/"
+    ckey = (account_id, psrv)
     with _TOKEN_CACHE_LOCK:
-        cur = _TOKEN_CACHE.get((account_id, psrv))
+        cur = _token_cache_get_locked(ckey)
         if cur and cur.get("vm_id") == vm_id and cur.get("token"):
             return
-        _TOKEN_CACHE[(account_id, psrv)] = {
+        _token_cache_set_locked(ckey, {
             "vm_id": vm_id,
             "endpoint_url": ep,
             "token": "",
             "notary_token": "",
             "ts": time.monotonic(),
-        }
+        })
 
 
 def _normalize_workspace_path(raw: str) -> str:
@@ -812,13 +844,14 @@ class NoiseClient:
     def _fetch_credentials(self, force_refresh: bool = False) -> dict:
         from muse2api.engine import (
             MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
-            _http_request_errors, _muse_http_request,
+            _format_proxy_error, _http_request_errors, _muse_http_request,
+            classify_auth_block_payload,
         )
         ckey = self._cache_key()
         seeded_vm = None
         if not force_refresh:
             with _TOKEN_CACHE_LOCK:
-                cached = _TOKEN_CACHE.get(ckey)
+                cached = _token_cache_get_locked(ckey)
                 if cached and (time.monotonic() - cached["ts"]) < _TOKEN_TTL_SEC:
                     if cached.get("token"):
                         return cached
@@ -836,17 +869,26 @@ class NoiseClient:
                     r = _muse_http_request(
                         "GET", "https://muse.ai/api/session",
                         headers=self._http_headers(), timeout=15,
-                        allow_redirects=False, proxies=proxies,
+                        allow_redirects=False, proxies=proxies, proxy_retries=1,
                     )
                 except _http_request_errors() as exc:
                     if self.proxy:
-                        raise MuseProxyError(f"Proxy request to /api/session failed ({type(exc).__name__})") from None
+                        raise MuseProxyError(_format_proxy_error("Proxy request to /api/session failed", exc)) from None
                     raise MuseGenerationError(f"Network request to /api/session failed ({type(exc).__name__})") from None
 
                 if self.proxy and r.status_code == 407:
                     raise MuseProxyError("Proxy auth failed (HTTP 407)")
                 if r.status_code == 401:
                     raise MuseAuthError("Session expired (/api/session HTTP 401)")
+                if r.status_code == 403:
+                    try:
+                        err_j = r.json()
+                    except Exception:
+                        err_j = None
+                    block = classify_auth_block_payload(err_j)
+                    if block:
+                        b_reason, b_msg, b_url = block
+                        raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
                 if r.status_code != 200:
                     raise NoiseFallbackError(f"/api/session HTTP {r.status_code}")
 
@@ -858,9 +900,31 @@ class NoiseClient:
                 if not isinstance(sj, dict) or sj.get("status") != "assigned":
                     if rotated:
                         self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                    block = classify_auth_block_payload(sj)
+                    if block:
+                        b_reason, b_msg, b_url = block
+                        raise MuseAuthError(
+                            b_msg, reason=b_reason, cookies=self.cookies,
+                            cookies_exp=self.expires, rotated=rotated, checkpoint_url=b_url,
+                        )
+                    issue = sj.get("vm_resolution_issue") if isinstance(sj, dict) else None
+                    retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
                     raise MuseSessionUnavailable(
                         f"Workspace not assigned yet (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
                         self.cookies, self.expires, rotated,
+                        status=str(sj.get("status") or "") if isinstance(sj, dict) else "",
+                        retryable=retryable,
+                    )
+
+                if str(sj.get("vm_state") or "").strip().upper() == "DISABLED":
+                    if rotated:
+                        self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                    raise MuseAuthError(
+                        "Muse VM is disabled on this account, cannot generate or chat",
+                        reason="vm_disabled",
+                        cookies=self.cookies,
+                        cookies_exp=self.expires,
+                        rotated=rotated,
                     )
 
                 vm_id = sj.get("vm_id")
@@ -886,17 +950,26 @@ class NoiseClient:
                     "POST", "https://muse.ai/api/hatch/token",
                     headers={**self._http_headers(), "Content-Type": "application/json"},
                     json={"vmAddress": endpoint_url, "vmName": vm_id},
-                    timeout=15, allow_redirects=False, proxies=proxies,
+                    timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
                 )
             except _http_request_errors() as exc:
                 if self.proxy:
-                    raise MuseProxyError(f"Proxy request to /api/hatch/token failed ({type(exc).__name__})") from None
+                    raise MuseProxyError(_format_proxy_error("Proxy request to /api/hatch/token failed", exc)) from None
                 raise NoiseFallbackError(f"Network request to /api/hatch/token failed ({type(exc).__name__})") from None
 
             if self.proxy and rt.status_code == 407:
                 raise MuseProxyError("Proxy auth failed (HTTP 407)")
             if rt.status_code == 401:
                 raise MuseAuthError("Session expired (/api/hatch/token HTTP 401)")
+            if rt.status_code == 403:
+                try:
+                    err_tj = rt.json()
+                except Exception:
+                    err_tj = None
+                block = classify_auth_block_payload(err_tj)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
             if rt.status_code != 200:
                 raise NoiseFallbackError(f"/api/hatch/token HTTP {rt.status_code}: {rt.text[:200]}")
 
@@ -917,8 +990,160 @@ class NoiseClient:
                 "ts": time.monotonic(),
             }
             with _TOKEN_CACHE_LOCK:
-                _TOKEN_CACHE[ckey] = creds
+                _token_cache_set_locked(ckey, creds)
             return creds
+
+    async def afetch_credentials(self, force_refresh: bool = False) -> dict:
+        """Async Noise credential fetch using pooled curl_cffi AsyncSession (zero OS threads)."""
+        from muse2api.engine import (
+            MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
+            _amuse_http_request, _format_proxy_error, _http_request_errors,
+            classify_auth_block_payload,
+        )
+        ckey = self._cache_key()
+        seeded_vm = None
+        if not force_refresh:
+            with _TOKEN_CACHE_LOCK:
+                cached = _token_cache_get_locked(ckey)
+                if cached and (time.monotonic() - cached["ts"]) < _TOKEN_TTL_SEC:
+                    if cached.get("token"):
+                        return cached
+                    if cached.get("vm_id"):
+                        seeded_vm = dict(cached)
+
+        proxies = cffi_request_proxies(self.proxy)
+        rotated = False
+        if seeded_vm:
+            vm_id = seeded_vm["vm_id"]
+            endpoint_url = seeded_vm.get("endpoint_url") or f"wss://{vm_id}.metaaivm.com/"
+        else:
+            try:
+                r = await _amuse_http_request(
+                    "GET", "https://muse.ai/api/session",
+                    headers=self._http_headers(), timeout=15,
+                    allow_redirects=False, proxies=proxies, proxy_retries=1,
+                )
+            except _http_request_errors() as exc:
+                if self.proxy:
+                    raise MuseProxyError(_format_proxy_error("Proxy request to /api/session failed", exc)) from None
+                raise MuseGenerationError(f"Network request to /api/session failed ({type(exc).__name__})") from None
+
+            if self.proxy and r.status_code == 407:
+                raise MuseProxyError("Proxy auth failed (HTTP 407)")
+            if r.status_code == 401:
+                raise MuseAuthError("Session expired (/api/session HTTP 401)")
+            if r.status_code == 403:
+                try:
+                    err_j = r.json()
+                except Exception:
+                    err_j = None
+                block = classify_auth_block_payload(err_j)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
+            if r.status_code != 200:
+                raise NoiseFallbackError(f"/api/session HTTP {r.status_code}")
+
+            rotated = self.engine._harvest_response_cookies(r, self.cookies, self.expires, ignore_deletions=True)
+            try:
+                sj = r.json()
+            except ValueError:
+                raise NoiseFallbackError("Invalid non-JSON response on /api/session") from None
+            if not isinstance(sj, dict) or sj.get("status") != "assigned":
+                if rotated:
+                    self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                block = classify_auth_block_payload(sj)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(
+                        b_msg, reason=b_reason, cookies=self.cookies,
+                        cookies_exp=self.expires, rotated=rotated, checkpoint_url=b_url,
+                    )
+                issue = sj.get("vm_resolution_issue") if isinstance(sj, dict) else None
+                retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
+                raise MuseSessionUnavailable(
+                    f"Workspace not assigned yet (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
+                    self.cookies, self.expires, rotated,
+                    status=str(sj.get("status") or "") if isinstance(sj, dict) else "",
+                    retryable=retryable,
+                )
+
+            if str(sj.get("vm_state") or "").strip().upper() == "DISABLED":
+                if rotated:
+                    self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                raise MuseAuthError(
+                    "Muse VM is disabled on this account, cannot generate or chat",
+                    reason="vm_disabled",
+                    cookies=self.cookies,
+                    cookies_exp=self.expires,
+                    rotated=rotated,
+                )
+
+            vm_id = sj.get("vm_id")
+            endpoint_url = sj.get("endpoint_url") or (f"wss://{vm_id}.metaaivm.com/" if vm_id else "")
+            if not vm_id or not endpoint_url:
+                raise NoiseFallbackError("/api/session missing vm_id or endpoint_url")
+
+            if sj.get("vm_state") != "RUNNING" and sj.get("vm_state") != "DISABLED":
+                try:
+                    rw = await _amuse_http_request(
+                        "POST", "https://muse.ai/api/hatch/vm/wake",
+                        headers={**self._http_headers(), "Content-Type": "application/json"},
+                        json={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+                        timeout=10, allow_redirects=False, proxies=proxies,
+                    )
+                    if self.engine._harvest_response_cookies(rw, self.cookies, self.expires, ignore_deletions=True):
+                        rotated = True
+                except Exception:
+                    pass
+
+        try:
+            rt = await _amuse_http_request(
+                "POST", "https://muse.ai/api/hatch/token",
+                headers={**self._http_headers(), "Content-Type": "application/json"},
+                json={"vmAddress": endpoint_url, "vmName": vm_id},
+                timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
+            )
+        except _http_request_errors() as exc:
+            if self.proxy:
+                raise MuseProxyError(_format_proxy_error("Proxy request to /api/hatch/token failed", exc)) from None
+            raise NoiseFallbackError(f"Network request to /api/hatch/token failed ({type(exc).__name__})") from None
+
+        if self.proxy and rt.status_code == 407:
+            raise MuseProxyError("Proxy auth failed (HTTP 407)")
+        if rt.status_code == 401:
+            raise MuseAuthError("Session expired (/api/hatch/token HTTP 401)")
+        if rt.status_code == 403:
+            try:
+                err_tj = rt.json()
+            except Exception:
+                err_tj = None
+            block = classify_auth_block_payload(err_tj)
+            if block:
+                b_reason, b_msg, b_url = block
+                raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
+        if rt.status_code != 200:
+            raise NoiseFallbackError(f"/api/hatch/token HTTP {rt.status_code}: {rt.text[:200]}")
+
+        if self.engine._harvest_response_cookies(rt, self.cookies, self.expires, ignore_deletions=True):
+            rotated = True
+        if rotated:
+            self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+
+        tj = rt.json()
+        token = tj.get("token") or ""
+        if not token:
+            raise NoiseFallbackError("/api/hatch/token returned no valid token")
+        creds = {
+            "vm_id": vm_id,
+            "endpoint_url": endpoint_url,
+            "token": token,
+            "notary_token": tj.get("notary_token") or "",
+            "ts": time.monotonic(),
+        }
+        with _TOKEN_CACHE_LOCK:
+            _token_cache_set_locked(ckey, creds)
+        return creds
 
     def _open_ws(self, creds: dict):
         from muse2api.engine import MuseGenerationError, MuseProxyError
@@ -1550,6 +1775,26 @@ class NoiseClient:
                 return "".join(parts).strip()
         return str(pl.get("display_text") or pl.get("content") or "").strip()
 
+    async def agenerate(self, prompt: str, expect: str = "image", timeout: float = 240.0,
+                        on_progress=None, reference_images: list[str] | None = None) -> dict:
+        """Async zero-thread generation via Rust Noise worker (10k+ concurrent)."""
+        from muse2api import rust_bridge
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        refs_list = list(reference_images or ())
+        creds = await self.afetch_credentials(force_refresh=False)
+        try:
+            return await rust_bridge.agenerate_via_rust(
+                self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                refs_list, on_progress=on_progress,
+            )
+        except NoiseFallbackError:
+            invalidate_token_cache(self.account_id)
+            creds = await self.afetch_credentials(force_refresh=True)
+            return await rust_bridge.agenerate_via_rust(
+                self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                refs_list, on_progress=on_progress,
+            )
+
     def generate(self, prompt: str, expect: str = "image", timeout: float = 240.0,
                  on_progress=None, reference_images: list[str] | None = None,
                  stop_event=None) -> dict:
@@ -1957,6 +2202,49 @@ class NoiseClient:
                 self.release_to_pool()
             else:
                 self.close()
+
+    async def achat_stream(self, prompt: str, timeout: float = 300.0,
+                           reference_images: list[str] | None = None,
+                           emit_events: bool = False,
+                           session_id: str | None = None, baseline_seq: int = 0,
+                           turn_meta: dict | None = None,
+                           attachments: list[dict] | None = None):
+        """Async zero-thread chat stream via Rust Noise worker (10k+ concurrent)."""
+        from muse2api import rust_bridge
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        refs_list = list(reference_images or ())
+        atts_list = list(attachments or ())
+        creds = await self.afetch_credentials(force_refresh=False)
+        yielded = False
+        rust_kwargs: dict = {}
+        if emit_events:
+            rust_kwargs["emit_events"] = True
+        if session_id:
+            rust_kwargs["session_id"] = session_id
+        if baseline_seq:
+            rust_kwargs["baseline_seq"] = baseline_seq
+        if turn_meta is not None:
+            rust_kwargs["turn_meta"] = turn_meta
+        if atts_list:
+            rust_kwargs["attachments"] = atts_list
+        try:
+            async for piece in rust_bridge.achat_stream_via_rust(
+                self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                refs_list, **rust_kwargs,
+            ):
+                yielded = True
+                yield piece
+            return
+        except NoiseFallbackError:
+            if yielded:
+                raise
+            invalidate_token_cache(self.account_id)
+            creds = await self.afetch_credentials(force_refresh=True)
+            async for piece in rust_bridge.achat_stream_via_rust(
+                self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                refs_list, **rust_kwargs,
+            ):
+                yield piece
 
     def chat_stream(self, prompt: str, timeout: float = 300.0,
                     stop_event=None, reference_images: list[str] | None = None,

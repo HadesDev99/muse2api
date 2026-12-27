@@ -8,12 +8,15 @@ Verified flow:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 import copy
 import datetime
 import email.utils
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import mimetypes
@@ -25,6 +28,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import struct
 import socket
@@ -34,10 +38,11 @@ import threading
 import time
 import uuid
 import unicodedata
+import weakref
 
 from muse2api.cdp import CDP, http_json
 from muse2api.noise_client import NOISE_AVAILABLE, NoiseClient, NoiseFallbackError
-from muse2api.proxy import HTTPProxyRelay, request_proxy_context
+from muse2api.proxy import HTTPProxyRelay, cffi_request_proxies, request_proxy_context
 
 log = logging.getLogger("muse2api")
 
@@ -49,6 +54,9 @@ MAX_REFERENCE_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_REFERENCE_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_REFERENCE_VIDEO_SECONDS = 120
 _MIB = 1024 * 1024
+REF_SPOOL_PREFIX = "ref_spool:"
+REF_SPOOL_MIN_BYTES = 64 * 1024
+_REF_SPOOL_NONCE = secrets.token_hex(16)
 
 # Allowed reference MIME types for the muse composer mapped to file extensions.
 # Images, videos, and documents come from muse's frontend allowlist; audio is not listed
@@ -88,6 +96,89 @@ _MIME_ALIASES = {
 # Unreliable declared MIME types; sniff from file header instead
 _GENERIC_MIMES = {"", "application/octet-stream", "binary/octet-stream",
                   "application/binary", "application/unknown"}
+
+
+def ref_spool_dir(data_dir: str) -> str:
+    return os.path.join(data_dir, "ref_spool")
+
+
+def spool_ref_bytes(data: bytes, mime: str, data_dir: str) -> tuple[str, str]:
+    """Write validated reference bytes into a confined per-process spool directory and return (token, path)."""
+    spool_root = ref_spool_dir(data_dir)
+    os.makedirs(spool_root, mode=0o700, exist_ok=True)
+    ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
+    fname = f"{_REF_SPOOL_NONCE[:8]}-{uuid.uuid4().hex}{ext}"
+    path = os.path.join(spool_root, fname)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    real_path = os.path.realpath(path)
+    return f"{REF_SPOOL_PREFIX}{_REF_SPOOL_NONCE}|{mime}|{real_path}", real_path
+
+
+def parse_ref_spool_token(val: str, data_dir: str) -> tuple[str, str]:
+    """Validate an internal per-process spool token and enforce realpath confinement inside <data_dir>/ref_spool."""
+    if not isinstance(val, str) or not val.startswith(REF_SPOOL_PREFIX):
+        raise RefImageSafetyError("Invalid spooled reference token")
+    parts = val[len(REF_SPOOL_PREFIX):].split("|", 2)
+    if len(parts) != 3:
+        raise RefImageSafetyError("Invalid spooled reference token")
+    nonce, mime, raw_path = parts
+    if not hmac.compare_digest(nonce, _REF_SPOOL_NONCE):
+        raise RefImageSafetyError("Untrusted spooled reference token")
+    if mime not in CHAT_ATTACHMENT_MIME_EXT or not data_dir:
+        raise RefImageSafetyError("Invalid spooled reference metadata")
+    spool_root = os.path.realpath(ref_spool_dir(data_dir))
+    real_path = os.path.realpath(raw_path)
+    try:
+        common = os.path.commonpath([spool_root, real_path])
+    except ValueError as exc:
+        raise RefImageSafetyError("Spooled reference path outside spool root") from exc
+    if common != spool_root or real_path == spool_root or not os.path.isfile(real_path):
+        raise RefImageSafetyError("Spooled reference file missing or outside spool root")
+    return mime, real_path
+
+
+def cleanup_spooled_refs(paths: list[str] | tuple[str, ...]) -> None:
+    for p in paths:
+        if not p:
+            continue
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def purge_stale_ref_spool(data_dir: str) -> int:
+    """Remove orphaned spool files left by previous processes on startup."""
+    if not data_dir:
+        return 0
+    spool_root = ref_spool_dir(data_dir)
+    if not os.path.isdir(spool_root):
+        return 0
+    live_prefix = f"{_REF_SPOOL_NONCE[:8]}-"
+    removed = 0
+    try:
+        entries = list(os.scandir(spool_root))
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.name.startswith(live_prefix):
+            continue
+        try:
+            if entry.is_file(follow_symlinks=False):
+                os.unlink(entry.path)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def reference_kind(mime: str) -> str:
@@ -225,8 +316,27 @@ def _webm_duration(data: bytes) -> float | None:
 ESSENTIAL_COOKIES = ("hatch_sess",)
 
 
+ACCOUNT_BLOCK_REASONS = frozenset({
+    "checkpoint",
+    "banned",
+    "age_verification",
+    "vm_disabled",
+    "waitlist",
+    "reactivation",
+    "session_expired",
+})
+
+
 class MuseAuthError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = "session_expired",
+                 cookies: dict | None = None, cookies_exp: dict | None = None,
+                 rotated: bool = False, checkpoint_url: str = ""):
+        super().__init__(message)
+        self.reason = reason if reason in ACCOUNT_BLOCK_REASONS else "session_expired"
+        self.cookies = cookies or {}
+        self.cookies_exp = cookies_exp or {}
+        self.rotated = bool(rotated)
+        self.checkpoint_url = str(checkpoint_url or "")
 
 
 class MuseGenerationError(RuntimeError):
@@ -245,11 +355,77 @@ class MuseSessionUnavailable(MuseGenerationError):
     """
 
     def __init__(self, message: str, cookies: dict | None = None,
-                 cookies_exp: dict | None = None, rotated: bool = False):
+                 cookies_exp: dict | None = None, rotated: bool = False, *,
+                 status: str = "", retryable: bool = False):
         super().__init__(message)
         self.cookies = cookies or {}
         self.cookies_exp = cookies_exp or {}
         self.rotated = rotated
+        self.status = str(status or "")
+        self.retryable = bool(retryable)
+
+
+def classify_auth_block_payload(payload) -> tuple[str, str, str] | None:
+    """Classify structured Muse/Meta auth or session payloads into (reason, message, checkpoint_url)."""
+    if not isinstance(payload, dict):
+        return None
+    raw_type = str(payload.get("type") or "").strip()
+    raw_status = str(payload.get("status") or "").strip()
+    raw_code = str(payload.get("code") or payload.get("reason") or "").strip()
+    raw_err = str(payload.get("error") or payload.get("error_code") or "").strip()
+    raw_msg = str(payload.get("message") or payload.get("detail") or "").strip()
+    cp_url = str(payload.get("checkpoint_url") or payload.get("checkpointUrl") or "").strip()
+    codes = " ".join(x for x in (raw_type, raw_status, raw_code, raw_err) if x).lower()
+    msg_low = raw_msg.lower()
+
+    if raw_type.lower() == "checkpointrequired" or "checkpoint" in codes or "checkpoint" in msg_low or cp_url:
+        return ("checkpoint", "Account requires Meta checkpoint verification", cp_url)
+    if payload.get("reactivation_required") is True or "reactivat" in codes or "reactivat" in msg_low:
+        return ("reactivation", "Account requires reactivation on muse.ai", "")
+    if "age_verif" in codes or "verify_age" in codes or "age verification" in msg_low or "verify your age" in msg_low:
+        return ("age_verification", "Account requires Meta age verification", "")
+    if "waitlist" in codes or "waitlist" in msg_low:
+        return ("waitlist", "Account is on Muse waitlist, cannot generate", "")
+    if any(tok in codes for tok in (
+        "suspended", "banned", "account_disabled", "user_disabled",
+        "disabled_account", "account_locked", "locked", "terminated",
+        "deactivated", "ineligible",
+    )):
+        return ("banned", "Account suspended or disabled by Meta", "")
+    if any(phrase in msg_low for phrase in (
+        "account suspended", "account has been suspended", "account is suspended",
+        "account disabled", "account has been disabled", "account is disabled",
+        "account locked", "account has been locked", "account is locked",
+        "account banned", "account has been banned", "account terminated",
+    )):
+        return ("banned", "Account suspended or disabled by Meta", "")
+    if raw_status.lower() in ("banned", "suspended", "disabled", "locked", "blocked"):
+        return ("banned", "Account suspended or disabled by Meta", "")
+    return None
+
+
+def classify_browser_block_page(url: str, body_lower: str) -> tuple[str, str] | None:
+    """Classify a non-composer Muse browser page into an unusable account block reason."""
+    url_low = str(url or "").lower()
+    body = str(body_lower or "").lower()
+    if "/access/verification" in url_low or "age verification" in body or "verify your age" in body:
+        return ("age_verification", "Account requires Meta age verification")
+    if "/access/waitlist" in url_low or "on the waitlist" in body or "join the waitlist" in body:
+        return ("waitlist", "Account is on Muse waitlist, cannot generate")
+    if "checkpoint" in url_low or any(pat in body for pat in (
+        "checkpoint required", "security checkpoint", "complete a security checkpoint",
+        "unusual activity", "confirm your identity",
+        "verify you are human", "verify you're human", "complete the captcha",
+    )):
+        return ("checkpoint", "Account requires Meta checkpoint verification")
+    if any(pat in body for pat in (
+        "account suspended", "your account has been suspended", "we suspended your account",
+        "account has been locked", "account is locked", "account has been disabled",
+        "your account is disabled", "account disabled", "account has been banned",
+        "we disabled your account",
+    )):
+        return ("banned", "Account suspended or disabled by Meta")
+    return None
 
 
 class MuseModelRefusalError(MuseGenerationError):
@@ -468,6 +644,143 @@ def _http_request_errors() -> tuple[type[BaseException], ...]:
     return tuple(errs)
 
 
+_PROXY_HTTP_RETRY_DELAY = 0.7
+
+
+def _safe_proxy_error_detail(exc: BaseException) -> str:
+    """Return a canonical, credential-free reason tag for proxy transport errors."""
+    low = str(exc or "").lower()
+    if "407" in low:
+        return "HTTP 407"
+    if "response 502" in low or "502 bad gateway" in low or " 502" in low:
+        return "CONNECT 502"
+    if "response 503" in low or "503 " in low:
+        return "CONNECT 503"
+    if "bad_record_mac" in low or "protocol_version" in low or "ssl" in low:
+        return "TLS error"
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    if "connection refused" in low or "refused" in low:
+        return "connection refused"
+    if "connection reset" in low or "reset by peer" in low:
+        return "connection reset"
+    if "closed" in low or "eof" in low:
+        return "connection closed"
+    return ""
+
+
+def _format_proxy_error(prefix: str, exc: BaseException, suffix: str = "") -> str:
+    detail = _safe_proxy_error_detail(exc)
+    if detail:
+        return f"{prefix} ({type(exc).__name__}: {detail}){suffix}"
+    return f"{prefix} ({type(exc).__name__}){suffix}"
+
+
+_CFFI_SYNC_LOCAL = threading.local()
+_CFFI_SYNC_MAX_PER_THREAD = 8
+_CFFI_ASYNC_SESSIONS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = weakref.WeakKeyDictionary()
+_CFFI_ASYNC_MAX_CLIENTS = 4096
+
+
+class _BoundedDict(OrderedDict):
+    """Thread-safe OrderedDict capped at max_size entries with LRU eviction."""
+
+    def __init__(self, max_size: int = 100000):
+        super().__init__()
+        self._max_size = max(64, int(max_size))
+        self._lock = threading.Lock()
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            if key in self:
+                self.move_to_end(key)
+            super().__setitem__(key, value)
+            while len(self) > self._max_size:
+                self.popitem(last=False)
+
+    def get(self, key, default=None):
+        with self._lock:
+            return super().get(key, default)
+
+    def pop(self, key, *args):
+        with self._lock:
+            return super().pop(key, *args)
+
+    def clear(self):
+        with self._lock:
+            super().clear()
+
+
+def _requests_is_patched(method_lower: str) -> tuple[bool, Any]:
+    import requests
+    req_fn = getattr(requests, method_lower)
+    patched = any(
+        getattr(fn, "__module__", "") != mod
+        for fn, mod in (
+            (req_fn, "requests.api"),
+            (requests.get, "requests.api"),
+            (requests.post, "requests.api"),
+            (requests.sessions.Session.request, "requests.sessions"),
+        )
+    )
+    return patched, req_fn
+
+
+def _proxy_pool_key(proxies: dict | None) -> str:
+    if not proxies:
+        return ""
+    return f"{proxies.get('http', '')}|{proxies.get('https', '')}"
+
+
+def _get_sync_cffi_session(proxies: dict | None):
+    from curl_cffi import requests as cffi_requests
+    cache: OrderedDict | None = getattr(_CFFI_SYNC_LOCAL, "sessions", None)
+    if cache is None:
+        cache = OrderedDict()
+        _CFFI_SYNC_LOCAL.sessions = cache
+    key = _proxy_pool_key(proxies)
+    sess = cache.get(key)
+    if sess is not None:
+        cache.move_to_end(key)
+        return sess
+    sess = cffi_requests.Session(impersonate="chrome", discard_cookies=True)
+    cache[key] = sess
+    while len(cache) > _CFFI_SYNC_MAX_PER_THREAD:
+        _, old = cache.popitem(last=False)
+        try:
+            old.close()
+        except Exception:
+            pass
+    return sess
+
+
+def _get_async_cffi_session():
+    from curl_cffi import requests as cffi_requests
+    loop = asyncio.get_running_loop()
+    sess = _CFFI_ASYNC_SESSIONS.get(loop)
+    if sess is None:
+        sess = cffi_requests.AsyncSession(
+            impersonate="chrome",
+            max_clients=_CFFI_ASYNC_MAX_CLIENTS,
+            discard_cookies=True,
+        )
+        _CFFI_ASYNC_SESSIONS[loop] = sess
+    return sess
+
+
+async def close_async_http_sessions() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    sess = _CFFI_ASYNC_SESSIONS.pop(loop, None)
+    if sess is not None:
+        try:
+            await sess.close()
+        except Exception:
+            pass
+
+
 def _muse_http_request(
     method: str,
     url: str,
@@ -478,41 +791,118 @@ def _muse_http_request(
     json: dict | None = None,
     data: str | bytes | None = None,
     proxies: dict | None = None,
+    proxy_retries: int = 0,
 ):
-    """Send direct HTTP request with Chrome TLS/HTTP2 impersonation via curl_cffi.
+    """Send direct HTTP request with Chrome TLS/HTTP2 impersonation via pooled curl_cffi sessions.
 
     Falls back to requests when requests.<method> is monkeypatched in offline tests
-    or if curl_cffi is not installed.
+    or if curl_cffi is not installed. When proxy_retries > 0 on idempotent proxy calls,
+    absorbs isolated transient blips without retrying HTTP 407 auth failures.
     """
-    import requests
-    m_lower = method.lower()
-    req_fn = getattr(requests, m_lower)
-    patched = getattr(req_fn, "__module__", "") != "requests.api"
-    if not patched:
-        try:
-            from curl_cffi import requests as cffi_requests
-            kwargs: dict = {
-                "headers": headers,
-                "timeout": timeout,
-                "allow_redirects": allow_redirects,
-                "impersonate": "chrome",
-            }
-            if json is not None:
-                kwargs["json"] = json
-            if data is not None:
-                kwargs["data"] = data
-            if proxies:
-                kwargs["proxies"] = proxies
-            return cffi_requests.request(method.upper(), url, **kwargs)
-        except ImportError:
-            pass
+    patched, req_fn = _requests_is_patched(method.lower())
 
-    req_headers = dict(headers)
-    req_headers.setdefault("User-Agent", _CHROME_FALLBACK_UA)
-    kwargs = {
-        "headers": req_headers,
+    def _send_once():
+        if not patched:
+            try:
+                from curl_cffi import requests as cffi_requests
+                kwargs: dict = {
+                    "headers": headers,
+                    "timeout": timeout,
+                    "allow_redirects": allow_redirects,
+                }
+                if json is not None:
+                    kwargs["json"] = json
+                if data is not None:
+                    kwargs["data"] = data
+                if proxies:
+                    kwargs["proxies"] = proxies
+                if hasattr(cffi_requests, "Session"):
+                    sess = _get_sync_cffi_session(proxies)
+                    kwargs["discard_cookies"] = True
+                    return sess.request(method.upper(), url, **kwargs)
+                kwargs["impersonate"] = "chrome"
+                return cffi_requests.request(method.upper(), url, **kwargs)
+            except ImportError:
+                pass
+
+        req_headers = dict(headers)
+        req_headers.setdefault("User-Agent", _CHROME_FALLBACK_UA)
+        kwargs = {
+            "headers": req_headers,
+            "timeout": timeout,
+            "allow_redirects": allow_redirects,
+        }
+        if json is not None:
+            kwargs["json"] = json
+        if data is not None:
+            kwargs["data"] = data
+        if proxies:
+            kwargs["proxies"] = proxies
+        return req_fn(url, **kwargs)
+
+    max_retries = max(0, int(proxy_retries)) if proxies else 0
+    retry_errs = _http_request_errors() if max_retries else ()
+    for attempt in range(max_retries + 1):
+        try:
+            return _send_once()
+        except retry_errs as exc:
+            if attempt >= max_retries or "407" in str(exc):
+                raise
+            delay = float(_PROXY_HTTP_RETRY_DELAY)
+            if delay > 0:
+                time.sleep(delay)
+
+
+async def _amuse_http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: int,
+    allow_redirects: bool = False,
+    json: dict | None = None,
+    data: str | bytes | None = None,
+    proxies: dict | None = None,
+    proxy_retries: int = 0,
+):
+    """Non-blocking pooled curl_cffi AsyncSession request with zero OS thread usage on uvloop."""
+    patched, _ = _requests_is_patched(method.lower())
+    if patched:
+        return await asyncio.to_thread(
+            _muse_http_request,
+            method,
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            json=json,
+            data=data,
+            proxies=proxies,
+            proxy_retries=proxy_retries,
+        )
+    try:
+        sess = _get_async_cffi_session()
+    except ImportError:
+        return await asyncio.to_thread(
+            _muse_http_request,
+            method,
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            json=json,
+            data=data,
+            proxies=proxies,
+            proxy_retries=proxy_retries,
+        )
+
+    max_retries = max(0, int(proxy_retries)) if proxies else 0
+    retry_errs = _http_request_errors() if max_retries else ()
+    kwargs: dict = {
+        "headers": headers,
         "timeout": timeout,
         "allow_redirects": allow_redirects,
+        "discard_cookies": True,
     }
     if json is not None:
         kwargs["json"] = json
@@ -520,7 +910,16 @@ def _muse_http_request(
         kwargs["data"] = data
     if proxies:
         kwargs["proxies"] = proxies
-    return req_fn(url, **kwargs)
+
+    for attempt in range(max_retries + 1):
+        try:
+            return await sess.request(method.upper(), url, **kwargs)
+        except retry_errs as exc:
+            if attempt >= max_retries or "407" in str(exc):
+                raise
+            delay = float(_PROXY_HTTP_RETRY_DELAY)
+            if delay > 0:
+                await asyncio.sleep(delay)
 
 
 class MuseEngine:
@@ -535,7 +934,7 @@ class MuseEngine:
         self._proxy_relays: set[HTTPProxyRelay] = set()
         self._download_dirs: set[str] = set()
         self.proxy_resolver = None
-        self._last_http_renew: dict[str, float] = {}
+        self._last_http_renew: dict[str, float] = _BoundedDict(100000)
         self._browser_fallback_lock = threading.Lock()
         self._browser_fallback_counts: dict[str, int] = {"chat": 0, "image": 0, "video": 0}
         self._browser_fallback_last: dict[str, Any] | None = None
@@ -1016,12 +1415,16 @@ class MuseEngine:
             except ValueError:
                 j_login = {}
             if isinstance(j_login, dict):
+                if j_login.get("reactivation_required") is True:
+                    raise MuseAuthError("Account requires reactivation on muse.ai", reason="reactivation")
+                block = classify_auth_block_payload(j_login)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
                 if j_login.get("one_tap") == "unavailable":
                     raise MuseAuthError(f"One-Tap renewal unavailable ({j_login.get('reason') or 'unavailable'})")
                 if j_login.get("registration_state") == "two_factor_required":
                     raise MuseAuthError("One-Tap renewal requires 2FA")
-                if j_login.get("reactivation_required") is True:
-                    raise MuseAuthError("Account requires reactivation on muse.ai")
 
         if not flow_jar.get("hatch_sess"):
             raise MuseAuthError("One-Tap renewal returned no new session")
@@ -1080,6 +1483,8 @@ class MuseEngine:
                 except MuseProxyError:
                     raise
                 except MuseAuthError as ot_auth_exc:
+                    if ot_auth_exc.reason in ("checkpoint", "banned", "reactivation", "age_verification"):
+                        raise
                     # One-Tap token rejected upstream (invalidNonce, 2FA, or no card); strip dead token to stop 15m retries
                     cur_cookies.pop(ONE_TAP_COOKIE, None)
                     cur_exp.pop(ONE_TAP_COOKIE, None)
@@ -1112,11 +1517,13 @@ class MuseEngine:
                         timeout=12,
                         allow_redirects=False,
                         proxies=proxies,
+                        proxy_retries=1,
                     )
                 except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
-                            f"Proxy request failed ({type(exc).__name__}), check proxy or auth") from None
+                            _format_proxy_error("Proxy request failed", exc, ", check proxy or auth")
+                        ) from None
                     raise MuseGenerationError(
                         f"Network request to /api/session failed ({type(exc).__name__})") from None
 
@@ -1145,6 +1552,15 @@ class MuseEngine:
 
             if r.status_code == 401:
                 raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
+            if r.status_code == 403:
+                try:
+                    err_j = r.json()
+                except Exception:
+                    err_j = None
+                block = classify_auth_block_payload(err_j)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
             if r.status_code != 200:
                 raise MuseGenerationError(f"Muse returned HTTP {r.status_code} on /api/session, cookie not confirmed invalid")
             try:
@@ -1159,15 +1575,32 @@ class MuseEngine:
                 r, cur_cookies, cur_exp, ignore_deletions=True) or one_tap_renewed or one_tap_pruned
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
             if sj.get("status") != "assigned":
+                block = classify_auth_block_payload(sj)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(
+                        b_msg, reason=b_reason, cookies=cur_cookies,
+                        cookies_exp=cur_exp, rotated=rotated, checkpoint_url=b_url,
+                    )
                 status = sj.get("status")
+                issue = sj.get("vm_resolution_issue")
+                retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
                 raise MuseSessionUnavailable(
                     f"Workspace not assigned yet (status={status}), rotated cookies kept",
-                    cur_cookies, cur_exp, rotated)
+                    cur_cookies, cur_exp, rotated, status=str(status or ""), retryable=retryable)
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
-            wake_ok = False
+            if str(vm_state or "").strip().upper() == "DISABLED":
+                raise MuseAuthError(
+                    "Muse VM is disabled on this account, cannot generate or chat",
+                    reason="vm_disabled",
+                    cookies=cur_cookies,
+                    cookies_exp=cur_exp,
+                    rotated=rotated,
+                )
+            wake_ok = str(vm_state or "").strip().upper() == "RUNNING"
             wake_requested = False
-            if wake_vm and vm_id and vm_state != "DISABLED":
+            if wake_vm and vm_id and vm_state != "DISABLED" and not wake_ok:
                 try:
                     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
                     rw = _muse_http_request(
@@ -1182,6 +1615,7 @@ class MuseEngine:
                         timeout=8,
                         allow_redirects=False,
                         proxies=proxies,
+                        proxy_retries=1,
                     )
                     if proxy and rw.status_code == 407:
                         raise MuseProxyError("Proxy auth failed (HTTP 407) during VM wake")
@@ -1198,6 +1632,7 @@ class MuseEngine:
                             timeout=12,
                             allow_redirects=False,
                             proxies=proxies,
+                            proxy_retries=1,
                         )
                         if proxy and verify.status_code == 407:
                             raise MuseProxyError("Proxy auth failed (HTTP 407) during VM check")
@@ -1213,10 +1648,19 @@ class MuseEngine:
                 except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
-                            f"Failed to wake or check VM via proxy ({type(exc).__name__})") from None
+                            _format_proxy_error("Failed to wake or check VM via proxy", exc)
+                        ) from None
                 except Exception:
                     pass
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+            if str(vm_state or "").strip().upper() == "DISABLED":
+                raise MuseAuthError(
+                    "Muse VM is disabled on this account, cannot generate or chat",
+                    reason="vm_disabled",
+                    cookies=cur_cookies,
+                    cookies_exp=cur_exp,
+                    rotated=True,
+                )
             return {
                 "ok": sj.get("status") == "assigned",
                 "status": sj.get("status"),
@@ -1228,6 +1672,350 @@ class MuseEngine:
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
             }
+
+    @staticmethod
+    async def arenew_session_http(
+        cookies: dict,
+        expires: dict | None = None,
+        wake_vm: bool = True,
+        proxy: dict | None = None,
+        allow_one_tap: bool = True,
+    ) -> dict:
+        """Async session keep-alive and VM wake over pooled curl_cffi AsyncSession (zero OS threads)."""
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
+
+        cur_cookies, cur_exp = clean_auth_cookies(cookies, expires)
+        if allow_one_tap and MuseEngine.needs_one_tap_renewal(cur_cookies, cur_exp):
+            return await asyncio.to_thread(
+                MuseEngine.renew_session_http,
+                cur_cookies,
+                cur_exp,
+                wake_vm=wake_vm,
+                proxy=proxy,
+                allow_one_tap=allow_one_tap,
+            )
+
+        proxies = cffi_request_proxies(proxy)
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/thread/new",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+            "Cookie": "; ".join(
+                f"{k}={v}" for k, v in cur_cookies.items()
+                if v and k not in EPHEMERAL_AUTH_COOKIES
+            ),
+        }
+        try:
+            r = await _amuse_http_request(
+                "GET",
+                "https://muse.ai/api/session",
+                headers=headers,
+                timeout=12,
+                allow_redirects=False,
+                proxies=proxies,
+                proxy_retries=1,
+            )
+        except _http_request_errors() as exc:
+            if proxy:
+                raise MuseProxyError(
+                    _format_proxy_error("Proxy request failed", exc, ", check proxy or auth")
+                ) from None
+            raise MuseGenerationError(
+                f"Network request to /api/session failed ({type(exc).__name__})"
+            ) from None
+
+        if proxy and r.status_code == 407:
+            raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
+        if r.status_code == 401 and allow_one_tap and cur_cookies.get(ONE_TAP_COOKIE):
+            return await asyncio.to_thread(
+                MuseEngine.renew_session_http,
+                cur_cookies,
+                cur_exp,
+                wake_vm=wake_vm,
+                proxy=proxy,
+                allow_one_tap=allow_one_tap,
+            )
+        if r.status_code == 401:
+            raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
+        if r.status_code == 403:
+            try:
+                err_j = r.json()
+            except Exception:
+                err_j = None
+            block = classify_auth_block_payload(err_j)
+            if block:
+                b_reason, b_msg, b_url = block
+                raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
+        if r.status_code != 200:
+            raise MuseGenerationError(f"Muse returned HTTP {r.status_code} on /api/session, cookie not confirmed invalid")
+        try:
+            sj = r.json()
+        except ValueError:
+            raise MuseGenerationError("Invalid non-JSON response on /api/session, session unconfirmed") from None
+        if not isinstance(sj, dict):
+            raise MuseGenerationError("Workspace not assigned yet (status=invalid), check account on muse.ai")
+
+        rotated = MuseEngine._harvest_response_cookies(r, cur_cookies, cur_exp, ignore_deletions=True)
+        cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+        if sj.get("status") != "assigned":
+            block = classify_auth_block_payload(sj)
+            if block:
+                b_reason, b_msg, b_url = block
+                raise MuseAuthError(
+                    b_msg, reason=b_reason, cookies=cur_cookies,
+                    cookies_exp=cur_exp, rotated=rotated, checkpoint_url=b_url,
+                )
+            status = sj.get("status")
+            issue = sj.get("vm_resolution_issue")
+            retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
+            raise MuseSessionUnavailable(
+                f"Workspace not assigned yet (status={status}), rotated cookies kept",
+                cur_cookies, cur_exp, rotated, status=str(status or ""), retryable=retryable,
+            )
+        vm_id = sj.get("vm_id")
+        vm_state = sj.get("vm_state")
+        if str(vm_state or "").strip().upper() == "DISABLED":
+            raise MuseAuthError(
+                "Muse VM is disabled on this account, cannot generate or chat",
+                reason="vm_disabled",
+                cookies=cur_cookies,
+                cookies_exp=cur_exp,
+                rotated=rotated,
+            )
+        wake_ok = str(vm_state or "").strip().upper() == "RUNNING"
+        wake_requested = False
+        if wake_vm and vm_id and vm_state != "DISABLED" and not wake_ok:
+            try:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
+                rw = await _amuse_http_request(
+                    "POST",
+                    "https://muse.ai/api/hatch/vm/wake",
+                    headers=headers,
+                    json={
+                        "vm_id": vm_id,
+                        "retry_count": 0,
+                        "connect_attempt_id": str(uuid.uuid4()),
+                    },
+                    timeout=8,
+                    allow_redirects=False,
+                    proxies=proxies,
+                    proxy_retries=1,
+                )
+                if proxy and rw.status_code == 407:
+                    raise MuseProxyError("Proxy auth failed (HTTP 407) during VM wake")
+                wake_requested = rw.status_code == 200
+                MuseEngine._harvest_response_cookies(rw, cur_cookies, cur_exp, ignore_deletions=True)
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
+                if wake_requested:
+                    verify = await _amuse_http_request(
+                        "GET",
+                        "https://muse.ai/api/session",
+                        headers=headers,
+                        timeout=12,
+                        allow_redirects=False,
+                        proxies=proxies,
+                        proxy_retries=1,
+                    )
+                    if proxy and verify.status_code == 407:
+                        raise MuseProxyError("Proxy auth failed (HTTP 407) during VM check")
+                    MuseEngine._harvest_response_cookies(verify, cur_cookies, cur_exp, ignore_deletions=True)
+                    if verify.status_code == 200:
+                        verified_session = verify.json()
+                        if isinstance(verified_session, dict) and verified_session.get("status") == "assigned":
+                            vm_state = verified_session.get("vm_state") or vm_state
+                            wake_ok = vm_state == "RUNNING"
+            except MuseProxyError:
+                raise
+            except _http_request_errors() as exc:
+                if proxy:
+                    raise MuseProxyError(
+                        _format_proxy_error("Failed to wake or check VM via proxy", exc)
+                    ) from None
+            except Exception:
+                pass
+        cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+        if str(vm_state or "").strip().upper() == "DISABLED":
+            raise MuseAuthError(
+                "Muse VM is disabled on this account, cannot generate or chat",
+                reason="vm_disabled",
+                cookies=cur_cookies,
+                cookies_exp=cur_exp,
+                rotated=True,
+            )
+        return {
+            "ok": sj.get("status") == "assigned",
+            "status": sj.get("status"),
+            "vm_id": vm_id,
+            "vm_state": vm_state,
+            "wake_ok": wake_ok,
+            "wake_requested": wake_requested,
+            "one_tap_renewed": False,
+            "cookies": cur_cookies,
+            "cookies_exp": cur_exp,
+        }
+
+    @staticmethod
+    def check_account_usability_http(
+        cookies: dict,
+        expires: dict | None = None,
+        *,
+        proxy: dict | None = None,
+        session_status: str | None = None,
+        timeout: float = 8.0,
+    ) -> dict:
+        """Probe read-only Muse HTTP gates when an account lacks an assigned workspace.
+
+        Empirically verified against live Muse accounts:
+        - Healthy assigned accounts never need this check (avoiding age-verification false blocks
+          on working VMs and avoiding /api/auth/check cookie churn).
+        - Checkpointed accounts return /api/session status='unavailable' (even with kind='retryable')
+          and return HTTP 403 JSON {'type': 'checkpointRequired', ...} on GET /api/hatch/age-verification/status
+          with zero Set-Cookie side effects.
+        - Only explicit JSON auth gates or HTTP 30x redirects on /access trigger MuseAuthError;
+          plain HTML/WAF 403 or geo-gate responses never false-ban a healthy account.
+        """
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES, clean_auth_cookies
+
+        cur_cookies, cur_exp = clean_auth_cookies(dict(cookies or {}), dict(expires or {}))
+        rotated = False
+        unassigned = (session_status is None or session_status != "assigned")
+
+        def _hdrs() -> dict[str, str]:
+            return {
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Origin": "https://muse.ai",
+                "Referer": "https://muse.ai/",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+                "Cookie": "; ".join(
+                    f"{k}={v}" for k, v in cur_cookies.items()
+                    if v and k not in EPHEMERAL_AUTH_COOKIES
+                ),
+            }
+
+        with request_proxy_context(proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
+
+            # 1. Read-only GET /api/hatch/age-verification/status (zero Set-Cookie churn):
+            #    catches HTTP 403 checkpointRequired / banned JSON AND age-verification REQUIRED when unassigned.
+            try:
+                r_age = _muse_http_request(
+                    "GET",
+                    "https://muse.ai/api/hatch/age-verification/status",
+                    headers=_hdrs(),
+                    timeout=timeout,
+                    allow_redirects=False,
+                    proxies=proxies,
+                )
+                if proxy and r_age.status_code == 407:
+                    raise MuseProxyError("Proxy auth failed (HTTP 407) during usability check")
+                if MuseEngine._harvest_response_cookies(r_age, cur_cookies, cur_exp, ignore_deletions=True):
+                    rotated = True
+                if r_age.status_code == 401:
+                    raise MuseAuthError(
+                        "Session expired (HTTP 401), sign in again or update cookies",
+                        reason="session_expired",
+                        cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                    )
+                if r_age.status_code == 403:
+                    try:
+                        err_j = r_age.json()
+                    except Exception:
+                        err_j = None
+                    block = classify_auth_block_payload(err_j)
+                    if block:
+                        b_reason, b_msg, b_url = block
+                        cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                        raise MuseAuthError(
+                            b_msg, reason=b_reason, cookies=cur_cookies,
+                            cookies_exp=cur_exp, rotated=rotated, checkpoint_url=b_url,
+                        )
+                elif r_age.status_code == 200 and unassigned:
+                    try:
+                        age_j = r_age.json()
+                    except Exception:
+                        age_j = None
+                    if isinstance(age_j, dict) and str(age_j.get("state") or "").upper() == "REQUIRED":
+                        cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+                        raise MuseAuthError(
+                            "Account requires Meta age verification",
+                            reason="age_verification",
+                            cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                        )
+            except (MuseAuthError, MuseProxyError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Skipped /api/hatch/age-verification/status probe: %s", type(exc).__name__)
+
+            # 2. When no workspace is assigned, inspect /access HTTP 30x redirects only
+            #    (never scan raw 200 HTML, which contains Next.js bundle strings even on healthy accounts).
+            if unassigned:
+                try:
+                    r_acc = _muse_http_request(
+                        "GET",
+                        "https://muse.ai/access",
+                        headers=_hdrs(),
+                        timeout=timeout,
+                        allow_redirects=False,
+                        proxies=proxies,
+                    )
+                    if proxy and r_acc.status_code == 407:
+                        raise MuseProxyError("Proxy auth failed (HTTP 407) during access check")
+                    if MuseEngine._harvest_response_cookies(r_acc, cur_cookies, cur_exp, ignore_deletions=True):
+                        rotated = True
+                    if r_acc.status_code == 401:
+                        raise MuseAuthError(
+                            "Session expired (HTTP 401), sign in again or update cookies",
+                            reason="session_expired",
+                            cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                        )
+                    if r_acc.status_code in (301, 302, 303, 307, 308):
+                        hdrs_map = getattr(r_acc, "headers", None) or {}
+                        loc = str(hdrs_map.get("Location") or hdrs_map.get("location") or "")
+                        loc_low = loc.lower()
+                        if "/access/verification" in loc_low:
+                            raise MuseAuthError(
+                                "Account requires Meta age verification",
+                                reason="age_verification",
+                                cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                            )
+                        if "/access/waitlist" in loc_low:
+                            raise MuseAuthError(
+                                "Account is on Muse waitlist, cannot generate",
+                                reason="waitlist",
+                                cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                            )
+                        if "checkpoint" in loc_low:
+                            raise MuseAuthError(
+                                "Account requires Meta checkpoint verification",
+                                reason="checkpoint",
+                                cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                                checkpoint_url=loc,
+                            )
+                        if "/login" in loc_low:
+                            raise MuseAuthError(
+                                "Signed out by Muse, please sign in again",
+                                reason="session_expired",
+                                cookies=cur_cookies, cookies_exp=cur_exp, rotated=rotated,
+                            )
+                except (MuseAuthError, MuseProxyError):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("Skipped /access probe: %s", type(exc).__name__)
+
+        cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
+        return {
+            "ok": True,
+            "cookies": cur_cookies,
+            "cookies_exp": cur_exp,
+            "rotated": rotated,
+        }
 
     @staticmethod
     def reset_vm_http(
@@ -1537,17 +2325,28 @@ class MuseEngine:
                     timeout=15,
                     allow_redirects=False,
                     proxies=proxies,
+                    proxy_retries=1,
                 )
             except _http_request_errors() as exc:
                 if proxy:
                     raise MuseProxyError(
-                        f"Proxy request failed ({type(exc).__name__}), check proxy or auth") from None
+                        _format_proxy_error("Proxy request failed", exc, ", check proxy or auth")
+                    ) from None
                 raise MuseGenerationError(
                     f"Network request to /api/hatch/invite failed ({type(exc).__name__})") from None
             if proxy and r.status_code == 407:
                 raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
             if r.status_code == 401:
                 raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
+            if r.status_code == 403:
+                try:
+                    err_j = r.json()
+                except Exception:
+                    err_j = None
+                block = classify_auth_block_payload(err_j)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
             if r.status_code != 200:
                 raise MuseGenerationError(f"Muse returned HTTP {r.status_code} on /api/hatch/invite, cookie not confirmed invalid")
             try:
@@ -1756,11 +2555,12 @@ class MuseEngine:
                         "POST", "https://muse.ai/", headers=hdrs,
                         data='[{"includeAgreement":true}]',
                         timeout=timeout, allow_redirects=False, proxies=proxies,
+                        proxy_retries=1,
                     )
                 except _http_request_errors() as exc:
                     if proxy:
                         raise MuseProxyError(
-                            f"Proxy request failed ({type(exc).__name__}), check proxy or auth"
+                            _format_proxy_error("Proxy request failed", exc, ", check proxy or auth")
                         ) from None
                     raise MuseGenerationError(
                         f"Network request to quota API failed ({type(exc).__name__})"
@@ -2024,9 +2824,15 @@ class MuseEngine:
                 early_body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
             except Exception:
                 early_body = ""
+            try:
+                raw_early_url = page.js("window.location.href")
+                early_url = raw_early_url if isinstance(raw_early_url, str) else ""
+            except Exception:
+                early_url = ""
             fast_fail = (
                 (proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", early_body, re.I))
-                or re.search(r"log in|sign in|create an account|登录|use another account", early_body)
+                or bool(classify_browser_block_page(early_url, early_body))
+                or bool(re.search(r"log in|sign in|create an account|登录|use another account", early_body))
             )
             if not fast_fail:
                 rest_wait = max(15.0, login_wait - first_wait)
@@ -2046,11 +2852,20 @@ class MuseEngine:
             body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
         except Exception:
             body = ""
+        try:
+            raw_url = page.js("window.location.href")
+            page_url = raw_url if isinstance(raw_url, str) else ""
+        except Exception:
+            page_url = ""
         self._close_page()
         if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
             raise MuseProxyError("Browser proxy connection failed, check node or auth")
         if "connecting..." in body:
             raise MuseGenerationError("Muse gateway timed out, switching account")
+        page_block = classify_browser_block_page(page_url, body)
+        if page_block:
+            b_reason, b_msg = page_block
+            raise MuseAuthError(b_msg, reason=b_reason)
         # Distinguish an expired session from a page that never became ready.
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
             raise MuseAuthError("Signed out by Muse, please sign in again")
@@ -3292,6 +4107,73 @@ class MuseEngine:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
+    async def achat_stream(
+        self,
+        cookies: dict,
+        prompt: str,
+        expires: dict | None = None,
+        timeout: int | None = None,
+        account_id: str | None = None,
+        reference_images: list[str] | None = None,
+        emit_events: bool = False,
+        session_id: str | None = None,
+        baseline_seq: int = 0,
+        turn_meta: dict | None = None,
+        attachments: list[dict] | None = None,
+        proxy: dict | None = None,
+    ):
+        """Async zero-thread chat stream routed directly to Rust Noise worker with isolated proxy state."""
+        timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
+        refs = list(reference_images or [])
+        atts = list(attachments or [])
+        client = NoiseClient(
+            self,
+            cookies,
+            expires=expires,
+            account_id=account_id,
+            proxy=proxy if proxy is not None else self._resolve_proxy(account_id),
+        )
+        extra: dict = {}
+        if emit_events:
+            extra["emit_events"] = True
+        if session_id:
+            extra["session_id"] = session_id
+        if baseline_seq:
+            extra["baseline_seq"] = baseline_seq
+        if turn_meta is not None:
+            extra["turn_meta"] = turn_meta
+        if atts:
+            extra["attachments"] = atts
+        async for chunk in client.achat_stream(
+            prompt, timeout=timeout, reference_images=refs, **extra
+        ):
+            yield chunk
+
+    async def adelete_chat_session(
+        self,
+        cookies: dict,
+        session_id: str,
+        expires: dict | None = None,
+        account_id: str | None = None,
+        proxy: dict | None = None,
+    ) -> bool:
+        """Async best-effort delete of a Muse side-chat session via Rust worker."""
+        if not session_id or not self._should_use_noise(cookies):
+            return False
+        try:
+            from muse2api import rust_bridge
+            client = NoiseClient(
+                self,
+                cookies,
+                expires=expires,
+                account_id=account_id,
+                proxy=proxy if proxy is not None else self._resolve_proxy(account_id),
+            )
+            creds = await client.afetch_credentials(force_refresh=False)
+            return await rust_bridge.adelete_session_via_rust(client, creds, session_id)
+        except Exception:
+            return False
+
     def delete_chat_session(self, cookies: dict, session_id: str,
                             expires: dict | None = None,
                             account_id: str | None = None) -> bool:
@@ -3534,15 +4416,14 @@ class MuseEngine:
                     return p
         return None
 
-    def _normalize_image(self, img: str) -> tuple[str, str]:
-        """Normalize one reference file (image/video/audio/document) and enforce
-        source, MIME, size and video-duration policy."""
+    def _normalize_image_bytes(self, img: str) -> tuple[bytes, str]:
+        """Validate and decode one reference file (image/video/audio/document) into raw (bytes, mime)."""
         if not img:
-            return "", "image/png"
+            return b"", "image/png"
         img = str(img).strip()
 
         def checked(data: bytes, mime: str, fallback: str = "image/png",
-                    name: str = "") -> tuple[str, str]:
+                    name: str = "") -> tuple[bytes, str]:
             mime = (mime or "").split(";", 1)[0].strip().lower()
             mime = _MIME_ALIASES.get(mime, mime)
             if mime in _GENERIC_MIMES:
@@ -3564,7 +4445,21 @@ class MuseEngine:
                 if seconds > MAX_REFERENCE_VIDEO_SECONDS:
                     raise MuseGenerationError(
                         f"Reference video duration {seconds:.0f}s exceeds {MAX_REFERENCE_VIDEO_SECONDS}s limit")
-            return base64.b64encode(data).decode("ascii"), mime
+            return data, mime
+
+        if img.startswith(REF_SPOOL_PREFIX):
+            mime, real_path = parse_ref_spool_token(img, getattr(self.cfg, "data_dir", ""))
+            try:
+                if os.path.getsize(real_path) > MAX_REFERENCE_IMAGE_BYTES:
+                    raise MuseGenerationError(
+                        f"Reference file exceeds {MAX_REFERENCE_IMAGE_BYTES // _MIB} MiB limit")
+                with open(real_path, "rb") as f:
+                    return checked(f.read(MAX_REFERENCE_IMAGE_BYTES + 1), mime, name=real_path)
+            except MuseGenerationError:
+                raise
+            except Exception as exc:
+                raise MuseGenerationError(
+                    f"Failed to read spooled reference image: {type(exc).__name__}") from exc
 
         if img.startswith("data:"):
             head, sep, payload = img.partition(",")
@@ -3620,6 +4515,13 @@ class MuseEngine:
                     f"Failed to read local reference image: {type(exc).__name__}") from exc
         raise MuseGenerationError("Reference image must be a URL, Data URL, local file, or valid Base64")
 
+    def _normalize_image(self, img: str) -> tuple[str, str]:
+        """Normalize one reference file (image/video/audio/document) and return (base64, mime)."""
+        data, mime = self._normalize_image_bytes(img)
+        if not data:
+            return "", mime
+        return base64.b64encode(data).decode("ascii"), mime
+
     def normalize_chat_attachment(self, item: str | dict) -> dict:
         """Normalize a multimodal chat attachment (image/PDF/document/audio/video) with SSRF/size checks."""
         if isinstance(item, dict):
@@ -3632,6 +4534,8 @@ class MuseEngine:
             hint_mime = ""
         if not src:
             raise MuseGenerationError("Empty chat attachment")
+        if src.startswith(REF_SPOOL_PREFIX):
+            raise RefImageSafetyError("Untrusted spooled attachment source")
 
         def _safe_name(raw_name: str, mime: str) -> str:
             ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
@@ -3871,6 +4775,36 @@ class MuseEngine:
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
     # ---------------- Main Flow ----------------
+    async def agenerate(
+        self,
+        cookies: dict,
+        prompt: str,
+        expect: str = "image",
+        timeout: int = 240,
+        expires: dict | None = None,
+        account_id: str | None = None,
+        on_progress=None,
+        reference_image: str | None = None,
+        reference_images: list[str] | None = None,
+        proxy: dict | None = None,
+    ) -> dict:
+        """Async zero-thread generation routed directly to Rust Noise worker with isolated proxy state."""
+        refs = list(reference_images or ([] if not reference_image else [reference_image]))
+        client = NoiseClient(
+            self,
+            cookies,
+            expires=expires,
+            account_id=account_id,
+            proxy=proxy if proxy is not None else self._resolve_proxy(account_id),
+        )
+        return await client.agenerate(
+            prompt,
+            expect=expect,
+            timeout=max(1.0, float(timeout)),
+            on_progress=on_progress,
+            reference_images=refs,
+        )
+
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,

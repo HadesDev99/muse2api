@@ -314,6 +314,72 @@ class ProxyPoolManagerTests(unittest.TestCase):
         self.assertFalse(res["status"]["ok"])
         self.assertEqual(res["status"]["quality_code"], "muse_geo_blocked")
 
+    def test_http_proxy_retries_transient_failures_and_preserves_ipv4_error(self):
+        us_ip = MagicMock(status_code=200, content=b'{"ip":"72.1.1.3","country":"US"}')
+        us_ip.json.return_value = {"ip": "72.1.1.3", "country": "US"}
+        us_cf = MagicMock(status_code=200, text="loc=US\n")
+        muse_200 = MagicMock(status_code=200, text="ok")
+
+        # 1. Transient ReadTimeout on attempt 1 recovers on retry without auto-disabling
+        e_blip = self.mgr.add_http_or_socks("http://10.0.0.21:8080", name="blip-http")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[requests.exceptions.ReadTimeout("read timeout=10"), us_ip, us_cf, muse_200],
+            ),
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_blip = self.mgr.test_entry(e_blip["id"])
+        self.assertTrue(r_blip["enabled"])
+        self.assertTrue(r_blip["status"]["ok"])
+        sleep_mock.assert_called_once_with(1.0)
+
+        # 2. Transient muse.ai network error recovers on retry
+        e_muse = self.mgr.add_http_or_socks("http://10.0.0.22:8080", name="blip-muse")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[us_ip, us_cf, requests.exceptions.ConnectionError("reset"), us_ip, us_cf, muse_200],
+            ),
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_muse = self.mgr.test_entry(e_muse["id"])
+        self.assertTrue(r_muse["enabled"])
+        self.assertTrue(r_muse["status"]["ok"])
+        sleep_mock.assert_called_once_with(1.0)
+
+        # 3. Persistent IPv4 proxy failure auto-disables after 2 retries and preserves ipinfo.io error (not v6.ipinfo.io)
+        e_dead = self.mgr.add_http_or_socks("http://10.0.0.23:8080", name="dead-ipv4")
+        v4_err = requests.exceptions.ProxyError("HTTPSConnectionPool(host='ipinfo.io', port=443): tunnel dropped")
+        v6_err = requests.exceptions.ProxyError("HTTPSConnectionPool(host='v6.ipinfo.io', port=443): 502 Bad Gateway")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[v4_err, v6_err, v4_err, v6_err, v4_err, v6_err],
+            ),
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_dead = self.mgr.test_entry(e_dead["id"])
+        self.assertFalse(r_dead["enabled"])
+        self.assertTrue(r_dead["status"]["auto_disabled"])
+        self.assertIn("ipinfo.io", r_dead["status"]["error"])
+        self.assertNotIn("v6.ipinfo.io", r_dead["status"]["error"])
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        # 4. Proxy 407 auth error fails immediately with zero retries
+        e_407 = self.mgr.add_http_or_socks("http://10.0.0.24:8080", name="bad-auth")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[requests.exceptions.ProxyError("407 Proxy Authentication Required")],
+            ) as get_mock,
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_407 = self.mgr.test_entry(e_407["id"])
+        self.assertFalse(r_407["enabled"])
+        self.assertEqual(get_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
 
 class ProxyPoolRouteTests(unittest.TestCase):
     def setUp(self):

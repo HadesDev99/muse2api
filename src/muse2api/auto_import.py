@@ -1,7 +1,8 @@
 """Batch account auto-import (email|pass|2fa) built on GuidedLoginManager.
 
-Credentials (password, TOTP secret, proxy password) stay strictly in memory for
-the active row and are cleared immediately on completion, skip, or failure.
+Transient job credentials are cleared from memory immediately on completion,
+skip, or failure; when save_credentials is enabled, account credentials are
+persisted locally in store for automatic or one-click re-login on expiry.
 Anti-bot checks and CAPTCHAs are detected read-only and paused for manual
 completion via the existing Guided Login browser viewer.
 """
@@ -13,15 +14,20 @@ import binascii
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse, urlunparse
 import uuid
+
+import requests
 
 from muse2api.guided_login import CDPPageBridge, GuidedLoginManager, MUSE_LOGIN_URL
 from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, split_proxy_url
@@ -83,6 +89,17 @@ LOGIN_SELECTORS: dict[str, Any] = {
         "authenticator",
         "authentication app",
         "ứng dụng xác thực",
+    ),
+    "two_factor_email_keywords": (
+        "email",
+        "e-mail",
+        "thư điện tử",
+    ),
+    "email_otp_input": (
+        'input[aria-label="6-digit security code"]',
+        'input[placeholder="6-digit security code"]',
+        'input[aria-label*="security code" i]',
+        'input[aria-label*="verification code" i]',
     ),
     "totp_input": (
         'input[aria-label="Confirmation code"]',
@@ -152,7 +169,12 @@ LOGIN_SELECTORS: dict[str, Any] = {
         "try another way",
         "unusual activity",
         "checkpoint",
+        "confirm your identity",
+        "verify your age",
+        "age verification",
         "xác minh bạn không phải là robot",
+        "xác minh danh tính",
+        "xác minh độ tuổi",
         "kiểm tra bảo mật",
         "kiểm tra email",
     ),
@@ -165,11 +187,20 @@ LOGIN_SELECTORS: dict[str, Any] = {
         "code is invalid",
         "code has expired",
         "account has been locked",
+        "account is locked",
         "account suspended",
+        "your account has been suspended",
+        "we suspended your account",
+        "account disabled",
+        "account has been disabled",
+        "your account is disabled",
+        "we disabled your account",
         "too many attempts",
         "couldn't find an account",
         "mật khẩu không đúng",
         "mã không hợp lệ",
+        "tài khoản đã bị khóa",
+        "tài khoản bị vô hiệu hóa",
         "quá nhiều lần thử",
     ),
 }
@@ -177,6 +208,274 @@ LOGIN_SELECTORS: dict[str, Any] = {
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _PHONE_RE = re.compile(r"^\+?[0-9]{7,18}$")
 _PROXY_SCHEMES = ("http://", "socks5://", "socks5h://")
+_INVITE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,12}$")
+_EXACT_INVITE_CODE_RE = re.compile(r"^[A-Za-z0-9]{6}$")
+
+# Public tempmail.plus domains (official list + legacy aliases)
+TEMPMAIL_PLUS_DOMAINS: frozenset[str] = frozenset({
+    "any.pink",
+    "chitthi.in",
+    "fexbox.org",
+    "fexbox.ru",
+    "fexpost.com",
+    "fextemp.com",
+    "inpwa.com",
+    "intopwa.com",
+    "mailbox.in.ua",
+    "mailto.plus",
+    "merepost.com",
+    "rover.info",
+    "tofeat.com",
+})
+TEMPMAIL_PLUS_API_BASE = "https://tempmail.plus/api/mails"
+
+_RE_SPAN_OTP = re.compile(r"<span[^>]*>\s*(\d{6})\s*</span>", re.IGNORECASE)
+_RE_STYLE_BLOCK = re.compile(r"<style[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+_RE_HTML_TAG = re.compile(r"<[^>]+>")
+_RE_EMAIL_ADDR = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+_RE_TS_BOUNDARY = re.compile(r"m=\+\d+\.\d+")
+_RE_TS_PARAM = re.compile(r"\bt=\d+\b")
+_RE_OTP6 = re.compile(r"(?<!#)(?<!\d)(\d{6})(?!\d)")
+_MUSE_MAIL_HINTS = ("muse", "meta", "hatch", "code", "verif", "security", "login", "sign in", "xác minh")
+
+
+def is_tempmail_plus_email(email: str) -> bool:
+    """Return True when the email belongs to a supported tempmail.plus domain."""
+    addr = str(email or "").strip().lower()
+    if "@" not in addr:
+        return False
+    return addr.rsplit("@", 1)[1] in TEMPMAIL_PLUS_DOMAINS
+
+
+def extract_email_otp(raw: str) -> str | None:
+    """Extract a 6-digit verification code from email subject, HTML, or plain text."""
+    text = str(raw or "")
+    if not text:
+        return None
+    m = _RE_SPAN_OTP.search(text)
+    if m:
+        return m.group(1)
+    body_start = text.find("\r\n\r\n")
+    if body_start != -1:
+        text = text[body_start:]
+    text = _RE_STYLE_BLOCK.sub(" ", text)
+    text = _RE_HTML_TAG.sub(" ", text)
+    text = _RE_EMAIL_ADDR.sub(" ", text)
+    text = _RE_TS_BOUNDARY.sub(" ", text)
+    text = _RE_TS_PARAM.sub(" ", text)
+    m = _RE_OTP6.search(text)
+    return m.group(1) if m else None
+
+
+def fetch_tempmail_plus_list(email: str, *, limit: int = 20, timeout: float = 10.0) -> list[dict[str, Any]]:
+    """Fetch recent inbox headers from tempmail.plus public JSON API."""
+    addr = str(email or "").strip()
+    if not addr:
+        return []
+    with requests.Session() as sess:
+        sess.trust_env = False
+        resp = sess.get(
+            TEMPMAIL_PLUS_API_BASE,
+            params={"email": addr, "limit": int(limit), "epin": ""},
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    if not isinstance(data, dict) or not data.get("result"):
+        return []
+    items = data.get("mail_list")
+    return items if isinstance(items, list) else []
+
+
+def fetch_tempmail_plus_mail(email: str, mail_id: str | int, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Fetch a single email body from tempmail.plus public JSON API."""
+    addr = str(email or "").strip()
+    mid = str(mail_id or "").strip()
+    if not addr or not mid:
+        return {}
+    with requests.Session() as sess:
+        sess.trust_env = False
+        resp = sess.get(
+            f"{TEMPMAIL_PLUS_API_BASE}/{mid}",
+            params={"email": addr, "epin": ""},
+            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return data if isinstance(data, dict) else {}
+
+
+def _is_muse_mail_header(item: dict[str, Any]) -> bool:
+    blob = " ".join(
+        str(item.get(k) or "") for k in ("from_mail", "from_name", "subject")
+    ).lower()
+    return any(h in blob for h in _MUSE_MAIL_HINTS)
+
+
+def poll_tempmail_plus_otp_once(
+    email: str,
+    seen_ids: set[str],
+    *,
+    min_timestamp: int = 0,
+    timeout: float = 10.0,
+) -> tuple[str | None, str | None]:
+    """Check tempmail.plus once for an unseen 6-digit verification code."""
+    items = fetch_tempmail_plus_list(email, timeout=timeout)
+    if not items:
+        return None, None
+    candidates: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("mail_id") or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        ts = item.get("timestamp")
+        if min_timestamp > 0 and isinstance(ts, (int, float)) and int(ts) > 0 and int(ts) < min_timestamp - 120:
+            continue
+        candidates.append(item)
+    if not candidates:
+        return None, None
+    # Prefer Muse/Meta verification emails first, preserving newest-first API order.
+    ordered = sorted(candidates, key=lambda it: (0 if _is_muse_mail_header(it) else 1))
+    for item in ordered[:5]:
+        mid = str(item.get("mail_id") or "").strip()
+        code = extract_email_otp(str(item.get("subject") or ""))
+        if code:
+            return code, mid
+        detail = fetch_tempmail_plus_mail(email, mid, timeout=timeout)
+        for field_name in ("subject", "html", "text"):
+            code = extract_email_otp(str(detail.get(field_name) or ""))
+            if code:
+                return code, mid
+    return None, None
+
+
+def _validate_otp_url(raw: str) -> str:
+    """Validate an HTTPS OTP inbox URL while blocking loopback/private hosts."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("OTP URL is empty")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("OTP URL must use https:// with a valid host")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("localhost",) or host.endswith((".local", ".internal")):
+        raise ValueError("OTP URL host is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise ValueError("OTP URL IP address is not allowed")
+    except ValueError as exc:
+        if "not allowed" in str(exc):
+            raise
+    return text
+
+
+def _is_tempmail_plus_url(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if not text.lower().startswith(("http://", "https://")):
+        return False
+    host = (urlparse(text).hostname or "").lower().rstrip(".")
+    return host == "tempmail.plus" or host.endswith(".tempmail.plus")
+
+
+def _is_candidate_otp_url(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if not text.lower().startswith("https://"):
+        return False
+    if text.lower().startswith("https://muse.ai/") or _is_tempmail_plus_url(text):
+        return False
+    return True
+
+
+def _resolve_otp_api_url(otp_url: str) -> str:
+    parsed = urlparse(otp_url)
+    # otp.haiproxy.top viewer page (/read?email=...&key=...) is backed by JSON endpoint /otp?...
+    if parsed.path.rstrip("/") == "/read":
+        return urlunparse(parsed._replace(path="/otp"))
+    return otp_url
+
+
+def _assert_public_otp_host(url: str) -> None:
+    """Reject OTP URLs whose hostname resolves to any non-public IP address."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("OTP URL host could not be resolved") from exc
+    if not infos:
+        raise ValueError("OTP URL host could not be resolved")
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        ip = ipaddress.ip_address(addr)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        if not ip.is_global:
+            raise ValueError("OTP URL IP address is not allowed")
+
+
+def fetch_otp_url_latest(otp_url: str, *, timeout: float = 10.0) -> tuple[str | None, str | None]:
+    """Fetch the latest 6-digit code and fingerprint from an HTTPS OTP URL."""
+    api_url = _resolve_otp_api_url(_validate_otp_url(otp_url))
+    _assert_public_otp_host(api_url)
+    with requests.Session() as sess:
+        sess.trust_env = False
+        resp = sess.get(
+            api_url,
+            headers={"Accept": "application/json, text/plain, */*", "User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        resp.raise_for_status()
+        ct = str(resp.headers.get("content-type") or "").lower()
+        body_text = resp.text or ""
+    if "json" in ct or body_text.lstrip().startswith("{"):
+        try:
+            data = json.loads(body_text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            marker = str(
+                data.get("receivedAt")
+                or data.get("received_at")
+                or data.get("timestamp")
+                or data.get("id")
+                or ""
+            ).strip()
+            for key in ("otp", "code"):
+                val = data.get(key)
+                if val is not None:
+                    code = extract_email_otp(str(val))
+                    if code:
+                        return code, f"url:{code}:{marker}"
+            for key in ("subject", "html", "text", "body", "message"):
+                val = data.get(key)
+                if val:
+                    code = extract_email_otp(str(val))
+                    if code:
+                        return code, f"url:{code}:{marker}"
+            return None, None
+    code = extract_email_otp(body_text)
+    return (code, f"url:{code}") if code else (None, None)
+
+
+def poll_otp_url_once(
+    otp_url: str,
+    seen_ids: set[str],
+    *,
+    timeout: float = 10.0,
+) -> tuple[str | None, str | None]:
+    """Check an HTTPS OTP URL once for a new unseen 6-digit code."""
+    code, fp = fetch_otp_url_latest(otp_url, timeout=timeout)
+    if code and fp and fp not in seen_ids:
+        return code, fp
+    return None, None
 
 
 @dataclass
@@ -185,15 +484,22 @@ class ParsedCredential:
     email: str
     password: str
     totp_secret: str = ""
+    otp_url: str = ""
     proxy: dict[str, str] | None = None
+    account_id: str = ""
 
     @property
     def has_2fa(self) -> bool:
         return bool(self.totp_secret)
 
+    @property
+    def has_email_otp(self) -> bool:
+        return bool(self.otp_url) or is_tempmail_plus_email(self.email)
+
     def wipe(self) -> None:
         self.password = ""
         self.totp_secret = ""
+        self.otp_url = ""
         if self.proxy is not None:
             self.proxy["password"] = ""
             self.proxy = None
@@ -264,12 +570,21 @@ def _email_hint(parts: list[str]) -> str:
     return f"prefix({len(head)} chars)" if head else ""
 
 
+def _looks_like_cookie_tail(tail: str) -> bool:
+    s = str(tail or "").strip()
+    if not s or s.lower().startswith(_PROXY_SCHEMES):
+        return False
+    if "hatch_sess=" in s or '"hatch_sess"' in s:
+        return True
+    return "=" in s and ";" in s
+
+
 def parse_import_lines(
     text: str,
     *,
     max_rows: int = MAX_IMPORT_ROWS,
 ) -> tuple[list[ParsedCredential], list[dict[str, Any]]]:
-    """Parse `email|pass[|2fa[|proxy]]` lines without echoing secrets in errors."""
+    """Parse `email|pass[|2fa[|proxy]]` or `email|pass|invite_code|cookie` lines without echoing secrets."""
     items: list[ParsedCredential] = []
     errors: list[dict[str, Any]] = []
     seen_emails: set[str] = set()
@@ -287,8 +602,18 @@ def parse_import_lines(
             break
 
         parts = raw.rstrip("\r\n").split("|")
-        if len(parts) >= 4 and "hatch_sess=" in "|".join(parts[3:]):
+        had_cookie_col = False
+        if len(parts) >= 4 and _looks_like_cookie_tail("|".join(parts[3:])):
             parts = parts[:3]
+            had_cookie_col = True
+        elif len(parts) >= 3 and _looks_like_cookie_tail(parts[2]):
+            parts = parts[:2]
+            had_cookie_col = True
+        elif len(parts) >= 2 and ("hatch_sess=" in "|".join(parts[1:]) or '"hatch_sess"' in "|".join(parts[1:])):
+            parts = [parts[0], ""]
+            had_cookie_col = True
+        if len(parts) == 1 and _valid_identifier(parts[0].strip()) and is_tempmail_plus_email(parts[0].strip()):
+            parts = [parts[0].strip(), ""]
         if len(parts) < 2 or len(parts) > 4:
             errors.append({
                 "line": line_no,
@@ -298,9 +623,24 @@ def parse_import_lines(
             continue
 
         email = parts[0].strip()
-        password = parts[1].strip("\r\n")
+        password = parts[1].strip()
         totp_raw = parts[2].strip() if len(parts) >= 3 else ""
         proxy_raw = parts[3].strip() if len(parts) >= 4 else ""
+        otp_url = ""
+
+        # Ignore tempmail.plus web viewer links in col 2/3; native JSON API handles tempmail.plus emails directly.
+        if _is_tempmail_plus_url(password):
+            password = ""
+        if _is_tempmail_plus_url(totp_raw):
+            totp_raw = ""
+
+        if _is_candidate_otp_url(password):
+            otp_url = password
+            password = ""
+
+        if not otp_url and _is_candidate_otp_url(totp_raw):
+            otp_url = totp_raw
+            totp_raw = ""
 
         if not proxy_raw and totp_raw.lower().startswith(_PROXY_SCHEMES):
             proxy_raw = totp_raw
@@ -323,7 +663,18 @@ def parse_import_lines(
             })
             continue
 
-        if not password:
+        if otp_url:
+            try:
+                otp_url = _validate_otp_url(otp_url)
+            except ValueError as exc:
+                errors.append({
+                    "line": line_no,
+                    "email": email,
+                    "error": str(exc),
+                })
+                continue
+
+        if not password and not otp_url and not is_tempmail_plus_email(email):
             errors.append({
                 "line": line_no,
                 "email": email,
@@ -335,12 +686,20 @@ def parse_import_lines(
             try:
                 normalize_totp_secret(totp_raw)
             except ValueError as exc:
-                errors.append({
-                    "line": line_no,
-                    "email": email,
-                    "error": str(exc),
-                })
-                continue
+                is_invite_col = (
+                    totp_raw.lower().startswith(("https://muse.ai/", "http://muse.ai/"))
+                    or (had_cookie_col and bool(_INVITE_CODE_RE.fullmatch(totp_raw)))
+                    or ((bool(otp_url) or is_tempmail_plus_email(email)) and bool(_EXACT_INVITE_CODE_RE.fullmatch(totp_raw)))
+                )
+                if is_invite_col:
+                    totp_raw = ""
+                else:
+                    errors.append({
+                        "line": line_no,
+                        "email": email,
+                        "error": str(exc),
+                    })
+                    continue
 
         proxy_cfg: dict[str, str] | None = None
         if proxy_raw:
@@ -360,6 +719,7 @@ def parse_import_lines(
             email=email,
             password=password,
             totp_secret=re.sub(r"[\s-]+", "", totp_raw).upper(),
+            otp_url=otp_url,
             proxy=proxy_cfg,
         ))
 
@@ -418,13 +778,13 @@ _PROBE_JS_TEMPLATE = """(() => {
     }
     return null;
   };
-  const pickAuthRadio = () => {
+  const pickRadioByKeywords = (keywords) => {
     const radios = [...document.querySelectorAll(cfg.two_factor_radio)].filter(isVisible);
     if (!radios.length) return null;
     const match = radios.find(el => {
       const box = el.closest('label') || (el.parentElement && el.parentElement.parentElement) || el.parentElement;
       const txt = String((box && box.innerText) || '').toLowerCase();
-      return cfg.two_factor_auth_keywords.some(kw => txt.includes(kw));
+      return keywords.some(kw => txt.includes(kw));
     });
     if (!match) return { found: false, count: radios.length };
     const r = match.getBoundingClientRect();
@@ -449,7 +809,8 @@ _PROBE_JS_TEMPLATE = """(() => {
     return null;
   };
   const usePassword = pickButtonByLabels(cfg.use_password_labels);
-  const authRadio = pickAuthRadio();
+  const authRadio = pickRadioByKeywords(cfg.two_factor_auth_keywords);
+  const emailRadio = pickRadioByKeywords(cfg.two_factor_email_keywords);
   let challenge = null;
   for (const s of cfg.challenge_selectors) {
     let nodes;
@@ -460,10 +821,23 @@ _PROBE_JS_TEMPLATE = """(() => {
     if (challenge) break;
   }
   const bodyText = String((document.body && document.body.innerText) || '').toLowerCase();
-  const emailOtpOnly = new Set(['check your email', 'we sent a code to your email', 'enter the code we sent', 'enter the 6-digit code we sent']);
+  const emailOtpOnly = new Set([
+    'check your email',
+    'we sent a code to your email',
+    'enter the code we sent',
+    'enter the 6-digit code we sent',
+    'kiểm tra email',
+  ]);
+  let emailOtpChallenge = null;
+  if (bodyText) {
+    for (const pat of emailOtpOnly) {
+      if (bodyText.includes(pat)) { emailOtpChallenge = pat; break; }
+    }
+  }
   if (!challenge && bodyText) {
     for (const pat of cfg.challenge_text_patterns) {
-      if (usePassword && emailOtpOnly.has(pat)) continue;
+      if (emailOtpOnly.has(pat)) continue;
+      if (pat === 'try another way' && (emailOtpChallenge || usePassword)) continue;
       if (bodyText.includes(pat)) { challenge = pat; break; }
     }
   }
@@ -473,16 +847,21 @@ _PROBE_JS_TEMPLATE = """(() => {
       if (bodyText.includes(pat)) { errorText = pat; break; }
     }
   }
+  const emailOtp = pickInput(cfg.email_otp_input, null)
+    || (emailOtpChallenge ? pickInput(cfg.totp_input, null) : null);
   return {
     readyState: document.readyState,
     url: location.href,
     challenge,
+    emailOtpChallenge,
     errorText,
     usePassword,
     authRadio,
+    emailRadio,
     email: pickInput(cfg.email_input, null),
     password: pickInput(cfg.password_input, null),
-    totp: usePassword ? null : pickInput(cfg.totp_input, cfg.email_otp_aria_labels),
+    emailOtp,
+    totp: (usePassword || emailOtpChallenge) ? null : pickInput(cfg.totp_input, cfg.email_otp_aria_labels),
     submit: pickSubmit(),
   };
 })()"""
@@ -495,6 +874,8 @@ _PROBE_JS = _PROBE_JS_TEMPLATE.replace(
         "password_input": list(LOGIN_SELECTORS["password_input"]),
         "two_factor_radio": LOGIN_SELECTORS["two_factor_radio"],
         "two_factor_auth_keywords": list(LOGIN_SELECTORS["two_factor_auth_keywords"]),
+        "two_factor_email_keywords": list(LOGIN_SELECTORS["two_factor_email_keywords"]),
+        "email_otp_input": list(LOGIN_SELECTORS["email_otp_input"]),
         "totp_input": list(LOGIN_SELECTORS["totp_input"]),
         "email_otp_aria_labels": list(LOGIN_SELECTORS["email_otp_aria_labels"]),
         "submit_button": list(LOGIN_SELECTORS["submit_button"]),
@@ -679,11 +1060,20 @@ class AutofillController:
     on_screenshot: Callable[[str, bytes], None] | None = None
     action_cooldown: float = 1.6
     stall_seconds: float = 30.0
+    tempmail_poll_interval: float = 3.0
+    email_otp_password_fallback_seconds: float = 25.0
+    email_otp_timeout_seconds: float = 60.0
     email_submitted: bool = False
     switched_to_password: bool = False
     password_submitted: bool = False
     two_factor_chosen: bool = False
     totp_submitted: bool = False
+    email_otp_submitted: bool = False
+    tempmail_snapshot_done: bool = False
+    tempmail_started_ts: int = 0
+    tempmail_seen_ids: set[str] = field(default_factory=set)
+    email_otp_wait_started_at: float = 0.0
+    email_otp_last_poll_at: float = 0.0
     paused_reason: str = ""
     last_action_at: float = 0.0
     stalled_since: float = 0.0
@@ -693,7 +1083,27 @@ class AutofillController:
         self.paused_reason = ""
         self.stalled_since = 0.0
         self.last_action_at = 0.0
+        self.email_otp_wait_started_at = 0.0
+        self.email_otp_last_poll_at = 0.0
         self.on_status("logging_in", "resumed", "Resumed autofill, checking page...")
+
+    async def _ensure_tempmail_snapshot(self) -> None:
+        if self.tempmail_snapshot_done or not self.cred.has_email_otp:
+            return
+        self.tempmail_snapshot_done = True
+        self.tempmail_started_ts = int(time.time())
+        try:
+            if self.cred.otp_url:
+                _code, fp = await asyncio.to_thread(fetch_otp_url_latest, self.cred.otp_url)
+                if fp:
+                    self.tempmail_seen_ids.add(fp)
+            else:
+                existing = await asyncio.to_thread(fetch_tempmail_plus_list, self.cred.email)
+                for item in existing:
+                    if isinstance(item, dict) and item.get("mail_id") is not None:
+                        self.tempmail_seen_ids.add(str(item["mail_id"]))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[AUTO_IMPORT] email OTP snapshot failed for %s: %s", self.cred.email, type(exc).__name__)
 
     async def _pause(self, bridge: CDPPageBridge | None, stage: str, reason: str) -> None:
         self.paused_reason = reason
@@ -727,14 +1137,101 @@ class AutofillController:
             return
 
         error_text = state.get("errorText")
-        if error_text and (self.email_submitted or self.password_submitted or self.totp_submitted):
+        if error_text and (self.email_submitted or self.password_submitted or self.totp_submitted or self.email_otp_submitted):
             await self._pause(bridge, "page_error", f"Page error ({error_text}), paused")
             return
 
         submit_info = state.get("submit")
-
         use_pw = state.get("usePassword")
-        if isinstance(use_pw, dict) and self.cred.password and not self.switched_to_password and not self.password_submitted:
+        email_otp_input = state.get("emailOtp")
+        email_otp_challenge = state.get("emailOtpChallenge")
+
+        # Handle email 6-digit verification code automatically (OTP URL or tempmail.plus).
+        can_auto_email_otp = (
+            self.cred.has_email_otp
+            and bool(email_otp_input)
+            and not self.email_otp_submitted
+            and (not isinstance(use_pw, dict) or (not self.cred.totp_secret and not self.switched_to_password))
+        )
+        if can_auto_email_otp:
+            await self._ensure_tempmail_snapshot()
+            if not self.email_otp_wait_started_at:
+                self.email_otp_wait_started_at = now
+                wait_msg = (
+                    "Fetching 6-digit code from OTP inbox..."
+                    if self.cred.otp_url
+                    else "Fetching 6-digit code from tempmail.plus..."
+                )
+                self.on_status("logging_in", "email_otp_wait", wait_msg)
+            self.stalled_since = 0.0
+            if not self.email_otp_last_poll_at or (now - self.email_otp_last_poll_at) >= self.tempmail_poll_interval:
+                self.email_otp_last_poll_at = now
+                try:
+                    if self.cred.otp_url:
+                        code, mail_id = await asyncio.to_thread(
+                            poll_otp_url_once,
+                            self.cred.otp_url,
+                            set(self.tempmail_seen_ids),
+                        )
+                    else:
+                        code, mail_id = await asyncio.to_thread(
+                            poll_tempmail_plus_otp_once,
+                            self.cred.email,
+                            set(self.tempmail_seen_ids),
+                            min_timestamp=self.tempmail_started_ts,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("[AUTO_IMPORT] email OTP poll failed for %s: %s", self.cred.email, type(exc).__name__)
+                    code, mail_id = None, None
+                if code:
+                    if mail_id:
+                        self.tempmail_seen_ids.add(mail_id)
+                    self.on_status("logging_in", "email_otp", "Entering email verification code...")
+                    otp_selectors = LOGIN_SELECTORS["email_otp_input"] + LOGIN_SELECTORS["totp_input"]
+                    if await _paste_into(bridge, otp_selectors, code):
+                        await asyncio.sleep(0.35)
+                        await _submit_form(bridge, submit_info)
+                        self.email_otp_submitted = True
+                        self.last_action_at = time.monotonic()
+                        self.stalled_since = 0.0
+                        self.on_status("logging_in", "email_otp_sent", "Email verification code submitted, waiting for session cookies...")
+                    return
+            elapsed_otp = time.monotonic() - self.email_otp_wait_started_at
+            if isinstance(use_pw, dict) and self.cred.password and elapsed_otp >= self.email_otp_password_fallback_seconds:
+                self.on_status("logging_in", "use_password", "No email code yet, switching to password sign-in...")
+                x, y = int(use_pw["x"]), int(use_pw["y"])
+                await bridge.call("Input.dispatchMouseEvent", {
+                    "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1,
+                })
+                await bridge.call("Input.dispatchMouseEvent", {
+                    "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1,
+                })
+                self.switched_to_password = True
+                self.email_otp_wait_started_at = 0.0
+                self.email_otp_last_poll_at = 0.0
+                self.last_action_at = time.monotonic()
+                self.stalled_since = 0.0
+                return
+            if (not isinstance(use_pw, dict) or not self.cred.password) and elapsed_otp >= self.email_otp_timeout_seconds:
+                timeout_msg = (
+                    "Timed out waiting for email verification code from OTP inbox, enter manually or skip"
+                    if self.cred.otp_url
+                    else "Timed out waiting for email verification code from tempmail.plus, enter manually or skip"
+                )
+                await self._pause(bridge, "email_otp_timeout", timeout_msg)
+            return
+
+        if email_otp_challenge and not isinstance(use_pw, dict) and not self.email_otp_submitted:
+            await self._pause(bridge, "challenge", f"Human verification required ({email_otp_challenge}), complete in browser")
+            return
+
+        if (
+            isinstance(use_pw, dict)
+            and self.cred.password
+            and not self.switched_to_password
+            and not self.password_submitted
+            and not self.email_otp_submitted
+        ):
             self.on_status("logging_in", "use_password", "Switching to password sign-in...")
             x, y = int(use_pw["x"]), int(use_pw["y"])
             await bridge.call("Input.dispatchMouseEvent", {
@@ -749,13 +1246,25 @@ class AutofillController:
             return
 
         auth_radio = state.get("authRadio")
-        if isinstance(auth_radio, dict) and not self.two_factor_chosen:
-            if not auth_radio.get("found"):
+        email_radio = state.get("emailRadio")
+        if (isinstance(auth_radio, dict) or isinstance(email_radio, dict)) and not self.two_factor_chosen:
+            use_email_2fa = (
+                not self.cred.totp_secret
+                and self.cred.has_email_otp
+                and isinstance(email_radio, dict)
+                and bool(email_radio.get("found"))
+            )
+            chosen = email_radio if use_email_2fa else auth_radio
+            if not isinstance(chosen, dict) or not chosen.get("found"):
                 await self._pause(bridge, "2fa_method", "Authenticator option not found, select it manually in browser")
                 return
-            self.on_status("logging_in", "2fa_method", "Selecting authenticator 2FA...")
-            if not auth_radio.get("checked"):
-                rx, ry = int(auth_radio["x"]), int(auth_radio["y"])
+            if use_email_2fa:
+                await self._ensure_tempmail_snapshot()
+                self.on_status("logging_in", "2fa_method", "Selecting email verification...")
+            else:
+                self.on_status("logging_in", "2fa_method", "Selecting authenticator 2FA...")
+            if not chosen.get("checked"):
+                rx, ry = int(chosen["x"]), int(chosen["y"])
                 await bridge.call("Input.dispatchMouseEvent", {
                     "type": "mousePressed", "x": rx, "y": ry, "button": "left", "clickCount": 1,
                 })
@@ -788,6 +1297,7 @@ class AutofillController:
             return
 
         if state.get("email") and state.get("password") and not self.email_submitted and not self.password_submitted:
+            await self._ensure_tempmail_snapshot()
             self.on_status("logging_in", "email_password", "Entering email and password...")
             if await _paste_into(bridge, LOGIN_SELECTORS["email_input"], self.cred.email):
                 if await _paste_into(bridge, LOGIN_SELECTORS["password_input"], self.cred.password):
@@ -812,6 +1322,7 @@ class AutofillController:
             return
 
         if state.get("email") and not self.email_submitted:
+            await self._ensure_tempmail_snapshot()
             self.on_status("logging_in", "email", "Entering email...")
             if await _paste_into(bridge, LOGIN_SELECTORS["email_input"], self.cred.email):
                 await asyncio.sleep(0.15)
@@ -937,6 +1448,7 @@ class AutoImportManager:
         browser_test_fn: Callable[[str], Awaitable[dict[str, Any]]],
         configured_chromium: str = "",
         upsert_by_label: bool = True,
+        save_credentials: bool = True,
         proxy_mode: str = "pool",
         allow_proxy_sharing: bool = True,
         run_http_test: bool = True,
@@ -962,6 +1474,7 @@ class AutoImportManager:
                 "line": c.line,
                 "email": c.email,
                 "has_2fa": c.has_2fa,
+                "has_email_otp": c.has_email_otp,
                 "status": "pending",
                 "stage": "queued",
                 "message": "Queued",
@@ -982,6 +1495,7 @@ class AutoImportManager:
         ]
         options = {
             "upsert_by_label": bool(upsert_by_label),
+            "save_credentials": bool(save_credentials),
             "proxy_mode": "pool" if proxy_mode == "pool" else "default",
             "allow_proxy_sharing": bool(allow_proxy_sharing),
             "run_http_test": bool(run_http_test),
@@ -1151,16 +1665,21 @@ class AutoImportManager:
                 secrets_for_redact = [
                     cred.password,
                     cred.totp_secret,
+                    cred.otp_url,
                     (cred.proxy or {}).get("password", ""),
                 ]
 
                 try:
                     existing = (
-                        find_existing_account_by_label(store.accounts, cred.email)
-                        if opts["upsert_by_label"]
-                        else None
+                        store.get_account(cred.account_id)
+                        if cred.account_id
+                        else (
+                            find_existing_account_by_label(store.accounts, cred.email)
+                            if opts["upsert_by_label"]
+                            else None
+                        )
                     )
-                    target_aid = str(existing["id"]) if existing else ""
+                    target_aid = str(existing["id"]) if existing else str(cred.account_id or "")
                     if existing:
                         row["account_id"] = target_aid
 
@@ -1214,7 +1733,7 @@ class AutoImportManager:
 
                     session = await guided_manager.start_session(
                         store=store,
-                        label=cred.email,
+                        label=str((existing or {}).get("label") or cred.email),
                         account_id=target_aid,
                         timeout=opts["timeout"],
                         headless=True,
@@ -1261,9 +1780,22 @@ class AutoImportManager:
                     row["account_id"] = aid
                     row["updated"] = bool(final.get("updated"))
                     row["cookie_count"] = int(final.get("cookie_count") or 0)
+                    if aid and opts.get("save_credentials") and cred.email and (cred.password or cred.otp_url or cred.has_email_otp):
+                        saved_creds = {
+                            "email": cred.email,
+                            "password": cred.password,
+                            "totp_secret": cred.totp_secret,
+                        }
+                        if cred.otp_url:
+                            saved_creds["otp_url"] = cred.otp_url
+                        elif cred.has_email_otp:
+                            saved_creds["email_otp"] = True
+                        store.update_account(aid, credentials=saved_creds)
                     cred.wipe()
 
                     checks_ok = True
+                    blocked_reason = ""
+                    blocked_msg = ""
                     if opts["run_http_test"] and aid:
                         row["status"] = "testing_http"
                         row["stage"] = "http_test"
@@ -1275,8 +1807,11 @@ class AutoImportManager:
                         row["http_test"] = http_res
                         if not http_res.get("ok"):
                             checks_ok = False
+                            if http_res.get("block_reason"):
+                                blocked_reason = str(http_res["block_reason"])
+                                blocked_msg = str(http_res.get("message") or "Account blocked on muse.ai")
 
-                    if opts["run_browser_test"] and aid and not job.cancelled:
+                    if opts["run_browser_test"] and aid and not job.cancelled and not blocked_reason:
                         row["status"] = "testing_browser"
                         row["stage"] = "browser_test"
                         row["message"] = "Running browser and quota test..."
@@ -1287,10 +1822,21 @@ class AutoImportManager:
                         row["browser_test"] = br_res
                         if not br_res.get("ok"):
                             checks_ok = False
+                            if br_res.get("block_reason"):
+                                blocked_reason = str(br_res["block_reason"])
+                                blocked_msg = str(br_res.get("message") or "Account blocked on muse.ai")
 
                     if job.cancelled:
                         row["status"] = "cancelled"
                         row["message"] = "Cancelled"
+                        continue
+
+                    if blocked_reason:
+                        row["block_reason"] = blocked_reason
+                        row["status"] = "failed"
+                        row["stage"] = "account_blocked"
+                        row["error"] = blocked_msg
+                        row["message"] = blocked_msg
                         continue
 
                     action_word = "Updated" if row["updated"] else "Imported"

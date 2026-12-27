@@ -1069,8 +1069,29 @@ export function PlaygroundTab({
   const activeAccountId = !previewStage ? selectedJob?.accountId : undefined
   const activeAccountLabel = activeAccountId ? accountLabels.get(activeAccountId) || activeAccountId : ""
 
+  const poolVideoLeftSec = useMemo(() => {
+    let cap = 120
+    try {
+      const saved = Number(localStorage.getItem("muse2api_pool_video_limit_7d_sec"))
+      if (Number.isInteger(saved) && saved >= 10 && saved <= 3600) cap = saved
+    } catch {
+      // Ignore storage errors
+    }
+    let avail = 0
+    for (const a of accounts) {
+      if (!a.enabled || a.video_enabled === false) continue
+      if (a.ok === false || a.essential_ok === false || (a.cookie_count ?? 1) <= 0) continue
+      if ((a.video_cooldown_left || 0) > 0) continue
+      const used = typeof a.video_7d_sec === "number" ? Math.max(0, a.video_7d_sec) : Math.max(0, (a.video_7d_count ?? 0) * 5)
+      avail += Math.max(0, cap - used)
+    }
+    return avail
+  }, [accounts])
+
+  const showParallelRow = batchLines || advOpen || jobs.length > 0
+
   return (
-    <div className="space-y-4" data-testid="studio-workspace">
+    <div className="space-y-4" data-testid="studio-workspace" data-studio-mode={mode}>
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[400px_minmax(0,1fr)]">
         {/* Left Studio Control Deck */}
         <Card className="flex flex-col">
@@ -1108,9 +1129,14 @@ export function PlaygroundTab({
                       <span>{tr("studio_batch_lines_label")}</span>
                     </label>
                   </div>
-                  <span className="font-mono text-[10px] text-muted-foreground">
-                    {mode === "video" ? "POST /v1/videos" : "POST /v1/images/tasks"}
-                  </span>
+                  {mode === "video" && accounts.length > 0 && (
+                    <span
+                      data-testid="studio-video-pool-left"
+                      className="font-mono text-[10px] text-muted-foreground tabular-nums"
+                    >
+                      {tr("studio_pool_video_left", { s: poolVideoLeftSec.toLocaleString() })}
+                    </span>
+                  )}
                 </div>
                 <Textarea
                   id="studio-prompt"
@@ -1541,67 +1567,70 @@ export function PlaygroundTab({
                 )}
               </div>
 
-              <Separator />
-
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
-                <div className="flex items-center gap-1.5 text-xs">
-                  <Layers className="size-3.5 text-muted-foreground shrink-0" />
-                  <Label htmlFor="studio-parallel" className="text-xs font-medium cursor-pointer">
-                    {tr("studio_parallel_label")}
-                  </Label>
-                  <InfoHint text={tr("studio_parallel_hint")} />
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                    {tr("studio_ready_accounts", { n: readyAccounts })}
-                  </span>
-                  {typeof serverMaxConcurrency === "number" &&
-                    serverMaxConcurrency > 0 &&
-                    parallelLimit > serverMaxConcurrency && (
-                      <span
-                        data-testid="studio-server-cap-note"
-                        className="font-mono text-[10px] text-amber-600 dark:text-amber-400 tabular-nums"
-                      >
-                        {tr("studio_parallel_capped", { cap: serverMaxConcurrency })}
+              {showParallelRow && (
+                <>
+                  <Separator />
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <Layers className="size-3.5 text-muted-foreground shrink-0" />
+                      <Label htmlFor="studio-parallel" className="text-xs font-medium cursor-pointer">
+                        {tr("studio_parallel_label")}
+                      </Label>
+                      <InfoHint text={tr("studio_parallel_hint")} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {tr("studio_ready_accounts", { n: readyAccounts })}
                       </span>
-                    )}
-                  {readyAccounts > 0 && effectiveParallel > readyAccounts && (
-                    <span
-                      data-testid="studio-account-queue-note"
-                      className="text-[10px] text-amber-600 dark:text-amber-400"
-                    >
-                      {tr("studio_parallel_acc_note")}
-                    </span>
-                  )}
-                  <Input
-                    id="studio-parallel"
-                    data-testid="studio-parallel-input"
-                    type="number"
-                    min={1}
-                    max={MAX_STUDIO_PARALLEL}
-                    value={parallelInput}
-                    onChange={(e) => {
-                      const raw = e.target.value
-                      setParallelInput(raw)
-                      const n = Number(raw)
-                      if (Number.isInteger(n) && n >= 1 && n <= MAX_STUDIO_PARALLEL) {
-                        setParallelLimit(n)
-                      }
-                    }}
-                    onBlur={() => {
-                      const raw = parallelInput.trim()
-                      const parsed = Number(raw)
-                      const n =
-                        raw !== "" && Number.isFinite(parsed)
-                          ? Math.max(1, Math.min(MAX_STUDIO_PARALLEL, Math.round(parsed)))
-                          : 3
-                      setParallelLimit(n)
-                      setParallelInput(String(n))
-                    }}
-                    className="h-7 w-14 bg-background px-1.5 text-center font-mono text-xs tabular-nums"
-                  />
-                </div>
-              </div>
+                      {typeof serverMaxConcurrency === "number" &&
+                        serverMaxConcurrency > 0 &&
+                        parallelLimit > serverMaxConcurrency && (
+                          <span
+                            data-testid="studio-server-cap-note"
+                            className="font-mono text-[10px] text-amber-600 dark:text-amber-400 tabular-nums"
+                          >
+                            {tr("studio_parallel_capped", { cap: serverMaxConcurrency })}
+                          </span>
+                        )}
+                      {readyAccounts > 0 && effectiveParallel > readyAccounts && (
+                        <span
+                          data-testid="studio-account-queue-note"
+                          className="text-[10px] text-amber-600 dark:text-amber-400"
+                        >
+                          {tr("studio_parallel_acc_note")}
+                        </span>
+                      )}
+                      <Input
+                        id="studio-parallel"
+                        data-testid="studio-parallel-input"
+                        type="number"
+                        min={1}
+                        max={MAX_STUDIO_PARALLEL}
+                        value={parallelInput}
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setParallelInput(raw)
+                          const n = Number(raw)
+                          if (Number.isInteger(n) && n >= 1 && n <= MAX_STUDIO_PARALLEL) {
+                            setParallelLimit(n)
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = parallelInput.trim()
+                          const parsed = Number(raw)
+                          const n =
+                            raw !== "" && Number.isFinite(parsed)
+                              ? Math.max(1, Math.min(MAX_STUDIO_PARALLEL, Math.round(parsed)))
+                              : 3
+                          setParallelLimit(n)
+                          setParallelInput(String(n))
+                        }}
+                        className="h-7 w-14 bg-background px-1.5 text-center font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <Button
                 type="submit"
@@ -1938,7 +1967,7 @@ export function PlaygroundTab({
               )}
             </div>
 
-            {Boolean(stage?.raw || stage?.request) && (
+            {(advOpen || (stage && !stage.ok)) && Boolean(stage?.raw || stage?.request) && (
               <div>
                 <button
                   type="button"

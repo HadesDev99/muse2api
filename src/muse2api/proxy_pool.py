@@ -415,12 +415,14 @@ class ProxyPoolManager:
         if not bind_host:
             bind_host = "0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"
 
+        conc = int(getattr(self.cfg, "max_concurrency", 1000) or 1000)
+        max_conns = max(16000, min(65535, conc * 3))
         lines = [
             f"listen_host {bind_host}",
             "no_auth true",
             "tunnel_dns true",
             "watch_stdin true",
-            "max_conns 6000",
+            f"max_conns {max_conns}",
         ]
         for entry in enabled_entries:
             pid = entry["id"]
@@ -817,7 +819,11 @@ class ProxyPoolManager:
                 except requests.RequestException as exc:
                     if "407" in str(exc):
                         raise
-                    resp = sess.get("https://v6.ipinfo.io/json", headers=hdrs, timeout=10, **po)
+                    try:
+                        resp = sess.get("https://v6.ipinfo.io/json", headers=hdrs, timeout=10, **po)
+                    except (requests.RequestException, OSError):
+                        # Keep the original IPv4 error instead of masking it with a v6-only host 502.
+                        raise exc from None
                 if resp.status_code != 200:
                     resp = sess.get("https://api64.ipify.org?format=json", headers=hdrs, timeout=10, **po)
                 resp.raise_for_status()
@@ -1013,6 +1019,18 @@ class ProxyPoolManager:
             self._sync_wiremux(start_if_stopped=False)
         return target
 
+    @staticmethod
+    def _is_transient_probe_failure(status: dict) -> bool:
+        """True for network blips worth retrying; False for deterministic auth/geo blocks."""
+        if status.get("ok"):
+            return False
+        err = str(status.get("error") or "")
+        if "407" in err:
+            return False
+        if not status.get("reachable", status.get("ok")):
+            return True
+        return status.get("quality_code") == "muse_blocked" and err == "muse.ai unreachable through proxy"
+
     def test_entry(
         self,
         pid: str,
@@ -1032,18 +1050,30 @@ class ProxyPoolManager:
         was_enabled = bool(entry.get("enabled", True))
         proxy_cfg = self.resolve_proxy_config(pid)
         status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
-        if (
-            not status.get("reachable", status.get("ok"))
-            and entry.get("kind") == "wireguard"
-            and entry.get("enabled", True)
-        ):
-            log.warning("WireGuard tunnel %s probe failed (%s), restarting and retrying", entry.get("name"), status.get("error"))
-            try:
-                self.restart_entry(pid)
-                time.sleep(0.4)
-                status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("WireGuard tunnel %s auto-restart failed: %s", entry.get("name"), exc)
+        if self._is_transient_probe_failure(status):
+            if entry.get("kind") == "wireguard" and entry.get("enabled", True):
+                if not status.get("reachable", status.get("ok")):
+                    log.warning("WireGuard tunnel %s probe failed (%s), restarting and retrying", entry.get("name"), status.get("error"))
+                    try:
+                        self.restart_entry(pid)
+                        time.sleep(0.4)
+                        status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("WireGuard tunnel %s auto-restart failed: %s", entry.get("name"), exc)
+                else:
+                    log.warning("WireGuard tunnel %s muse.ai check failed transiently, retrying once", entry.get("name"))
+                    time.sleep(1.0)
+                    status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
+            elif entry.get("kind") != "wireguard":
+                for retry_idx, delay in enumerate((1.0, 2.0), 1):
+                    log.warning(
+                        "Proxy %s probe failed transiently (%s), retrying (%d/2)",
+                        entry.get("name"), status.get("error"), retry_idx,
+                    )
+                    time.sleep(delay)
+                    status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
+                    if not self._is_transient_probe_failure(status):
+                        break
 
         stop_after = False
         with self._lock:
