@@ -302,6 +302,7 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | Tài liệu | Nội dung |
 |---|---|
 | [skills/muse2api/SKILL.md](skills/muse2api/SKILL.md) | Đặc tả API đầy đủ cho AI Agent, SDK và script tự động hóa |
+| [skills/surfshark-wireguard/SKILL.md](skills/surfshark-wireguard/SKILL.md) | Agent Skill tạo hàng loạt tệp WireGuard `.conf` từ Surfshark ([SETUP.md](skills/surfshark-wireguard/SETUP.md), [PROMPT.md](skills/surfshark-wireguard/PROMPT.md)) |
 | [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md) | Báo cáo kiểm thử thực tế 13 AI Coding Agent, 5 SDK và Claude Desktop MCP |
 | [desktop/README.md](desktop/README.md) | Hướng dẫn ứng dụng Desktop macOS/Windows, tự cập nhật và quy trình release SemVer |
 | [docs/GENERATION_QUEUE.md](docs/GENERATION_QUEUE.md) | Cơ chế hàng đợi độc lập, `queue_timeout` và tách ngân sách polling trên Studio |

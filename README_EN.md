@@ -302,6 +302,7 @@ Most operational parameters below can also be updated live and persisted inside 
 | Document | Contents |
 |---|---|
 | [skills/muse2api/SKILL.md](skills/muse2api/SKILL.md) | Full API spec for AI Agents, SDKs, and automation scripts |
+| [skills/surfshark-wireguard/SKILL.md](skills/surfshark-wireguard/SKILL.md) | Agent Skill to batch-generate Surfshark WireGuard `.conf` files ([SETUP.md](skills/surfshark-wireguard/SETUP.md), [PROMPT.md](skills/surfshark-wireguard/PROMPT.md)) |
 | [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md) | Real-world test report for 13 AI Coding Agents, 5 SDKs, and Claude Desktop MCP |
 | [desktop/README.md](desktop/README.md) | macOS/Windows desktop app guide, auto-updates, and SemVer release flow |
 | [docs/GENERATION_QUEUE.md](docs/GENERATION_QUEUE.md) | Independent queue mechanics, `queue_timeout`, and split Studio polling budgets |
