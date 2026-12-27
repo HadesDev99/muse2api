@@ -236,6 +236,11 @@ export function PoolTab({
     [proxies]
   )
 
+  const directEnabledAccounts = useMemo(
+    () => accounts.filter((a) => a.enabled !== false && !a.proxy?.server),
+    [accounts]
+  )
+
   const videoCapacity = useMemo(() => {
     let eligible = 0
     let cooling = 0
@@ -826,6 +831,23 @@ export function PoolTab({
         </div>
       )}
 
+      {proxies.length > 0 && directEnabledAccounts.length > 0 && (
+        <div
+          data-testid="pool-direct-proxy-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>{tr("pool_direct_proxy_warn", { n: directEnabledAccounts.length })}</span>
+          </div>
+          {onOpenProxies && (
+            <Button type="button" variant="outline" size="xs" onClick={onOpenProxies}>
+              {tr("btn_view_proxies")}
+            </Button>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard label={tr("stat_total")} value={stats.total ?? accounts.length} icon={Users} tone="info" />
         <StatCard label={tr("stat_ok")} value={stats.healthy ?? 0} icon={CheckCircle2} tone="success" />
@@ -996,7 +1018,7 @@ export function PoolTab({
               <Sparkles className="size-3.5" />
               {tr("btn_auto_import")}
             </Button>
-            <Button type="button" variant="outline" size="sm" onClick={onOpenImportCookie}>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenImportCookie} data-testid="btn-import-cookie">
               <Upload className="size-3.5" />
               {tr("btn_import_cookie")}
             </Button>

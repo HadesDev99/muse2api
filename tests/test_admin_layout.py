@@ -406,13 +406,24 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps({
                 "ok": True,
                 "assigned": [],
-                "assigned_count": 0,
-                "remaining_unassigned": 0,
-                "proxies": [],
+                "assigned_count": 5,
+                "remaining_unassigned": 3,
+                "proxies": [
+                    {
+                        "id": "px_fixture1",
+                        "kind": "http",
+                        "name": "us-demo-1",
+                        "server": "http://127.0.0.1:18801",
+                        "enabled": True,
+                        "running": True,
+                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.7", "latency_ms": 42},
+                        "assigned_accounts": [],
+                    }
+                ],
                 "wireproxy_available": True,
                 "port_range": [18801, 18820],
                 "max_accounts_per_proxy": server_state["max_accounts_per_proxy"],
-                "stats": {"total": 0, "enabled": 0, "healthy": 0, "wireguard": 0, "bound_accounts": 0},
+                "stats": {"total": 1, "enabled": 1, "healthy": 1, "wireguard": 0, "bound_accounts": 0},
             }).encode()
         else:
             data = json.dumps(
@@ -835,6 +846,22 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     time.sleep(0.05)
                 aa_hits = [e for e in events if e["path"] == "/admin/proxies/auto-assign"]
                 check(len(aa_hits) == 1 and aa_hits[0]["body"] == {"only_unassigned": True, "allow_sharing": True}, f"Auto Assign POST payload mismatch: {aa_hits}")
+                wait("!!document.querySelector('[data-sonner-toast][data-type=\"warning\"]')")
+                warn_toast = page.js("document.querySelector('[data-sonner-toast][data-type=\"warning\"]')?.innerText") or ""
+                check("mạng mặc định" in warn_toast, f"Partial auto-assign should warn about default network: {warn_toast!r}")
+                # Switching to Pool while a proxy exists and accounts have no proxy must show direct-network warnings.
+                page.js("document.querySelector('[data-nav=\"pool\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"pool-direct-proxy-banner\"]')")
+                direct_banner = page.js("document.querySelector('[data-testid=\"pool-direct-proxy-banner\"]')?.innerText") or ""
+                check("8 tài khoản" in direct_banner and "mạng mặc định" in direct_banner, f"Pool direct-proxy banner mismatch: {direct_banner!r}")
+                page.js("document.querySelector('[data-testid=\"btn-import-cookie\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"import-cookie-no-proxy-warn\"]')")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                wait("!document.querySelector('[data-testid=\"import-cookie-no-proxy-warn\"]')")
+                page.js("document.querySelector('[data-testid=\"btn-guided-login\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"guided-default-proxy-warn\"]')")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                wait("!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
 
             # Docs tab: verify Full Docs / Agent Skill card, GitHub curl commands, preview toggle, and responsive width
             page.js("document.querySelector('[data-nav=\"docs\"]').click()")
@@ -939,6 +966,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check("+140s" in rec_text, f"Expected +140s recovering in 24h (i=0 +20s and resetting cooling i=6 +120s), got {rec_text!r}")
                 check(bool(page.js("!!document.querySelector('[data-testid=\"pool-next-slot\"]')")), "Expected earliest next-slot badge when cooling account exists")
                 check(not page.js("!!document.querySelector('[data-testid=\"pool-expiry-banner\"]')"), "25d sessions must not trigger false expiry alarm")
+                check(not page.js("!!document.querySelector('[data-testid=\"pool-direct-proxy-banner\"]')"), "Empty proxy pool must not trigger direct-network banner")
                 pool_text = page.js("document.querySelector('[data-testid=\"pool-tbody\"]').innerText") or ""
                 check("One-Tap" in pool_text, "One-Tap account should show subtle One-Tap sub-label")
                 check("Tự gia hạn" not in pool_text, "Expiry badge should show real session days rather than promising auto-renew")

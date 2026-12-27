@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react"
+import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
 import { Button } from "@/components/ui/button"
@@ -280,6 +280,15 @@ export function GuidedLoginDialog({
                   <SelectItem value="proxy">{tr("opt_proxy_custom")}</SelectItem>
                 </SelectContent>
               </Select>
+              {proxyMode === "default" && proxies.length > 0 && (
+                <div
+                  data-testid="guided-default-proxy-warn"
+                  className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                  <span>{tr("guided_default_proxy_warn")}</span>
+                </div>
+              )}
             </div>
 
             {proxyMode === "account" && selectedAccount?.proxy?.server && (
