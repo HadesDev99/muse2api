@@ -168,7 +168,15 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(app.CFG.max_concurrency, 12)
         self.assertEqual(app.GEN_LOCK.limit, 12)
 
-        for bad_conc in (0, 1001):
+        st_hi_c, b_hi_c = asyncio.run(
+            _asgi_req("PUT", "/admin/runtime-settings", {"max_concurrency": 2000})
+        )
+        self.assertEqual(st_hi_c, 200, b_hi_c)
+        self.assertEqual(app.CFG.max_concurrency, 2000)
+        self.assertEqual(app.GEN_LOCK.limit, 2000)
+        asyncio.run(_asgi_req("PUT", "/admin/runtime-settings", {"max_concurrency": 12}))
+
+        for bad_conc in (0, 10001):
             st_bad_c, _ = asyncio.run(
                 _asgi_req("PUT", "/admin/runtime-settings", {"max_concurrency": bad_conc})
             )

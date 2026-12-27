@@ -33,6 +33,7 @@ FORBIDDEN_PUNCT_RE = re.compile(r"[\u00b7\u2014\u2013]| - ")
 DOC_FORBIDDEN_CHAR_RE = re.compile(r"[\u00b7\u2014\u2013]")
 DOC_SYNC_FILES = (
     "README.md",
+    "README_EN.md",
     "skills/muse2api/SKILL.md",
     "desktop/README.md",
     "CONTRIBUTING.md",
@@ -42,6 +43,7 @@ DOC_SYNC_FILES = (
 README_BADGE_RE = re.compile(r"(badge/Version-)(\d+\.\d+\.\d+)(-brightgreen)")
 README_ALT_RE = re.compile(r'(alt="Version )(\d+\.\d+\.\d+)(")')
 README_HEADING_RE = re.compile(r"(## Tính năng nổi bật \(v)(\d+\.\d+\.\d+)(\))")
+README_EN_HEADING_RE = re.compile(r"(## Key Features \(v)(\d+\.\d+\.\d+)(\))")
 ENV_HEADER_RE = re.compile(r"(# Mẫu cấu hình biến môi trường MUSE2API v)(\d+\.\d+\.\d+)")
 FEATURE_CODE_PREFIXES = (
     "src/muse2api/app.py",
@@ -71,12 +73,16 @@ RELEASE_PYTHON_TESTS = (
     "test_quota_http_and_messages.py",
     "test_quota_account_binding.py",
     "test_session_health.py",
+    "test_account_block_detection.py",
     "test_onetap_renewal.py",
     "test_keepalive_scheduling.py",
     "test_video_rolling_cooldown.py",
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",
+    "test_proxy_resilience.py",
+    "test_high_concurrency_scaling.py",
+    "test_10k_concurrency.py",
     "test_tunnel.py",
     "test_reset_vm.py",
     "test_admin_password_auth.py",
@@ -202,17 +208,18 @@ def resolve_bump_target(spec: str, root: Path = ROOT) -> str:
 
 
 def sync_doc_versions(version: str, root: Path = ROOT) -> list[str]:
-    """Keep version markers in README.md and .env.example aligned with bumped version."""
+    """Keep version markers in README.md, README_EN.md, and .env.example aligned with bumped version."""
     updated: list[str] = []
-    readme = root / "README.md"
-    if readme.is_file():
-        orig = readme.read_text(encoding="utf-8")
-        txt = README_BADGE_RE.sub(rf"\g<1>{version}\g<3>", orig, count=1)
-        txt = README_ALT_RE.sub(rf"\g<1>{version}\g<3>", txt, count=1)
-        txt = README_HEADING_RE.sub(rf"\g<1>{version}\g<3>", txt, count=1)
-        if txt != orig:
-            readme.write_text(txt, encoding="utf-8")
-            updated.append("README.md")
+    for rel, heading_re in (("README.md", README_HEADING_RE), ("README_EN.md", README_EN_HEADING_RE)):
+        readme = root / rel
+        if readme.is_file():
+            orig = readme.read_text(encoding="utf-8")
+            txt = README_BADGE_RE.sub(rf"\g<1>{version}\g<3>", orig, count=1)
+            txt = README_ALT_RE.sub(rf"\g<1>{version}\g<3>", txt, count=1)
+            txt = heading_re.sub(rf"\g<1>{version}\g<3>", txt, count=1)
+            if txt != orig:
+                readme.write_text(txt, encoding="utf-8")
+                updated.append(rel)
     env_ex = root / ".env.example"
     if env_ex.is_file():
         orig = env_ex.read_text(encoding="utf-8")
@@ -225,20 +232,21 @@ def sync_doc_versions(version: str, root: Path = ROOT) -> list[str]:
 
 def check_docs_sync(version: str, root: Path = ROOT) -> None:
     """Verify docs version markers stay synced and free of CJK or forbidden punctuation."""
-    readme = root / "README.md"
-    if readme.is_file():
-        txt = readme.read_text(encoding="utf-8")
-        for label, pat in (
-            ("README.md badge", README_BADGE_RE),
-            ("README.md badge alt", README_ALT_RE),
-            ("README.md feature heading", README_HEADING_RE),
-        ):
-            m = pat.search(txt)
-            if m and m.group(2) != version:
-                raise SystemExit(
-                    f"{label} version mismatch: found {m.group(2)}, expected {version} "
-                    "(run tools/release.py bump or sync README.md)"
-                )
+    for rel, heading_re in (("README.md", README_HEADING_RE), ("README_EN.md", README_EN_HEADING_RE)):
+        readme = root / rel
+        if readme.is_file():
+            txt = readme.read_text(encoding="utf-8")
+            for label, pat in (
+                (f"{rel} badge", README_BADGE_RE),
+                (f"{rel} badge alt", README_ALT_RE),
+                (f"{rel} feature heading", heading_re),
+            ):
+                m = pat.search(txt)
+                if m and m.group(2) != version:
+                    raise SystemExit(
+                        f"{label} version mismatch: found {m.group(2)}, expected {version} "
+                        f"(run tools/release.py bump or sync {rel})"
+                    )
     env_ex = root / ".env.example"
     if env_ex.is_file():
         m = ENV_HEADER_RE.search(env_ex.read_text(encoding="utf-8"))
@@ -283,6 +291,7 @@ def _readme_has_non_version_changes(diff_text: str) -> bool:
             README_BADGE_RE.search(content)
             or README_ALT_RE.search(content)
             or README_HEADING_RE.search(content)
+            or README_EN_HEADING_RE.search(content)
         ):
             continue
         if content.strip():

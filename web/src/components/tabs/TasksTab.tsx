@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
+  Eye,
   Layers,
   Play,
   RefreshCw,
@@ -17,6 +19,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
+import type { MediaPreviewItem } from "@/components/dialogs/MediaPreviewDialog"
 import { PaginationBar } from "@/components/PaginationBar"
 import { StatCard } from "@/components/StatCard"
 import { Badge } from "@/components/ui/badge"
@@ -24,6 +27,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
@@ -68,10 +72,13 @@ interface TasksTabProps {
   tasks: TaskItem[]
   accounts: Account[]
   isActive?: boolean
+  searchOverride?: string | null
+  onSearchOverrideConsumed?: () => void
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onRefresh: () => Promise<void> | void
+  onPreview?: (item: MediaPreviewItem) => void
   onConfirm: (cfg: ConfirmState) => void
 }
 
@@ -83,7 +90,19 @@ function normStatus(st?: string): string {
   return st || ""
 }
 
-export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRefresh, onConfirm }: TasksTabProps) {
+export function TasksTab({
+  tasks,
+  accounts,
+  isActive = true,
+  searchOverride,
+  onSearchOverrideConsumed,
+  lang,
+  api,
+  tr,
+  onRefresh,
+  onPreview,
+  onConfirm,
+}: TasksTabProps) {
   const [search, setSearch] = usePersistedState<string>(
     "muse2api_tasks_search",
     "",
@@ -122,6 +141,15 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
     (v): v is number => typeof v === "number" && [10, 20, 50].includes(v)
   )
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
+  const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (searchOverride) {
+      setSearch(searchOverride)
+      setPage(1)
+      onSearchOverrideConsumed?.()
+    }
+  }, [searchOverride, onSearchOverrideConsumed, setSearch])
 
   const stats = useMemo(() => {
     let done = 0, run = 0, queue = 0, fail = 0
@@ -169,17 +197,28 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
 
   const renderDuration = (task: TaskItem) => {
     if (task.total_elapsed == null && task.queue_elapsed == null) {
-      return task.elapsed != null ? `${task.elapsed}s` : ""
+      return task.elapsed != null ? <span className="font-mono text-[11px] tabular-nums">{`${task.elapsed}s`}</span> : ""
     }
     const total = task.total_elapsed ?? Math.max(0, nowSec - (task.created_at || 0))
     const queue = task.status === "queued" ? total : task.queue_elapsed || 0
     const gen = task.elapsed ?? (task.status === "processing" ? Math.max(0, total - queue) : 0)
+    const tip = [
+      `${tr("dur_queue")}: ${queue.toFixed(1)}s`,
+      `${tr("dur_gen")}: ${gen.toFixed(1)}s`,
+      `${tr("dur_total")}: ${total.toFixed(1)}s`,
+    ].join("\n")
     return (
-      <div className="space-y-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap">
-        <div>{`${tr("dur_queue")} ${queue.toFixed(1)}s`}</div>
-        <div>{`${tr("dur_gen")} ${gen.toFixed(1)}s`}</div>
-        <div className="text-muted-foreground">{`${tr("dur_total")} ${total.toFixed(1)}s`}</div>
-      </div>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="space-y-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap cursor-default">
+            <div>{`${total.toFixed(1)}s`}</div>
+            {queue >= 1 && (
+              <div className="text-[10px] text-muted-foreground">{`${tr("dur_queue")} ${queue.toFixed(1)}s`}</div>
+            )}
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>{tip}</TooltipContent>
+      </Tooltip>
     )
   }
 
@@ -302,9 +341,8 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{tr("col_task")}</TableHead>
-              <TableHead>{tr("col_type")}</TableHead>
               <TableHead>{tr("col_prompt")}</TableHead>
+              <TableHead>{tr("col_type")}</TableHead>
               <TableHead>{tr("col_status")}</TableHead>
               <TableHead>{tr("col_duration")}</TableHead>
               <TableHead>
@@ -324,13 +362,13 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
           <TableBody data-testid="tasks-tbody">
             {!tasks.length ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
                   {tr("empty_tasks")}
                 </TableCell>
               </TableRow>
             ) : !slice.length ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
                   {tr("empty_filtered")}
                 </TableCell>
               </TableRow>
@@ -356,17 +394,35 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
                           ? tr("status_queued")
                           : item.status
                 const accObj = accounts.find((a) => a.id === item.account)
-                const accLabel = accObj?.label
-                const accDisplay = accLabel ? `${accLabel} (${item.account})` : item.account || ""
+                const accDisplay = accObj?.label || item.account || ""
                 const errText = item.error ? translateServerMessage(item.error, lang) : ""
+                const isExpanded = expandedPrompts.has(item.id)
+                const promptText = item.prompt || item.id
+                const toggleExpand = () => {
+                  setExpandedPrompts((prev) => {
+                    const next = new Set(prev)
+                    if (next.has(item.id)) next.delete(item.id)
+                    else next.add(item.id)
+                    return next
+                  })
+                }
 
                 return (
-                  <TableRow key={item.id}>
-                    <TableCell className="font-mono">
-                      <div className="font-medium text-foreground">{item.id}</div>
-                      {item.account && (
-                        <div className="text-[10px] text-muted-foreground mt-0.5">
-                          {`${accDisplay}, #${item.attempt || 1}`}
+                  <TableRow key={item.id} data-task-id={item.id}>
+                    <TableCell className="max-w-[340px]">
+                      <button
+                        type="button"
+                        onClick={toggleExpand}
+                        className={`block w-full text-left text-foreground hover:text-primary transition-colors cursor-pointer ${
+                          isExpanded ? "whitespace-normal break-words" : "truncate"
+                        }`}
+                        title={`${promptText}\nID: ${item.id}`}
+                      >
+                        {promptText}
+                      </button>
+                      {accDisplay && (
+                        <div className="font-mono text-[10px] text-muted-foreground mt-0.5 truncate" title={`ID: ${item.id}`}>
+                          {item.attempt && item.attempt > 1 ? `${accDisplay}, #${item.attempt}` : accDisplay}
                         </div>
                       )}
                     </TableCell>
@@ -374,11 +430,6 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
                       <Badge variant={item.kind === "video" ? "info" : "purple"}>
                         {item.kind === "video" ? tr("kind_video") : tr("kind_image")}
                       </Badge>
-                    </TableCell>
-                    <TableCell className="max-w-[260px]">
-                      <div className="truncate" title={item.prompt || ""}>
-                        {item.prompt || ""}
-                      </div>
                     </TableCell>
                     <TableCell>
                       <Badge variant={variant}>{statusLabel}</Badge>
@@ -389,16 +440,39 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
                     </TableCell>
                     <TableCell className="max-w-[220px]">
                       {item.result?.url ? (
-                        <div className="flex items-center gap-2">
-                          <a
-                            href={item.result.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-blue-500 hover:underline whitespace-nowrap"
-                          >
-                            {tr("view_result")}
-                            <ExternalLink className="size-3" />
-                          </a>
+                        <div className="flex items-center gap-1.5">
+                          {onPreview ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() =>
+                                onPreview({
+                                  kind: item.kind === "video" ? "video" : "image",
+                                  title: item.prompt || item.id,
+                                  url: item.result!.url!,
+                                })
+                              }
+                            >
+                              <Eye className="size-3" />
+                              {tr("preview_title")}
+                            </Button>
+                          ) : (
+                            <a
+                              href={item.result.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-500 hover:underline whitespace-nowrap"
+                            >
+                              {tr("view_result")}
+                              <ExternalLink className="size-3" />
+                            </a>
+                          )}
+                          <Button type="button" variant="ghost" size="icon-xs" asChild title={tr("studio_btn_download")}>
+                            <a href={item.result.url} download>
+                              <Download className="size-3" />
+                            </a>
+                          </Button>
                           {item.result.bytes ? (
                             <span className="font-mono text-[11px] text-muted-foreground">
                               {fmtBytes(item.result.bytes)}
@@ -458,7 +532,10 @@ export function TasksTab({ tasks, accounts, isActive = true, lang, api, tr, onRe
           </TableBody>
         </Table>
 
-        <div className="border-t px-4 py-2.5">
+        <div className="border-t px-4 py-2.5 space-y-2">
+          {tasks.length >= 200 && (
+            <div className="text-[11px] text-muted-foreground">{tr("tasks_limit_note")}</div>
+          )}
           <PaginationBar
             total={filtered.length}
             allTotal={tasks.length}

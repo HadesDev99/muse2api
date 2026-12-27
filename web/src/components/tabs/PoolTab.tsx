@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Clock,
   Cookie,
   Copy,
   Gift,
   Globe,
-  Image as ImageIcon,
+  KeyRound,
+  ListChecks,
   LogIn,
   MoreHorizontal,
   PauseCircle,
@@ -17,6 +19,7 @@ import {
   RotateCcw,
   Search,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -33,6 +36,7 @@ import { PaginationBar } from "@/components/PaginationBar"
 import { StatCard } from "@/components/StatCard"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -49,7 +53,7 @@ import type { ApiFn } from "@/lib/api"
 import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
-import type { Account, Lang, PoolStats } from "@/lib/types"
+import type { Account, Lang, PoolStats, ProxyPoolEntry } from "@/lib/types"
 import { copyToClipboard, fmtCooldownLeft, fmtShortDateTime, fmtTime } from "@/lib/utils"
 
 function accountVideo7dSec(a: Account): number {
@@ -85,10 +89,26 @@ function formatAccountNoteReport(
   return lines.join("\n")
 }
 
+function isRoutineHealthyNote(raw: string | null | undefined): boolean {
+  const s = (raw || "").trim()
+  if (!s) return true
+  if (/(?:disabled|fail|error|warn|expired|blocked|missing|limit|quota|\u5931\u8d25|\u5f02\u5e38)/i.test(s)) {
+    return false
+  }
+  return (
+    /^Session valid\b/i.test(s) ||
+    /^Muse session verified\b/i.test(s) ||
+    /^Proxy egress and Muse session verified\b/i.test(s) ||
+    /^Video cooldown cleared$/i.test(s) ||
+    /^VM reset\b/i.test(s) ||
+    /^(?:\u4f1a\u8bdd\u6709\u6548|\u4f1a\u8bdd\u6b63\u5e38|Muse \u4f1a\u8bdd\u68c0\u67e5\u901a\u8fc7)/.test(s)
+  )
+}
+
 interface PoolTabProps {
   accounts: Account[]
+  proxies?: ProxyPoolEntry[]
   stats: PoolStats
-  mediaCount: number
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
@@ -98,8 +118,34 @@ interface PoolTabProps {
   onOpenAutoImport: () => void
   onOpenInvites: () => void
   onOpenAccountProxy: (account: Account) => void
+  onOpenProxies?: () => void
+  onViewAccountTasks?: (accountQuery: string) => void
   onConfirm: (cfg: ConfirmState) => void
   onPrompt: (cfg: TextPromptState) => void
+}
+
+function accountBlockLabel(
+  reason: string | null | undefined,
+  tr: (key: TextKey) => string
+): string {
+  switch (String(reason || "").trim()) {
+    case "checkpoint":
+      return tr("status_block_checkpoint")
+    case "banned":
+      return tr("status_block_banned")
+    case "age_verification":
+      return tr("status_block_age_verification")
+    case "vm_disabled":
+      return tr("status_block_vm_disabled")
+    case "waitlist":
+      return tr("status_block_waitlist")
+    case "reactivation":
+      return tr("status_block_reactivation")
+    case "session_expired":
+      return tr("status_block_session_expired")
+    default:
+      return tr("status_bad")
+  }
 }
 
 export function getProxyStatusMeta(
@@ -116,8 +162,8 @@ export function getProxyStatusMeta(
 
 export function PoolTab({
   accounts,
+  proxies = [],
   stats,
-  mediaCount,
   lang,
   api,
   tr,
@@ -127,6 +173,8 @@ export function PoolTab({
   onOpenAutoImport,
   onOpenInvites,
   onOpenAccountProxy,
+  onOpenProxies,
+  onViewAccountTasks,
   onConfirm,
   onPrompt,
 }: PoolTabProps) {
@@ -162,8 +210,11 @@ export function PoolTab({
   const [pageSize, setPageSize] = usePersistedState<number>(
     "muse2api_pool_page_size",
     50,
-    (v): v is number => typeof v === "number" && [20, 50, 100].includes(v)
+    (v): v is number => typeof v === "number" && [50, 100, 200].includes(v)
   )
+  const [capEditOpen, setCapEditOpen] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
   const [keepaliveBusy, setKeepaliveBusy] = useState(false)
   const [quotaBusyId, setQuotaBusyId] = useState<string | null>(null)
   const [openBrowserBusyId, setOpenBrowserBusyId] = useState<string | null>(null)
@@ -172,6 +223,19 @@ export function PoolTab({
   const hasFilter = Boolean(search.trim() || statusFilter !== "all" || sortBy !== "default")
   const nowSec = useMemo(() => Math.floor(Date.now() / 1000), [accounts])
 
+  const proxyByServer = useMemo(() => {
+    const map = new Map<string, ProxyPoolEntry>()
+    for (const p of proxies) {
+      if (p.server) map.set(p.server, p)
+    }
+    return map
+  }, [proxies])
+
+  const autoDisabledProxies = useMemo(
+    () => proxies.filter((p) => p.enabled === false && p.status?.auto_disabled === true),
+    [proxies]
+  )
+
   const videoCapacity = useMemo(() => {
     let eligible = 0
     let cooling = 0
@@ -179,6 +243,7 @@ export function PoolTab({
     let used24hSec = 0
     let recovering24hSec = 0
     let nearLimitCount = 0
+    let nextSlotAt: number | null = null
     for (const a of accounts) {
       used24hSec += accountVideo24hSec(a)
       if (!a.enabled || a.video_enabled === false) continue
@@ -200,16 +265,38 @@ export function PoolTab({
         } else if (coolingLeft <= 86400 && rec > 0) {
           recovering24hSec += Math.max(0, videoLimit7dSec - (usedSec - rec))
         }
+        const candTs = a.video_cooldown_until || a.video_cycle_reset_at || a.video_next_slot_at || (nowSec + coolingLeft)
+        if (candTs > nowSec && (nextSlotAt === null || candTs < nextSlotAt)) {
+          nextSlotAt = candTs
+        }
       } else {
         availableSec += Math.max(0, videoLimit7dSec - usedSec)
         if (rec > 0) {
           recovering24hSec += Math.min(rec, Math.max(0, videoLimit7dSec - (usedSec - rec)))
         }
+        if (usedSec >= videoLimit7dSec) {
+          const candTs = a.video_cycle_reset_at || a.video_next_slot_at || null
+          if (candTs && candTs > nowSec && (nextSlotAt === null || candTs < nextSlotAt)) {
+            nextSlotAt = candTs
+          }
+        }
       }
     }
+    const readyVideo = Math.max(0, eligible - cooling)
     const maxSec = eligible * videoLimit7dSec
     const pct = maxSec > 0 ? Math.round((availableSec / maxSec) * 100) : 0
-    return { eligible, cooling, availableSec, maxSec, used24hSec, recovering24hSec, nearLimitCount, pct }
+    return {
+      eligible,
+      readyVideo,
+      cooling,
+      availableSec,
+      maxSec,
+      used24hSec,
+      recovering24hSec,
+      nearLimitCount,
+      nextSlotAt,
+      pct,
+    }
   }, [accounts, videoLimit7dSec, videoWarn7dSec, nowSec])
 
   const activeVideoWarnSec = statusFilter === "near_video_limit" ? videoWarn7dSec : 0
@@ -229,7 +316,10 @@ export function PoolTab({
       if (statusFilter === "disabled" && a.enabled) return false
       if (statusFilter === "untested" && !(a.enabled && a.ok !== true && a.ok !== false)) return false
       if (q) {
-        const hay = `${a.label || ""} ${a.id || ""} ${a.proxy?.server || ""} ${a.note || ""} ${translateServerMessage(a.note, lang)}`.toLowerCase()
+        const blockTxt = a.ok === false && a.block_reason ? `${a.block_reason} ${accountBlockLabel(a.block_reason, tr)}` : ""
+        const matchedPx = a.proxy?.server ? proxyByServer.get(a.proxy.server) : undefined
+        const pxTxt = matchedPx ? `${matchedPx.name} ${matchedPx.status?.country || ""}` : ""
+        const hay = `${a.label || ""} ${a.id || ""} ${a.proxy?.server || ""} ${pxTxt} ${a.note || ""} ${blockTxt} ${translateServerMessage(a.note, lang)}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -250,17 +340,98 @@ export function PoolTab({
       )
     }
     return list
-  }, [accounts, search, statusFilter, sortBy, activeVideoWarnSec, lang])
+  }, [accounts, search, statusFilter, sortBy, activeVideoWarnSec, lang, proxyByServer, tr])
 
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, pages)
   const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
 
+  const validSelected = useMemo(() => {
+    const existing = new Set(accounts.map((a) => a.id))
+    const out = new Set<string>()
+    for (const id of selectedIds) {
+      if (existing.has(id)) out.add(id)
+    }
+    return out
+  }, [accounts, selectedIds])
+
+  const allSliceSelected = slice.length > 0 && slice.every((a) => validSelected.has(a.id))
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleSelectSlice = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (allSliceSelected) slice.forEach((a) => next.delete(a.id))
+      else slice.forEach((a) => next.add(a.id))
+      return next
+    })
+  }
+
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => validSelected.has(a.id)),
+    [accounts, validSelected]
+  )
+  const selectedHasCooldown = selectedAccounts.some((a) => (a.video_cooldown_left || 0) > 0)
+  const selectedReloginIds = selectedAccounts.filter((a) => a.has_credentials).map((a) => a.id)
+
+  const handleAutoRelogin = async (ids: string[]) => {
+    if (!ids.length) return
+    try {
+      await api("/admin/accounts/auto-relogin", {
+        method: "POST",
+        body: { account_ids: ids },
+      })
+      toast.success(tr("toast_auto_relogin_started", { n: ids.length }))
+      onOpenAutoImport()
+    } catch (err) {
+      toast.error(err instanceof Error ? translateServerMessage(err.message, lang) : "Error")
+    }
+  }
+
+  const runBulkAction = async (
+    ids: string[],
+    worker: (id: string) => Promise<unknown>,
+    clearSelection = false
+  ) => {
+    if (!ids.length || bulkBusy) return
+    setBulkBusy(true)
+    let ok = 0
+    try {
+      for (const id of ids) {
+        try {
+          await worker(id)
+          ok += 1
+        } catch {
+          // Continue remaining selected accounts
+        }
+      }
+      if (clearSelection) setSelectedIds(new Set())
+      toast.success(tr("bulk_done", { ok, total: ids.length }))
+      await onRefresh()
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
   const expiringAccounts = useMemo(
-    () => accounts.filter((a) => a.enabled && a.expires_at && a.expires_at - nowSec < 12 * 3600),
+    () =>
+      accounts.filter(
+        (a) =>
+          a.enabled &&
+          a.sess_expires_at &&
+          a.sess_expires_at - nowSec < 3 * 86400
+      ),
     [accounts, nowSec]
   )
-  const expiredCount = expiringAccounts.filter((a) => (a.expires_at || 0) <= nowSec).length
+  const expiredCount = expiringAccounts.filter((a) => (a.sess_expires_at || 0) <= nowSec).length
   const expiringNames =
     expiringAccounts
       .slice(0, 4)
@@ -444,44 +615,61 @@ export function PoolTab({
   }
 
   const renderExpiry = (a: Account) => {
-    const ts = a.expires_at
-    if (!ts) {
-      return <Badge variant="secondary">{tr("expiry_unknown")}</Badge>
+    const sessTs = a.sess_expires_at
+    const vmlTs = a.vml_expires_at || a.expires_at
+
+    const tipLines: string[] = []
+    if (sessTs) tipLines.push(`hatch_sess: ${fmtTime(sessTs)}`)
+    if (a.onetap_expires_at) tipLines.push(`One-Tap: ${fmtTime(a.onetap_expires_at)}`)
+    else if (a.one_tap_ready) tipLines.push("One-Tap: OK")
+    if (a.has_credentials) tipLines.push(tr("creds_saved_tip"))
+    if (vmlTs) tipLines.push(`VM: ${fmtTime(vmlTs)}`)
+
+    if (!sessTs) {
+      return (
+        <div className="space-y-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge variant="secondary" className="cursor-default gap-1" data-testid="expiry-badge">
+                <span>{tr("expiry_unknown")}</span>
+                {a.has_credentials && <KeyRound className="size-3 opacity-80" />}
+              </Badge>
+            </TooltipTrigger>
+            {tipLines.length > 0 && <TooltipContent>{tipLines.join("\n")}</TooltipContent>}
+          </Tooltip>
+          {a.one_tap_ready && (
+            <div className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+              {tr("expiry_onetap")}
+            </div>
+          )}
+        </div>
+      )
     }
-    const left = ts - nowSec
+
+    const left = sessTs - nowSec
     const days = left / 86400
-    const badgeVariant =
-      left <= 0 ? "destructive" : days < 1 ? "destructive" : days < 1.5 && !a.one_tap_ready ? "warning" : "success"
+    const badgeVariant = left <= 0 ? "destructive" : days < 3 ? "warning" : "success"
     const label =
       left <= 0
         ? tr("expiry_expired")
         : days >= 1
-          ? tr("expiry_days_left", { n: days >= 10 ? Math.round(days) : days.toFixed(1) })
+          ? tr("expiry_days_left", { n: Math.round(days) })
           : tr("expiry_hours_left", { n: Math.max(1, Math.floor(left / 3600)) })
-
-    const tipLines = [`VM: ${fmtTime(ts)}`]
-    if (a.sess_expires_at) tipLines.push(`hatch_sess: ${fmtTime(a.sess_expires_at)}`)
-    if (a.onetap_expires_at) tipLines.push(`One-Tap: ${fmtTime(a.onetap_expires_at)}`)
-    else if (a.one_tap_ready) tipLines.push("One-Tap: OK")
-
-    const sessDays = a.sess_expires_at ? Math.max(0, Math.round((a.sess_expires_at - nowSec) / 86400)) : null
 
     return (
       <div className="space-y-1">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant={badgeVariant} className="cursor-default">
-              {label}
+            <Badge variant={badgeVariant} className="cursor-default gap-1" data-testid="expiry-badge">
+              <span>{label}</span>
+              {a.has_credentials && <KeyRound className="size-3 opacity-80" />}
             </Badge>
           </TooltipTrigger>
           <TooltipContent>{tipLines.join("\n")}</TooltipContent>
         </Tooltip>
-        {sessDays !== null && (
-          <div className="flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
-            <span>{tr("expiry_session", { n: sessDays })}</span>
-            {a.one_tap_ready && (
-              <span className="text-emerald-600 dark:text-emerald-400">{tr("expiry_onetap")}</span>
-            )}
+        {a.one_tap_ready && (
+          <div className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+            {tr("expiry_onetap")}
           </div>
         )}
       </div>
@@ -577,7 +765,10 @@ export function PoolTab({
   return (
     <div className="space-y-4">
       {expiringAccounts.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+        <div
+          data-testid="pool-expiry-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
           <div className="flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0" />
             <span>
@@ -586,18 +777,61 @@ export function PoolTab({
                 : tr("exp_warn_soon", { names: expiringNames })}
             </span>
           </div>
-          <Button type="button" variant="outline" size="xs" onClick={() => onOpenGuidedLogin()}>
-            {tr("btn_relogin")}
-          </Button>
+          <div className="flex items-center gap-1.5">
+            {expiringAccounts.some((a) => a.has_credentials) && (
+              <Button
+                type="button"
+                size="xs"
+                onClick={() =>
+                  void handleAutoRelogin(
+                    expiringAccounts.filter((a) => a.has_credentials).map((a) => a.id)
+                  )
+                }
+              >
+                <Sparkles className="size-3" />
+                {tr("btn_auto_relogin")}
+              </Button>
+            )}
+            <Button type="button" variant="outline" size="xs" onClick={() => onOpenGuidedLogin()}>
+              {tr("btn_relogin")}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {autoDisabledProxies.length > 0 && (
+        <div
+          data-testid="pool-proxy-quarantine-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <div className="flex items-center gap-2">
+            <Shield className="size-4 shrink-0" />
+            <span>
+              {tr("proxy_quarantine_warn", {
+                n: autoDisabledProxies.length,
+                names:
+                  autoDisabledProxies
+                    .slice(0, 4)
+                    .map((p) => p.name)
+                    .join(", ") +
+                  (autoDisabledProxies.length > 4 ? ` (+${autoDisabledProxies.length - 4})` : ""),
+              })}
+            </span>
+          </div>
+          {onOpenProxies && (
+            <Button type="button" variant="outline" size="xs" onClick={onOpenProxies}>
+              {tr("btn_view_proxies")}
+            </Button>
+          )}
         </div>
       )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard label={tr("stat_total")} value={stats.total ?? accounts.length} icon={Users} tone="info" />
         <StatCard label={tr("stat_ok")} value={stats.healthy ?? 0} icon={CheckCircle2} tone="success" />
+        <StatCard label={tr("stat_cooling")} value={videoCapacity.cooling} icon={Clock} tone="purple" />
         <StatCard label={tr("stat_bad")} value={stats.error ?? 0} icon={XCircle} tone="danger" />
         <StatCard label={tr("stat_disabled")} value={stats.disabled ?? 0} icon={PauseCircle} tone="warning" />
-        <StatCard label={tr("stat_media")} value={mediaCount} icon={ImageIcon} tone="purple" />
       </div>
 
       <div
@@ -634,8 +868,12 @@ export function PoolTab({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
               {videoCapacity.cooling > 0
-                ? tr("pool_cap_accounts_cool", { n: videoCapacity.eligible, c: videoCapacity.cooling })
-                : tr("pool_cap_accounts", { n: videoCapacity.eligible })}
+                ? tr("pool_cap_accounts_cool", {
+                    ready: videoCapacity.readyVideo,
+                    n: videoCapacity.eligible,
+                    c: videoCapacity.cooling,
+                  })
+                : tr("pool_cap_accounts", { n: videoCapacity.readyVideo })}
             </span>
 
             {videoCapacity.used24hSec > 0 && (
@@ -663,40 +901,65 @@ export function PoolTab({
               </Tooltip>
             )}
 
-            <div className="flex items-center gap-1 rounded-md border bg-background px-2 h-7 text-xs">
-              <span className="text-muted-foreground whitespace-nowrap text-[11px]">
-                {tr("pool_video_limit_label")}
-              </span>
-              <Input
-                type="number"
-                min={10}
-                max={3600}
-                value={videoLimitInput}
-                onChange={(e) => {
-                  const raw = e.target.value
-                  setVideoLimitInput(raw)
-                  const n = Number(raw)
-                  if (Number.isInteger(n) && n >= 10 && n <= 3600) {
+            {videoCapacity.nextSlotAt && (videoCapacity.cooling > 0 || videoCapacity.nearLimitCount > 0) && (
+              <Badge
+                variant="outline"
+                data-testid="pool-next-slot"
+                className="font-mono text-[10px] tabular-nums font-normal text-muted-foreground"
+                title={fmtTime(videoCapacity.nextSlotAt)}
+              >
+                {tr("pool_next_slot", { t: fmtCooldownLeft(videoCapacity.nextSlotAt - nowSec) })}
+              </Badge>
+            )}
+
+            {capEditOpen ? (
+              <div className="flex items-center gap-1 rounded-md border bg-background px-2 h-7 text-xs">
+                <span className="text-muted-foreground whitespace-nowrap text-[11px]">
+                  {tr("pool_video_limit_label")}
+                </span>
+                <Input
+                  type="number"
+                  min={10}
+                  max={3600}
+                  value={videoLimitInput}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setVideoLimitInput(raw)
+                    const n = Number(raw)
+                    if (Number.isInteger(n) && n >= 10 && n <= 3600) {
+                      setVideoLimit7dSec(n)
+                      setPage(1)
+                    }
+                  }}
+                  onBlur={() => {
+                    const raw = videoLimitInput.trim()
+                    const parsed = Number(raw)
+                    const n =
+                      raw !== "" && Number.isFinite(parsed)
+                        ? Math.max(10, Math.min(3600, Math.round(parsed)))
+                        : 120
                     setVideoLimit7dSec(n)
-                    setPage(1)
-                  }
-                }}
-                onBlur={() => {
-                  const raw = videoLimitInput.trim()
-                  const parsed = Number(raw)
-                  const n =
-                    raw !== "" && Number.isFinite(parsed)
-                      ? Math.max(10, Math.min(3600, Math.round(parsed)))
-                      : 120
-                  setVideoLimit7dSec(n)
-                  setVideoLimitInput(String(n))
-                }}
-                aria-label={tr("pool_video_limit_label")}
-                data-testid="pool-video-limit-input"
-                className="h-5 w-14 border-0 bg-transparent px-1 text-center font-mono text-xs tabular-nums shadow-none focus-visible:ring-0"
-              />
-              <span className="font-mono text-[11px] text-muted-foreground">s</span>
-            </div>
+                    setVideoLimitInput(String(n))
+                  }}
+                  aria-label={tr("pool_video_limit_label")}
+                  data-testid="pool-video-limit-input"
+                  className="h-5 w-14 border-0 bg-transparent px-1 text-center font-mono text-xs tabular-nums shadow-none focus-visible:ring-0"
+                />
+                <span className="font-mono text-[11px] text-muted-foreground">s</span>
+              </div>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="pool-cap-adjust-btn"
+                onClick={() => setCapEditOpen(true)}
+                className="h-7 gap-1 text-[11px] text-muted-foreground"
+              >
+                <SlidersHorizontal className="size-3" />
+                <span>{`${tr("pool_cap_adjust")} (${videoLimit7dSec}s)`}</span>
+              </Button>
+            )}
           </div>
         </div>
 
@@ -845,15 +1108,144 @@ export function PoolTab({
           )}
         </div>
 
+        {validSelected.size > 0 && (
+          <div
+            data-testid="pool-bulk-bar"
+            className="flex flex-wrap items-center justify-between gap-2 border-b bg-accent/50 px-4 py-2 text-xs"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <span>{tr("bulk_selected", { n: validSelected.size })}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={bulkBusy}
+                onClick={() =>
+                  void runBulkAction(Array.from(validSelected), (id) =>
+                    api(`/admin/accounts/${encodeURIComponent(id)}`, {
+                      method: "PATCH",
+                      body: { enabled: true },
+                    })
+                  )
+                }
+              >
+                {tr("bulk_enable")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={bulkBusy}
+                onClick={() =>
+                  void runBulkAction(Array.from(validSelected), (id) =>
+                    api(`/admin/accounts/${encodeURIComponent(id)}`, {
+                      method: "PATCH",
+                      body: { enabled: false },
+                    })
+                  )
+                }
+              >
+                {tr("bulk_disable")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={bulkBusy}
+                onClick={() =>
+                  void runBulkAction(Array.from(validSelected), (id) =>
+                    api(`/admin/accounts/${encodeURIComponent(id)}/quota`, { method: "POST" })
+                  )
+                }
+              >
+                <BarChart3 className="size-3" />
+                {tr("bulk_quota")}
+              </Button>
+              {selectedReloginIds.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={bulkBusy}
+                  onClick={() => void handleAutoRelogin(selectedReloginIds)}
+                >
+                  <Sparkles className="size-3" />
+                  {tr("btn_auto_relogin")}
+                </Button>
+              )}
+              {selectedHasCooldown && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={bulkBusy}
+                  onClick={() =>
+                    void runBulkAction(
+                      selectedAccounts.filter((a) => (a.video_cooldown_left || 0) > 0).map((a) => a.id),
+                      (id) => api(`/admin/accounts/${encodeURIComponent(id)}/clear-cooldown`, { method: "POST" })
+                    )
+                  }
+                >
+                  <RotateCcw className="size-3" />
+                  {tr("bulk_clear_cooldown")}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="destructive"
+                size="xs"
+                disabled={bulkBusy}
+                onClick={() => {
+                  const ids = Array.from(validSelected)
+                  onConfirm({
+                    title: tr("confirm_title"),
+                    message: tr("confirm_bulk_delete", { n: ids.length }),
+                    confirmLabel: tr("btn_delete"),
+                    cancelLabel: tr("btn_cancel"),
+                    destructive: true,
+                    onConfirm: () =>
+                      runBulkAction(
+                        ids,
+                        (id) => api(`/admin/accounts/${encodeURIComponent(id)}`, { method: "DELETE" }),
+                        true
+                      ),
+                  })
+                }}
+              >
+                <Trash2 className="size-3" />
+                {tr("btn_delete")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={bulkBusy}
+                onClick={() => setSelectedIds(new Set())}
+              >
+                {tr("btn_deselect_all")}
+              </Button>
+            </div>
+          </div>
+        )}
+
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead className="w-9 pr-0">
+                <Checkbox
+                  checked={allSliceSelected}
+                  onCheckedChange={toggleSelectSlice}
+                  aria-label={tr("btn_select_all")}
+                  data-testid="pool-select-all"
+                />
+              </TableHead>
               <TableHead>{tr("col_account")}</TableHead>
               <TableHead>{tr("col_status")}</TableHead>
               <TableHead>{tr("col_expiry")}</TableHead>
               <TableHead>{tr("col_quota")}</TableHead>
               <TableHead>{tr("col_enabled")}</TableHead>
-              <TableHead>{tr("col_cookie")}</TableHead>
               <TableHead>{tr("col_note")}</TableHead>
               <TableHead className="text-right">{tr("col_actions")}</TableHead>
             </TableRow>
@@ -874,15 +1266,50 @@ export function PoolTab({
             ) : (
               slice.map((a) => {
                 const pxMeta = getProxyStatusMeta(a, tr)
+                const matchedProxy = a.proxy?.server ? proxyByServer.get(a.proxy.server) : undefined
+                const proxyDisplay = matchedProxy
+                  ? `${matchedProxy.name}${matchedProxy.status?.country ? ` (${matchedProxy.status.country})` : ""}`
+                  : a.proxy?.server || tr("proxy_default")
+                const proxyTip = matchedProxy
+                  ? [
+                      matchedProxy.server,
+                      matchedProxy.status?.exit_ip ? `IP: ${matchedProxy.status.exit_ip}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n")
+                  : a.proxy?.server || tr("proxy_default")
                 const noteText = translateServerMessage(a.note, lang)
+                const showNote = Boolean(noteText) && !isRoutineHealthyNote(a.note)
+                const labelTip = [
+                  `ID: ${a.id}`,
+                  typeof a.use_count === "number" ? tr("acc_uses_tip", { n: a.use_count }) : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n")
+                const lastUsedTip = [
+                  a.last_used ? fmtTime(a.last_used) : "",
+                  typeof a.use_count === "number" ? tr("acc_uses_tip", { n: a.use_count }) : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n")
+
                 return (
                   <TableRow key={a.id} data-account-id={a.id}>
+                    <TableCell className="w-9 pr-0">
+                      <Checkbox
+                        checked={validSelected.has(a.id)}
+                        onCheckedChange={() => toggleSelectOne(a.id)}
+                        aria-label={a.label}
+                      />
+                    </TableCell>
+
                     <TableCell className="min-w-[165px]">
-                      <div className="font-medium text-foreground leading-tight">{a.label}</div>
-                      <div className="font-mono text-[11px] text-muted-foreground mt-0.5">{a.id}</div>
+                      <div className="font-medium text-foreground leading-tight" title={labelTip}>
+                        {a.label}
+                      </div>
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <span className="font-mono truncate max-w-[155px]" title={a.proxy?.server || tr("proxy_default")}>
-                          {a.proxy?.server || tr("proxy_default")}
+                        <span className="font-mono truncate max-w-[170px]" title={proxyTip}>
+                          {proxyDisplay}
                         </span>
                         {pxMeta && (
                           <span
@@ -908,7 +1335,9 @@ export function PoolTab({
                         ) : a.ok === true ? (
                           <Badge variant="success">{tr("status_ok")}</Badge>
                         ) : a.ok === false ? (
-                          <Badge variant="destructive">{tr("status_bad")}</Badge>
+                          <Badge variant="destructive" data-block-reason={a.block_reason || undefined}>
+                            {accountBlockLabel(a.block_reason, tr)}
+                          </Badge>
                         ) : (
                           <Badge variant="warning">{tr("status_untested")}</Badge>
                         )}
@@ -931,34 +1360,6 @@ export function PoolTab({
                           </Tooltip>
                         )}
 
-                        {a.enabled &&
-                          a.video_enabled !== false &&
-                          (a.video_cooldown_left || 0) <= 0 &&
-                          accountVideo7dSec(a) >= videoWarn7dSec && (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Badge
-                                  variant={accountVideo7dSec(a) >= videoLimit7dSec ? "destructive" : "warning"}
-                                  className="cursor-default"
-                                  data-testid="badge-video-near-limit"
-                                >
-                                  {tr("status_video_near_limit", {
-                                    s: accountVideo7dSec(a),
-                                    limit: videoLimit7dSec,
-                                  })}
-                                </Badge>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                {tr("status_video_near_limit_tip", {
-                                  s: accountVideo7dSec(a),
-                                  limit: videoLimit7dSec,
-                                  w: a.video_7d_count ?? 0,
-                                  rem: Math.max(0, videoLimit7dSec - accountVideo7dSec(a)),
-                                })}
-                              </TooltipContent>
-                            </Tooltip>
-                          )}
-
                         {a.enabled && a.video_enabled === false && (
                           <Badge variant="secondary" className="cursor-default">
                             {tr("status_video_off")}
@@ -968,6 +1369,12 @@ export function PoolTab({
                         {a.essential_ok === false && (
                           <Badge variant="destructive">{tr("status_missing_core")}</Badge>
                         )}
+                      </div>
+                      <div
+                        className="text-[10px] text-muted-foreground mt-1 whitespace-nowrap"
+                        title={lastUsedTip}
+                      >
+                        {fmtAgo(a.last_used, lang)}
                       </div>
                     </TableCell>
 
@@ -983,22 +1390,12 @@ export function PoolTab({
                       />
                     </TableCell>
 
-                    <TableCell>
-                      <div className="font-mono tabular-nums">{a.cookie_count}</div>
-                      <div
-                        className="text-[10px] text-muted-foreground mt-0.5 whitespace-nowrap"
-                        title={a.last_used ? fmtTime(a.last_used) : ""}
-                      >
-                        {fmtAgo(a.last_used, lang)}
-                      </div>
-                    </TableCell>
-
                     <TableCell
                       data-col="note"
                       className="max-w-[240px] whitespace-normal break-words text-[11px] text-muted-foreground"
                       title={noteText}
                     >
-                      {noteText ? (
+                      {showNote ? (
                         <div className="flex items-start gap-1">
                           <span className="line-clamp-3 flex-1 min-w-0">{noteText}</span>
                           <Button
@@ -1040,27 +1437,6 @@ export function PoolTab({
                           type="button"
                           variant="ghost"
                           size="xs"
-                          onClick={() => void handleKeepaliveOne(a)}
-                          title={tr("btn_keepalive")}
-                        >
-                          <Zap className="size-3" />
-                          <span className="hidden 2xl:inline">{tr("btn_keepalive")}</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          disabled={quotaBusyId === a.id}
-                          onClick={() => void handleQuota(a)}
-                          title={tr("btn_quota")}
-                        >
-                          <BarChart3 className="size-3" />
-                          <span className="hidden 2xl:inline">{tr("btn_quota")}</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
                           disabled={openBrowserBusyId === a.id}
                           onClick={() => void handleOpenBrowser(a)}
                           title={tr("btn_open_browser")}
@@ -1083,6 +1459,23 @@ export function PoolTab({
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
+                            <DropdownMenuItem onSelect={() => void handleKeepaliveOne(a)}>
+                              <Zap />
+                              <span>{tr("btn_keepalive")}</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={quotaBusyId === a.id}
+                              onSelect={() => void handleQuota(a)}
+                            >
+                              <BarChart3 />
+                              <span>{tr("btn_quota")}</span>
+                            </DropdownMenuItem>
+                            {onViewAccountTasks && (
+                              <DropdownMenuItem onSelect={() => onViewAccountTasks(a.id)}>
+                                <ListChecks />
+                                <span>{tr("btn_view_tasks")}</span>
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem onSelect={() => onOpenAccountProxy(a)}>
                               <Shield />
                               <span>{tr("btn_proxy")}</span>
@@ -1108,6 +1501,39 @@ export function PoolTab({
                             >
                               <Pencil />
                               <span>{tr("btn_rename")}</span>
+                            </DropdownMenuItem>
+                            {a.has_credentials && (
+                              <DropdownMenuItem onSelect={() => void handleAutoRelogin([a.id])}>
+                                <Sparkles />
+                                <span>{tr("btn_auto_relogin")}</span>
+                              </DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                onPrompt({
+                                  title: tr("dlg_creds_title"),
+                                  label: tr("label_creds_line"),
+                                  initialValue: a.cred_email ? `${a.cred_email}|` : "",
+                                  placeholder: "email|pass|2fa",
+                                  allowEmpty: true,
+                                  submitLabel: tr("btn_save"),
+                                  cancelLabel: tr("btn_cancel"),
+                                  onSubmit: async (line) => {
+                                    const r = await api<{ cleared?: boolean }>(
+                                      `/admin/accounts/${encodeURIComponent(a.id)}/credentials`,
+                                      {
+                                        method: "POST",
+                                        body: { line },
+                                      }
+                                    )
+                                    toast.success(r.cleared ? tr("toast_creds_cleared") : tr("toast_creds_saved"))
+                                    await onRefresh()
+                                  },
+                                })
+                              }
+                            >
+                              <KeyRound />
+                              <span>{tr("btn_save_creds")}</span>
                             </DropdownMenuItem>
                             <DropdownMenuItem
                               onSelect={() =>

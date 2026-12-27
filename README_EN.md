@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.3-brightgreen" alt="Version 2.1.3" />
+  <img src="https://img.shields.io/badge/Version-2.2.0-brightgreen" alt="Version 2.2.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -16,20 +16,22 @@
 
 Turn all multimodal capabilities of **[muse.ai](https://muse.ai/)** (AI chat with reasoning streams, Muse Image 2 generation/editing, Muse Video 2 generation with synced native audio) into an **API Gateway compatible with OpenAI, Anthropic, Gemini, and MCP**.
 
-Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects directly to Muse servers over the encrypted `Noise_XX_25519_AESGCM_SHA256` protocol (no Chromium on the hot path), paired with **persistent SQLite + `O(1)/O(log N)` indexed scheduler**, a **single-process WireGuard (`wiremux` Rust) / HTTP / SOCKS5 proxy pool**, and a **built-in Cloudflare Tunnel**. Container RAM drops by roughly **88%**, supporting **1000+ concurrent requests** and smoothly managing tens of thousands of accounts.
+Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects directly to Muse servers over the encrypted `Noise_XX_25519_AESGCM_SHA256` protocol (no Chromium on the hot path), paired with **persistent coalesced-batch SQLite + `O(1)/O(log N)` indexed scheduler**, a **single-process WireGuard (`wiremux v2.0.2` Rust) / HTTP / SOCKS5 proxy pool**, and a **built-in Cloudflare Tunnel**. Container RAM drops by roughly **88%**, scaling up to **10,000 concurrent async tasks** without holding Python threads and smoothly managing tens of thousands of accounts.
 
 > **100% clean Vietnamese & English UI** (Vietnamese by default, switchable directly in Web Admin or the macOS / Windows desktop app), independently developed from the foundation of [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
 
 ---
 
-## Key Features (v2.1.3)
+## Key Features (v2.2.0)
 
-- **Rust Tokio Noise Worker & Chromium-Free Hot Path**: SSE chat, image generation/editing, and video generation run directly over a warm Noise WebSocket pool with automatic restart on failure and asset uploads up to 150 MiB. Chromium is used only for guided login, bulk auto-import, or fallback.
+- **10,000-Concurrency Async Architecture & 64-Shard Rust Noise Worker (`v2.2.0`)**: Image generation, video generation, and all 4 SSE chat endpoints stream directly through a non-blocking HTTP keep-alive bridge on `uvloop` (zero Python threads held while waiting), backed by a 64-shard `NoisePool` (16,384 warm connections), disk-spooled reference media (`ref_spool`) to keep RAM flat, coalesced background SQLite batching, and `O(1)` account pool waiters supporting live `max_concurrency` tuning from `1 to 10000`.
+- **Account Block Detection, Auto Re-Login & Pool Bulk Actions (`v2.2.0`)**: Detects `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist`, and `reactivation` states during guided login, auto-import, and live execution; stores credentials locally for automatic re-login on session expiry (including automatic 6-digit OTP polling for `tempmail.plus` and OTP URLs); adds multi-select bulk actions in the Pool tab (enable, disable, refresh quota, clear cooldown, auto re-login, and delete).
+- **Hardened `wiremux v2.0.2` Proxy Engine & Transport Failover (`v2.2.0`)**: Upgrades the bundled `wiremux` sidecar to `v2.0.2` (guards TCP socket handles against ABA reuse, fixes `SocketSet` leaks under churn, raises TCP buffers to 256 KiB and 1,024 sockets per tunnel, adds 30-minute stale DNS fallback, and proactively re-handshakes WireGuard on timer errors); separates proxy/network faults from account errors for clean proxy and account failover.
 - **Weekly Per-Second Video Quota & Capacity (`v2.1.0`)**: Reads real duration directly from MP4/WebM headers (without loading the full file into RAM) and tracks each account's Meta `weekly_reset_at` (auto-advancing if shut down past the reset date and detecting mid-week early resets from the server). The scheduler prefers the account with the fewest seconds used; the Pool tab displays a **7-day video capacity** card showing available seconds vs total capacity, seconds recovering in the next 24 hours, near-cap warnings, and an editable default `120s/acc` cap.
 - **Parallel Studio & Multimodal Media**: Supports `muse-image-2.0` (2K) and `muse-video-2.0` (single clips from **4 to 30 seconds**, 720p, 24fps, native audio, all 6 aspect ratios, `@Image1` / `@Video1` / `@Audio1` tags, `edit` / `extend` modes). Studio supports `1 to 20` parallel threads, batched multi-line prompts, and separate budgets for queue wait time vs execution time so long-queued jobs are not cut off early.
 - **Full AI Coding Agent, SDK & MCP Compatibility**: Supports `/v1/chat/completions`, `/v1/responses` (+ `/compact` + `function_call`), `/v1/messages` (+ `/count_tokens`), native Gemini `/v1beta/models` (`:generateContent`, `:streamGenerateContent`), and MCP Server `POST /mcp` / Stdio (`ask_muse`, `muse_generate_image`, `muse_edit_image`, `muse_generate_video`, `muse_quota`). Includes session-nonce-protected Tool Calling, schema-validated JSON output (`json_schema`), separated reasoning streams (`reasoning_content` / `thinking`), multi-turn session cache (`ThreadCache`), RTK tool-output compression, and 1-click setup for 6 AI CLIs in the Docs tab. See the real-world **13 Agents & 5 SDKs 100% PASS** report in [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md).
 - **4-Layer Quality Proxy Pool & Built-in Cloudflare Tunnel**: Supports multiplexed WireGuard `.conf` tunnels inside a single Rust process via **[wiremux](https://github.com/HadesDev99/wiremux)** (~1 MB binary, ~4 to 6 MB RAM for dozens to hundreds of tunnels, in-tunnel DNS lookup, zero-drop hot-reload, both HTTP and SOCKS5) plus external HTTP/SOCKS5 proxies, 4-layer IP quality checks with auto-quarantine and failover to clean proxies, and configurable `1 to 1000` accounts per proxy. Includes 1-click Quick Tunnel and Custom Domain OAuth (API-only by default, blocking remote access to the admin panel).
-- **Durable Storage & Zero-Restart Hot Settings**: Defaults to SQLite `DELETE` journal mode (`synchronous=FULL`) to prevent corruption on Docker VirtioFS, paired with an atomic `muse2api.accounts.backup.json` self-healing mirror. VM reset and quota reads run over pure HTTP. All operational settings (including `max_concurrency` `1 to 1000`, `queue_timeout`, Tool Calling, MCP, and RTK) update live and persist in `data/runtime-settings.json`.
+- **Durable Storage & Zero-Restart Hot Settings**: Defaults to SQLite `DELETE` journal mode (`synchronous=FULL`) to prevent corruption on Docker VirtioFS, paired with an atomic `muse2api.accounts.backup.json` self-healing mirror. VM reset and quota reads run over pure HTTP. All operational settings (including `max_concurrency` `1 to 10000`, `queue_timeout`, Tool Calling, MCP, and RTK) update live and persist in `data/runtime-settings.json`.
 - **Hardened Security by Default**: Constant-time API key comparison (`hmac.compare_digest`), `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` on `/v1/media/*`, local file reads and SSRF blocked by default, `chmod 600` on `.env`, and Docker binds to `127.0.0.1` by default.
 
 ---
@@ -278,7 +280,7 @@ Most operational parameters below can also be updated live and persisted inside 
 | `MUSE2API_PUBLIC_BASE` | Empty | External public URL (for example `https://api.yourdomain.com`) |
 | `MUSE2API_TRANSPORT` | `auto` | Transport channel: `auto` (Noise first, Chromium fallback), `noise`, or `browser` |
 | `MUSE2API_RUST_WORKER` / `..._PORT` | `1` / `18619` | Toggle and local loopback port for the Rust Tokio Noise Worker |
-| `MUSE2API_CONCURRENCY` | `8` (`1000` Docker) | Max concurrent tasks (hot-editable `1 to 1000` in Settings) |
+| `MUSE2API_CONCURRENCY` | `8` (`10000` Docker) | Max concurrent tasks (hot-editable `1 to 10000` in Settings) |
 | `MUSE2API_IMAGE_TIMEOUT` / `VIDEO` / `CHAT` | `240` / `600` / `300` | Per-task timeout in seconds |
 | `MUSE2API_DB_PATH` | `data/muse2api.db` | Path to SQLite database file |
 | `MUSE2API_MAX_TASKS` | `500` (`2000` Docker) | Max task records kept in history |
@@ -339,7 +341,7 @@ All persistent state lives in `.env` and `data/` (including `muse2api.db`, the a
 Run the full offline test suite before committing or opening a PR (no real accounts or external network needed):
 
 ```bash
-# Full check pipeline (version sync, admin.html, localization, API errors, Studio polling, Rust worker, 25 Python suites)
+# Full check pipeline (version sync, admin.html, localization, API errors, Studio polling, Rust worker, 29 Python suites)
 python3 tools/release.py check --skip-layout --use-current-python
 
 # Include real Chromium layout tests (5 viewport sizes, VI/EN)

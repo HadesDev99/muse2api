@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
 import { formatProxyErrorReport } from "@/lib/diagnostics"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
@@ -47,7 +48,6 @@ export function ProxiesTab({
   proxies,
   stats,
   wireproxyAvailable,
-  portRange,
   maxAccountsPerProxy,
   lang,
   api,
@@ -205,12 +205,11 @@ export function ProxiesTab({
       <div className="rounded-xl border bg-card shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={wireproxyAvailable ? "success" : "destructive"} className="font-normal">
-              {wireproxyAvailable ? tr("wg_ready") : tr("wg_missing")}
-            </Badge>
-            <span className="font-mono text-xs text-muted-foreground">
-              {`127.0.0.1:${portRange[0]}..${portRange[1]}`}
-            </span>
+            {!wireproxyAvailable && (
+              <Badge variant="destructive" className="font-normal">
+                {tr("wg_missing")}
+              </Badge>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -313,8 +312,7 @@ export function ProxiesTab({
                 return (
                   <TableRow key={p.id}>
                     <TableCell>
-                      <div className="font-medium">{p.name}</div>
-                      <div className="font-mono text-[11px] text-muted-foreground">{p.id}</div>
+                      <div className="font-medium" title={`ID: ${p.id}`}>{p.name}</div>
                     </TableCell>
                     <TableCell>
                       <Badge variant={kindVariant}>
@@ -376,11 +374,15 @@ export function ProxiesTab({
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap items-center gap-1">
-                        {statusBadge}
-                        {st.ok === true && (st.muse_geo_ok === true || st.muse_reachable === true) && (
-                          <Badge variant="outline" className="text-[10px] font-normal">
-                            {tr("badge_muse_ok")}
-                          </Badge>
+                        {st.ok === true && (st.muse_geo_ok === true || st.muse_reachable === true) ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex cursor-default">{statusBadge}</span>
+                            </TooltipTrigger>
+                            <TooltipContent>{tr("badge_muse_ok")}</TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          statusBadge
                         )}
                         {st.auto_disabled === true && p.enabled === false && (
                           <Badge variant="warning" className="text-[10px] font-normal">
@@ -394,11 +396,21 @@ export function ProxiesTab({
                         <Badge variant={bound.length >= maxAccountsPerProxy ? "destructive" : "secondary"}>
                           {bound.length}/{maxAccountsPerProxy}
                         </Badge>
-                        {bound.map((b) => (
-                          <Badge key={b.id} variant="outline" className="font-normal">
+                        {bound.slice(0, 2).map((b) => (
+                          <Badge key={b.id} variant="outline" className="font-normal max-w-[140px] truncate">
                             {b.label}
                           </Badge>
                         ))}
+                        {bound.length > 2 && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge variant="outline" className="font-mono text-[10px] cursor-default">
+                                {`+${bound.length - 2}`}
+                              </Badge>
+                            </TooltipTrigger>
+                            <TooltipContent>{bound.map((b) => b.label).join("\n")}</TooltipContent>
+                          </Tooltip>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell>

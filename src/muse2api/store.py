@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 from muse2api.proxy import public_proxy
 
@@ -240,10 +241,34 @@ def _open_db(db_path: str) -> tuple[sqlite3.Connection, str]:
 class Store:
     def __init__(self, cfg):
         self.cfg = cfg
-        self._last_task_disk_write = 0.0
-        self._last_acc_use_write = 0.0
+        self._last_task_disk_write = time.monotonic()
+        self._last_acc_use_write = time.monotonic()
         self._dirty_account_ids: set[str] = set()
         self._dirty_task_ids: set[str] = set()
+        self._db_lock = threading.RLock()
+        self._backup_lock = threading.Lock()
+        self.tasks: dict[str, dict] = {}
+        self._tasks_dict_ref: dict[str, dict] | None = None
+        self._tasks_len_snap: int = -1
+        self._active_task_counts: dict[str, int] = {"image": 0, "video": 0}
+        self._queued_task_counts: dict[str, int] = {"image": 0, "video": 0}
+        self._finished_task_count: int = 0
+        self._image_key_index: dict[str, str] = {}
+        self._task_seq_gen: int = 0
+        self._task_dirty_seq: dict[str, int] = {}
+        self._task_delete_seq: dict[str, int] = {}
+        self._persisted_task_seq: dict[str, int] = {}
+        self._account_seq_gen: int = 0
+        self._account_dirty_seq: dict[str, int] = {}
+        self._persisted_account_seq: dict[str, int] = {}
+        self._account_flush_tx_count: int = 0
+        self._task_flush_event = threading.Event()
+        self._task_flusher_started: bool = False
+        self._task_flush_interval: float = 0.2
+        self._task_flush_batch_size: int = 64
+        self._account_flush_interval: float = 0.5
+        self._account_flush_batch_size: int = 2000
+        self._task_flush_tx_count: int = 0
         self._db_path = getattr(cfg, "sqlite_path", "") or os.path.join(cfg.data_dir, "muse2api.db")
         self._accounts_backup_path = f"{os.path.splitext(self._db_path)[0]}.accounts.backup.json"
         self._db: sqlite3.Connection | None = None
@@ -252,6 +277,8 @@ class Store:
         # Indexed account pool structures for O(1) lookup and O(log N) selection at 100k+ accounts.
         self._accounts_by_id: dict[str, dict] = {}
         self._account_seq: dict[str, int] = {}
+        self._accounts_by_proxy: dict[str, set[str]] = {}
+        self._account_proxy_server: dict[str, str] = {}
         self._enabled_ids: set[str] = set()
         self._live_ids: set[str] = set()
         self._healthy_ids: set[str] = set()
@@ -344,20 +371,21 @@ class Store:
             task_rows = []
 
         if task_rows or "tasks_imported" in meta_keys:
-            self.tasks: dict[str, dict] = {r[0]: json.loads(r[1]) for r in task_rows}
+            self.tasks = {r[0]: json.loads(r[1]) for r in task_rows}
             if "tasks_imported" not in meta_keys:
-                with self._db:
+                with self._db_lock, self._db:
                     self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tasks_imported', '1')")
         else:
             self.tasks = _read(cfg.tasks_file, {})
             if self.tasks:
                 self._db_upsert_tasks(self.tasks.values())
-            with self._db:
+            with self._db_lock, self._db:
                 self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('tasks_imported', '1')")
 
         self.seed_video_history_from_tasks()
         self._rebuild_account_index()
-        dropped = self._prune_tasks()
+        self._rebuild_task_index()
+        dropped = self._prune_tasks(force=True)
         if dropped:
             self._db_delete_tasks(dropped)
             if os.path.isfile(self.cfg.tasks_file):
@@ -392,10 +420,13 @@ class Store:
                 bool(acc.get("video_enabled", True)),
                 bool(acc.get("cookies")),
                 acc.get("ok"),
+                str(acc.get("block_reason") or ""),
                 float(acc.get("last_used") or 0.0),
                 int(acc.get("use_count") or 0),
                 int(acc.get("video_cooldown_until") or 0),
                 int(acc.get("video_quota_streak") or 0),
+                int(acc.get("video_cycle_start") or 0),
+                bool(acc.get("video_cycle_anchored")),
                 int(acc.get("video_cycle_floor_ts") or 0),
                 int(acc.get("video_quota_hit_at") or 0),
                 len(raw_ts),
@@ -413,6 +444,18 @@ class Store:
             if snap != cur or (needs_dq and dq is None):
                 self._small_pool_snap[aid] = cur
                 self._index_account(acc, now=now)
+
+    @staticmethod
+    def _is_hard_blocked(acc: dict) -> bool:
+        """Return True when an account failed with a confirmed block reason (checkpoint, ban, age verify, disabled VM, waitlist, or expired without One-Tap)."""
+        if acc.get("ok") is not False:
+            return False
+        reason = str(acc.get("block_reason") or "").strip()
+        if not reason:
+            return False
+        if reason == "session_expired" and bool((acc.get("cookies") or {}).get(ONE_TAP_COOKIE)):
+            return False
+        return True
 
     @staticmethod
     def _has_extra_tokens(q: dict) -> bool:
@@ -501,6 +544,8 @@ class Store:
         now = time.time()
         self._accounts_by_id = {}
         self._account_seq = {}
+        self._accounts_by_proxy = {}
+        self._account_proxy_server = {}
         self._enabled_ids = set()
         self._live_ids = set()
         self._healthy_ids = set()
@@ -516,6 +561,7 @@ class Store:
         self._image_unhealthy_heap = []
         self._video_ready_heap = []
         self._video_expiry_heap = []
+        self._video_7d_expiry_at = {}
         self._video_7d_expiry_heap = []
         self._image_gen = {}
         self._video_gen = {}
@@ -533,6 +579,11 @@ class Store:
             self._index_account(acc, now=now)
         self._accounts_list_ref = self.accounts
         self._accounts_len_snap = len(self.accounts)
+        if self._dirty_account_ids:
+            self._dirty_account_ids.intersection_update(self._accounts_by_id)
+        if self._account_dirty_seq:
+            for stale_aid in [k for k in self._account_dirty_seq if k not in self._accounts_by_id]:
+                self._account_dirty_seq.pop(stale_aid, None)
 
     def _index_account(self, acc: dict, now: float | None = None) -> None:
         aid = acc.get("id")
@@ -553,11 +604,28 @@ class Store:
         self._video_cooling_until.pop(aid, None)
         self._quota_reset_at.pop(aid, None)
         self._quota_expiring_at.pop(aid, None)
+        self._video_7d_expiry_at.pop(aid, None)
 
         if acc.get("enabled", True):
             self._enabled_ids.add(aid)
 
-        if not (acc.get("enabled", True) and acc.get("cookies")):
+        pr = acc.get("proxy")
+        new_srv = str(pr.get("server") or "").strip() if isinstance(pr, dict) else ""
+        old_srv = self._account_proxy_server.get(aid, "")
+        if old_srv != new_srv:
+            if old_srv:
+                bucket = self._accounts_by_proxy.get(old_srv)
+                if bucket is not None:
+                    bucket.discard(aid)
+                    if not bucket:
+                        self._accounts_by_proxy.pop(old_srv, None)
+            if new_srv:
+                self._accounts_by_proxy.setdefault(new_srv, set()).add(aid)
+                self._account_proxy_server[aid] = new_srv
+            else:
+                self._account_proxy_server.pop(aid, None)
+
+        if not (acc.get("enabled", True) and acc.get("cookies")) or self._is_hard_blocked(acc):
             self._video_ts_deque.pop(aid, None)
             self._video_7d_deque.pop(aid, None)
             self._video_24h_sec.pop(aid, None)
@@ -567,11 +635,12 @@ class Store:
         self._live_ids.add(aid)
         seq = self._account_seq.get(aid, 0)
 
-        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur)
-        if cycle_end > cur_int:
-            self._quota_reset_at[aid] = cycle_end
-            heapq.heappush(self._quota_reset_heap, (cycle_end, aid))
-            exp_at = cycle_end - self.WEEKLY_EXPIRING_SOON_SEC
+        q = acc.get("quota")
+        token_reset_at = int(q.get("weekly_reset_at") or 0) if isinstance(q, dict) and q.get("found") else 0
+        if token_reset_at > cur_int:
+            self._quota_reset_at[aid] = token_reset_at
+            heapq.heappush(self._quota_reset_heap, (token_reset_at, aid))
+            exp_at = token_reset_at - self.WEEKLY_EXPIRING_SOON_SEC
             if exp_at > cur_int:
                 self._quota_expiring_at[aid] = exp_at
                 heapq.heappush(self._quota_expiring_heap, (exp_at, aid))
@@ -596,6 +665,7 @@ class Store:
             ev_list = [[t, d] for t, d in events_7d]
             if ev_list != acc.get("video_events"):
                 acc["video_events"] = ev_list
+        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur, events_7d)
         events_cycle = self._filter_cycle_events(events_7d, cycle_start)
         cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
         dq7 = deque(events_cycle)
@@ -608,8 +678,9 @@ class Store:
         self._video_24h_sec[aid] = sec24
         if dq24:
             heapq.heappush(self._video_expiry_heap, (dq24[0][0] + self.VIDEO_WINDOW_SEC, aid))
-        if dq7 and cycle_end == 0:
-            heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
+        if cycle_end > cur_int:
+            self._video_7d_expiry_at[aid] = cycle_end
+            heapq.heappush(self._video_7d_expiry_heap, (cycle_end, aid))
 
         if not acc.get("video_enabled", True):
             return
@@ -630,7 +701,6 @@ class Store:
     ) -> tuple[deque[tuple[int, int]], deque[tuple[int, int]], int, int, int]:
         """Keep O(1) weekly-cycle and 24h video deques and running second totals aligned."""
         cutoff_24h = cur_int - self.VIDEO_WINDOW_SEC
-        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur_int)
         dq7 = self._video_7d_deque.get(aid)
         dq24 = self._video_ts_deque.get(aid)
         if dq7 is None or dq24 is None:
@@ -638,6 +708,7 @@ class Store:
             acc["video_timestamps"] = [t for t, _ in events_7d]
             if events_7d or acc.get("video_events"):
                 acc["video_events"] = [[t, d] for t, d in events_7d]
+            cycle_start, cycle_end = self._video_cycle_bounds(acc, cur_int, events_7d)
             dq7 = deque(self._filter_cycle_events(events_7d, cycle_start))
             dq24 = deque((t, d) for t, d in events_7d if t > cutoff_24h)
             sec7 = sum(d for _, d in dq7)
@@ -647,6 +718,7 @@ class Store:
             self._video_7d_sec[aid] = sec7
             self._video_24h_sec[aid] = sec24
             return dq7, dq24, sec7, sec24, cycle_end
+        cycle_start, cycle_end = self._video_cycle_bounds(acc, cur_int)
         sec7 = self._video_7d_sec.get(aid)
         if sec7 is None:
             sec7 = sum(d for _, d in dq7)
@@ -704,8 +776,9 @@ class Store:
                 dq7, dq24, sec7, sec24, cycle_end = self._sync_video_deques(aid, acc, cur_int)
                 if dq24:
                     heapq.heappush(self._video_expiry_heap, (dq24[0][0] + self.VIDEO_WINDOW_SEC, aid))
-                if dq7 and cycle_end == 0:
-                    heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
+                if cycle_end > cur_int:
+                    self._video_7d_expiry_at[aid] = cycle_end
+                    heapq.heappush(self._video_7d_expiry_heap, (cycle_end, aid))
                 vid_gen = self._video_gen.get(aid, 0) + 1
                 self._video_gen[aid] = vid_gen
                 self._video_ready_ids.add(aid)
@@ -749,43 +822,15 @@ class Store:
                         self._video_heap_key(acc, len(dq24), sec24, sec7, seq, vid_gen, now),
                     )
 
-        # Expire old rolling-7d video events for accounts without a known weekly_reset_at.
-        cutoff_7d = cur_int - self.VIDEO_7D_WINDOW_SEC
+        # Expire finished 7-day video cycles and re-index accounts back to 0s fresh.
         while self._video_7d_expiry_heap and self._video_7d_expiry_heap[0][0] <= cur_int:
-            _, aid = heapq.heappop(self._video_7d_expiry_heap)
+            exp_ts, aid = heapq.heappop(self._video_7d_expiry_heap)
+            if self._video_7d_expiry_at.get(aid) != exp_ts:
+                continue
+            self._video_7d_expiry_at.pop(aid, None)
             acc = self._accounts_by_id.get(aid)
-            if acc is None:
-                continue
-            _, cycle_end = self._video_cycle_bounds(acc, cur_int)
-            if cycle_end > 0:
-                continue
-            dq7 = self._video_7d_deque.get(aid)
-            if not dq7:
-                continue
-            changed = False
-            sec7 = self._video_7d_sec.get(aid)
-            if sec7 is None:
-                sec7 = sum(d for _, d in dq7)
-            while dq7 and dq7[0][0] <= cutoff_7d:
-                _, d = dq7.popleft()
-                sec7 = max(0, sec7 - d)
-                changed = True
-            self._video_7d_sec[aid] = sec7
-            if dq7:
-                heapq.heappush(self._video_7d_expiry_heap, (dq7[0][0] + self.VIDEO_7D_WINDOW_SEC, aid))
-            if changed and aid in self._video_ready_ids:
-                acc["video_timestamps"] = [t for t, _ in dq7]
-                acc["video_events"] = [[t, d] for t, d in dq7]
-                dq24 = self._video_ts_deque.get(aid)
-                v24_cnt = len(dq24) if dq24 is not None else 0
-                sec24 = self._video_24h_sec.get(aid, 0)
-                vid_gen = self._video_gen.get(aid, 0) + 1
-                self._video_gen[aid] = vid_gen
-                seq = self._account_seq.get(aid, 0)
-                heapq.heappush(
-                    self._video_ready_heap,
-                    self._video_heap_key(acc, v24_cnt, sec24, sec7, seq, vid_gen, now),
-                )
+            if acc is not None:
+                self._index_account(acc, now=now)
 
     def _compact_heaps_if_needed(self) -> None:
         limit = max(256, len(self.accounts) * 4)
@@ -802,7 +847,7 @@ class Store:
         gen_map = self._video_gen if need_video_ready else self._image_gen
         if gen_map.get(aid) != expected_gen:
             return False
-        if not (acc.get("enabled", True) and acc.get("cookies")):
+        if not (acc.get("enabled", True) and acc.get("cookies")) or self._is_hard_blocked(acc):
             self._index_account(acc, now=now)
             return False
         is_bad = (acc.get("ok") is False)
@@ -912,13 +957,26 @@ class Store:
                 "idle_video": idle_video,
             }
 
+    def account_ids_for_proxies(self, servers: set[str]) -> set[str]:
+        """O(matched accounts) reverse lookup from proxy server URL to bound account IDs."""
+        if not servers:
+            return set()
+        with _LOCK:
+            self._ensure_index()
+            out: set[str] = set()
+            for srv in servers:
+                bucket = self._accounts_by_proxy.get(srv)
+                if bucket:
+                    out.update(bucket)
+            return out
+
     def _db_upsert_account(self, acc: dict, seq: int | None = None):
         if seq is None:
             seq = self._account_seq.get(acc.get("id", ""))
             if seq is None:
                 seq = len(self.accounts)
         payload = json.dumps(acc, ensure_ascii=False, separators=(",", ":"))
-        with self._db:
+        with self._db_lock, self._db:
             self._db.execute(
                 "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
@@ -935,7 +993,7 @@ class Store:
             rows.append((aid, seq, json.dumps(acc, ensure_ascii=False, separators=(",", ":"))))
         if not rows:
             return
-        with self._db:
+        with self._db_lock, self._db:
             self._db.executemany(
                 "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
@@ -943,7 +1001,7 @@ class Store:
             )
 
     def _db_replace_all_accounts(self):
-        with self._db:
+        with self._db_lock, self._db:
             self._db.execute("DELETE FROM accounts")
             rows = [
                 (a["id"], idx, json.dumps(a, ensure_ascii=False, separators=(",", ":")))
@@ -953,7 +1011,7 @@ class Store:
 
     def _db_upsert_task(self, t: dict):
         payload = json.dumps(t, ensure_ascii=False, separators=(",", ":"))
-        with self._db:
+        with self._db_lock, self._db:
             self._db.execute(
                 "INSERT INTO tasks (id, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, payload=excluded.payload",
@@ -974,7 +1032,7 @@ class Store:
         ]
         if not rows:
             return
-        with self._db:
+        with self._db_lock, self._db:
             self._db.executemany(
                 "INSERT INTO tasks (id, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, payload=excluded.payload",
@@ -984,40 +1042,140 @@ class Store:
     def _db_delete_tasks(self, tids: list[str]):
         if not tids:
             return
-        with self._db:
+        with self._db_lock, self._db:
             self._db.executemany("DELETE FROM tasks WHERE id = ?", [(tid,) for tid in tids])
 
-    def _write_accounts_backup(self):
+    def _snapshot_backup_json_locked(self) -> str | None:
         # shortcut: skip JSON mirror above 5000 accounts to avoid O(N) write amplification, upgrade to incremental backup if pool exceeds 5k
         if len(self.accounts) > 5000:
+            return None
+        return json.dumps(self.accounts, ensure_ascii=False, separators=(",", ":"))
+
+    def _write_accounts_backup_raw(self, raw_json: str | None) -> None:
+        if raw_json is None:
             return
-        try:
-            _write(self._accounts_backup_path, self.accounts, compact=True)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Failed to write accounts backup %s: %s", self._accounts_backup_path, exc)
+        with self._backup_lock:
+            d = os.path.dirname(self._accounts_backup_path)
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(raw_json)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, self._accounts_backup_path)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Failed to write accounts backup %s: %s", self._accounts_backup_path, exc)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+
+    def _write_accounts_backup(self):
+        with _LOCK:
+            raw = self._snapshot_backup_json_locked()
+        self._write_accounts_backup_raw(raw)
+
+    def _mark_account_dirty_locked(self, aid: str) -> int:
+        self._account_seq_gen += 1
+        seq = self._account_seq_gen
+        self._account_dirty_seq[aid] = seq
+        self._dirty_account_ids.add(aid)
+        self._ensure_task_flusher()
+        if len(self._account_dirty_seq) >= self._account_flush_batch_size:
+            self._task_flush_event.set()
+        return seq
+
+    def _flush_pending_accounts_once(self) -> int:
+        with _LOCK:
+            self._ensure_index()
+            if not self._dirty_account_ids:
+                self._account_dirty_seq.clear()
+                return 0
+            for stale_aid in [k for k in self._account_dirty_seq if k not in self._dirty_account_ids]:
+                self._account_dirty_seq.pop(stale_aid, None)
+            # Include any legacy _dirty_account_ids added without a sequence number.
+            for aid in list(self._dirty_account_ids):
+                if aid not in self._account_dirty_seq:
+                    self._account_seq_gen += 1
+                    self._account_dirty_seq[aid] = self._account_seq_gen
+            upsert_items: list[tuple[str, int, int, str]] = []
+            for aid, seq in list(self._account_dirty_seq.items()):
+                acc = self._accounts_by_id.get(aid)
+                if acc is None:
+                    self._account_dirty_seq.pop(aid, None)
+                    self._dirty_account_ids.discard(aid)
+                    continue
+                acc_seq = self._account_seq.get(aid, 0)
+                upsert_items.append((
+                    aid,
+                    seq,
+                    acc_seq,
+                    json.dumps(acc, ensure_ascii=False, separators=(",", ":")),
+                ))
+            seq_horizon = self._account_seq_gen
+
+        if not upsert_items:
+            return 0
+
+        committed = 0
+        with self._db_lock:
+            if self._db is None:
+                return 0
+            sql_upserts: list[tuple[str, int, str]] = []
+            applied: list[tuple[str, int]] = []
+            for aid, seq, acc_seq, payload in upsert_items:
+                if seq > self._persisted_account_seq.get(aid, 0):
+                    sql_upserts.append((aid, acc_seq, payload))
+                    applied.append((aid, seq))
+            if sql_upserts:
+                with self._db:
+                    self._db.executemany(
+                        "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                        sql_upserts,
+                    )
+                for aid, seq in applied:
+                    self._persisted_account_seq[aid] = seq
+                self._account_flush_tx_count += 1
+                committed = len(applied)
+                if len(self._persisted_account_seq) > 120000:
+                    cutoff = seq_horizon - 20000
+                    self._persisted_account_seq = {
+                        k: v for k, v in self._persisted_account_seq.items() if v >= cutoff
+                    }
+
+        with _LOCK:
+            for aid, seq, *_ in upsert_items:
+                if self._account_dirty_seq.get(aid, 0) <= seq:
+                    self._account_dirty_seq.pop(aid, None)
+                    self._dirty_account_ids.discard(aid)
+            self._last_acc_use_write = time.monotonic()
+        return committed
 
     def flush(self, checkpoint: bool = False):
         """Force-flush any debounced account or task metadata changes to SQLite."""
-        with _LOCK:
-            if self._dirty_account_ids:
-                self._db_upsert_accounts_batch(self._dirty_account_ids)
-                self._dirty_account_ids.clear()
-                self._last_acc_use_write = time.monotonic()
-            if self._dirty_task_ids:
-                dirty_tasks = [self.tasks[tid] for tid in self._dirty_task_ids if tid in self.tasks]
-                if dirty_tasks:
-                    self._db_upsert_tasks(dirty_tasks)
-                self._dirty_task_ids.clear()
-                self._last_task_disk_write = time.monotonic()
-            if checkpoint:
-                self._write_accounts_backup()
-                if getattr(self, "_journal_mode", "") == "WAL":
-                    try:
+        self._flush_pending_tasks_once()
+        self._flush_pending_accounts_once()
+        if checkpoint:
+            self._write_accounts_backup()
+            if getattr(self, "_journal_mode", "") == "WAL":
+                try:
+                    with self._db_lock:
                         self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
     def _save_accounts(self, debounced: bool = False, account: dict | None = None):
+        if debounced and account is not None and account.get("id"):
+            self._mark_account_dirty_locked(account["id"])
+            return
         now_mono = time.monotonic()
         if account is not None and account.get("id"):
             self._dirty_account_ids.add(account["id"])
@@ -1043,88 +1201,254 @@ class Store:
                    "expiry_anchor": None,
                    "enabled": True, "created_at": now,
                    "last_used": None, "last_keepalive": None, "use_count": 0,
-                   "ok": None, "note": "", "synced_at": None}
+                   "ok": None, "block_reason": "", "note": "", "synced_at": None}
             seq = len(self.accounts)
             self.accounts.append(acc)
             self._accounts_by_id[aid] = acc
             self._account_seq[aid] = seq
             self._accounts_len_snap = len(self.accounts)
             self._index_account(acc, now=now)
-            self._db_upsert_account(acc, seq=seq)
-            self._write_accounts_backup()
-            return acc
+            self._account_seq_gen += 1
+            dirty_seq = self._account_seq_gen
+            self._account_dirty_seq.pop(aid, None)
+            self._dirty_account_ids.discard(aid)
+            payload = json.dumps(acc, ensure_ascii=False, separators=(",", ":"))
+        with self._db_lock, self._db:
+            self._db.execute(
+                "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                (aid, seq, payload),
+            )
+            self._persisted_account_seq[aid] = dirty_seq
+        self._write_accounts_backup()
+        return acc
 
     @staticmethod
     def public_account(account: dict) -> dict:
         item = {
             k: v for k, v in account.items()
-            if k not in ("cookies", "proxy", "video_events", "video_cycle_floor_ts", "video_quota_hit_at")
+            if k not in (
+                "cookies",
+                "proxy",
+                "credentials",
+                "video_events",
+                "video_cycle_start",
+                "video_cycle_anchored",
+                "video_cycle_floor_ts",
+                "video_quota_hit_at",
+            )
         }
+        creds = account.get("credentials")
+        has_creds = (
+            isinstance(creds, dict)
+            and bool(str(creds.get("email") or "").strip())
+            and (
+                bool(creds.get("password"))
+                or bool(str(creds.get("otp_url") or "").strip())
+                or bool(creds.get("email_otp"))
+            )
+        )
+        item["has_credentials"] = has_creds
+        item["has_2fa"] = bool(isinstance(creds, dict) and str(creds.get("totp_secret") or "").strip())
+        item["cred_email"] = str(creds.get("email") or "").strip() if has_creds else None
         item["proxy"] = public_proxy(account.get("proxy"))
         item["cookie_count"] = len(account.get("cookies", {}))
         return item
 
-    def list_accounts(self) -> list[dict]:
+    def list_accounts(self, limit: int | None = None, offset: int = 0) -> list[dict]:
         with _LOCK:
-            now = int(time.time())
-            out = []
-            for a in self.accounts:
-                item = self.public_account(a)
-                ck = a.get("cookies") or {}
-                ce = a.get("cookies_exp") or {}
-                if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
-                    item["expires_at"] = account_expiry(
-                        ce, a.get("expiry_anchor") or a.get("created_at"))
-                item["vml_expires_at"] = int(ce["hatch_vml"]) if _is_pos(ce.get("hatch_vml")) else None
-                item["sess_expires_at"] = int(ce["hatch_sess"]) if _is_pos(ce.get("hatch_sess")) else None
-                item["onetap_expires_at"] = int(ce[ONE_TAP_COOKIE]) if _is_pos(ce.get(ONE_TAP_COOKIE)) else None
-                item["device_expires_at"] = int(ce[DEVICE_COOKIE]) if _is_pos(ce.get(DEVICE_COOKIE)) else None
-                item["one_tap_ready"] = bool(ck.get(ONE_TAP_COOKIE)) and (
-                    not _is_pos(ce.get(ONE_TAP_COOKIE)) or int(ce[ONE_TAP_COOKIE]) > now
-                )
-                item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
-                item["cookie_count"] = len(ck)
-                item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
-                # Whether expiry comes from measured hatch_vml expires or the 2-day estimate
-                item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
-                events_7d = self._prune_video_events_7d(a, now)
-                cycle_start, cycle_end = self._video_cycle_bounds(a, now)
-                events_cycle = self._filter_cycle_events(events_7d, cycle_start)
-                cutoff_24h = now - self.VIDEO_WINDOW_SEC
-                recover_cutoff = now - (self.VIDEO_7D_WINDOW_SEC - self.VIDEO_WINDOW_SEC)
-                events_24h = [(t, d) for t, d in events_7d if t > cutoff_24h]
+            start = max(0, int(offset or 0))
+            if limit is not None:
+                lim = max(0, int(limit))
+                accs = self.accounts[start:start + lim]
+            elif start:
+                accs = self.accounts[start:]
+            else:
+                accs = list(self.accounts)
+        now = int(time.time())
+        out = []
+        for a in accs:
+            item = self.public_account(a)
+            ck = a.get("cookies") or {}
+            ce = a.get("cookies_exp") or {}
+            if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
+                item["expires_at"] = account_expiry(
+                    ce, a.get("expiry_anchor") or a.get("created_at"))
+            item["vml_expires_at"] = int(ce["hatch_vml"]) if _is_pos(ce.get("hatch_vml")) else None
+            item["sess_expires_at"] = int(ce["hatch_sess"]) if _is_pos(ce.get("hatch_sess")) else None
+            item["onetap_expires_at"] = int(ce[ONE_TAP_COOKIE]) if _is_pos(ce.get(ONE_TAP_COOKIE)) else None
+            item["device_expires_at"] = int(ce[DEVICE_COOKIE]) if _is_pos(ce.get(DEVICE_COOKIE)) else None
+            item["one_tap_ready"] = bool(ck.get(ONE_TAP_COOKIE)) and (
+                not _is_pos(ce.get(ONE_TAP_COOKIE)) or int(ce[ONE_TAP_COOKIE]) > now
+            )
+            item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
+            item["cookie_count"] = len(ck)
+            item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
+            item["block_reason"] = str(a.get("block_reason") or "") if a.get("ok") is False else ""
+            # Whether expiry comes from measured hatch_vml expires or the 2-day estimate
+            item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
+            events_7d = self._prune_video_events_7d(a, now)
+            cycle_start, cycle_end = self._video_cycle_bounds(a, now, events_7d)
+            events_cycle = self._filter_cycle_events(events_7d, cycle_start)
+            cutoff_24h = now - self.VIDEO_WINDOW_SEC
+            events_24h = [(t, d) for t, d in events_7d if t > cutoff_24h]
+            v_until = int(a.get("video_cooldown_until") or 0)
+            cycle_sec = sum(d for _, d in events_cycle)
+            rec_24h = cycle_sec if (cycle_end > 0 and cycle_end <= now + self.VIDEO_WINDOW_SEC) else 0
+            item["video_enabled"] = bool(a.get("video_enabled", True))
+            item["video_24h_count"] = len(events_24h)
+            item["video_7d_count"] = len(events_cycle)
+            item["video_24h_sec"] = sum(d for _, d in events_24h)
+            item["video_7d_sec"] = cycle_sec
+            item["video_cycle_reset_at"] = cycle_end if cycle_end > 0 else None
+            item["video_recovering_24h_sec"] = rec_24h
+            item["video_next_slot_at"] = (events_24h[0][0] + self.VIDEO_WINDOW_SEC) if events_24h else None
+            item["video_cooldown_until"] = v_until if v_until > now else None
+            item["video_cooldown_left"] = max(0, v_until - now)
+            item["video_cooldown_reason"] = (a.get("video_cooldown_reason") or "") if v_until > now else ""
+            out.append(item)
+        return out
+
+    def keepalive_scan(
+        self,
+        *,
+        now: int,
+        include_disabled: bool = False,
+        force: bool = False,
+        hard_skip_reasons: frozenset[str] = frozenset(),
+        skipped_preview_limit: int = 200,
+    ) -> tuple[list[tuple[str, str]], list[tuple[float, str]], list[dict], int]:
+        """Lightweight keep-alive scan over large pools without cloning full account dicts under _LOCK."""
+        with _LOCK:
+            accs = list(self.accounts)
+        to_probe: list[tuple[str, str]] = []
+        quota_candidates: list[tuple[float, str]] = []
+        skipped_preview: list[dict] = []
+        skipped_count = 0
+        for a in accs:
+            if not include_disabled and not a.get("enabled", True):
+                continue
+            aid = a["id"]
+            label = a.get("label", aid)
+            ck = a.get("cookies") or {}
+            ce = a.get("cookies_exp") or {}
+            if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
+                exp_at = account_expiry(ce, a.get("expiry_anchor") or a.get("created_at"))
+            else:
+                exp_at = a.get("expires_at")
+            last_ka = a.get("last_keepalive") or 0
+            block_reason = str(a.get("block_reason") or "") if a.get("ok") is False else ""
+
+            if not force and a.get("ok") is False and block_reason in hard_skip_reasons:
+                skipped_count += 1
+                if len(skipped_preview) < skipped_preview_limit:
+                    skipped_preview.append({
+                        "id": aid,
+                        "label": label,
+                        "reason": f"Account blocked ({block_reason}), manual check required",
+                    })
+                continue
+
+            needs_run = (
+                force
+                or not last_ka
+                or needs_one_tap_renewal(ck, ce, now)
+                or ((now - last_ka) > 6 * 3600 and (
+                    not exp_at or exp_at - now < 36 * 3600 or a.get("ok") is not True
+                ))
+            )
+            if not needs_run:
                 v_until = int(a.get("video_cooldown_until") or 0)
-                cycle_sec = sum(d for _, d in events_cycle)
-                if cycle_end > 0:
-                    rec_24h = cycle_sec if cycle_end <= now + self.VIDEO_WINDOW_SEC else 0
-                else:
-                    rec_24h = sum(d for t, d in events_cycle if t <= recover_cutoff)
-                item["video_enabled"] = bool(a.get("video_enabled", True))
-                item["video_24h_count"] = len(events_24h)
-                item["video_7d_count"] = len(events_cycle)
-                item["video_24h_sec"] = sum(d for _, d in events_24h)
-                item["video_7d_sec"] = cycle_sec
-                item["video_cycle_reset_at"] = cycle_end if cycle_end > 0 else None
-                item["video_recovering_24h_sec"] = rec_24h
-                item["video_next_slot_at"] = (events_24h[0][0] + self.VIDEO_WINDOW_SEC) if events_24h else None
-                item["video_cooldown_until"] = v_until if v_until > now else None
-                item["video_cooldown_left"] = max(0, v_until - now)
-                item["video_cooldown_reason"] = (a.get("video_cooldown_reason") or "") if v_until > now else ""
-                out.append(item)
-            return out
+                if (
+                    a.get("enabled", True)
+                    and a.get("ok") is True
+                    and v_until > now
+                    and self._is_weekly_cooldown_reason(a.get("video_cooldown_reason") or "")
+                ):
+                    q = a.get("quota")
+                    checked_at = float(q.get("checked_at") or 0) if isinstance(q, dict) else 0.0
+                    quota_candidates.append((checked_at, aid))
+                skipped_count += 1
+                if len(skipped_preview) < skipped_preview_limit:
+                    skipped_preview.append({
+                        "id": aid,
+                        "label": label,
+                        "reason": "Session valid and recently kept alive",
+                    })
+                continue
+            to_probe.append((aid, label))
+        return to_probe, quota_candidates, skipped_preview, skipped_count
 
     def delete_account(self, aid: str) -> bool:
+        swapped_row: tuple[str, int, str] | None = None
         with _LOCK:
             self._ensure_index()
             if aid not in self._accounts_by_id:
                 return False
-            self.accounts = [a for a in self.accounts if a["id"] != aid]
+            self._accounts_by_id.pop(aid, None)
+            idx = self._account_seq.pop(aid, None)
+            # Remove from O(1) index sets and bump heap generations so stale entries drop lazily.
+            self._image_gen[aid] = self._image_gen.get(aid, 0) + 1
+            self._video_gen[aid] = self._video_gen.get(aid, 0) + 1
+            self._enabled_ids.discard(aid)
+            self._live_ids.discard(aid)
+            self._healthy_ids.discard(aid)
+            self._unhealthy_ids.discard(aid)
+            self._video_ready_ids.discard(aid)
+            self._video_cooling_until.pop(aid, None)
+            self._quota_reset_at.pop(aid, None)
+            self._quota_expiring_at.pop(aid, None)
+            self._video_7d_expiry_at.pop(aid, None)
+            self._video_ts_deque.pop(aid, None)
+            self._video_7d_deque.pop(aid, None)
+            self._video_24h_sec.pop(aid, None)
+            self._video_7d_sec.pop(aid, None)
+            old_srv = self._account_proxy_server.pop(aid, "")
+            if old_srv:
+                bucket = self._accounts_by_proxy.get(old_srv)
+                if bucket is not None:
+                    bucket.discard(aid)
+                    if not bucket:
+                        self._accounts_by_proxy.pop(old_srv, None)
+            swapped_seq = 0
+            if len(self.accounts) > 256 and idx is not None and 0 <= idx < len(self.accounts) and self.accounts[idx].get("id") == aid:
+                last = self.accounts.pop()
+                if idx < len(self.accounts):
+                    self.accounts[idx] = last
+                    last_id = last["id"]
+                    self._account_seq[last_id] = idx
+                    self._index_account(last)
+                    self._account_seq_gen += 1
+                    swapped_seq = self._account_seq_gen
+                    self._account_dirty_seq.pop(last_id, None)
+                    self._dirty_account_ids.discard(last_id)
+                    swapped_row = (
+                        last_id,
+                        idx,
+                        json.dumps(last, ensure_ascii=False, separators=(",", ":")),
+                    )
+            else:
+                self.accounts = [a for a in self.accounts if a["id"] != aid]
+                for new_idx, acc in enumerate(self.accounts):
+                    self._account_seq[acc["id"]] = new_idx
+                self._accounts_list_ref = self.accounts
+            self._accounts_len_snap = len(self.accounts)
+            self._account_seq_gen += 1
+            del_seq = self._account_seq_gen
+            self._account_dirty_seq.pop(aid, None)
             self._dirty_account_ids.discard(aid)
-            self._rebuild_account_index()
-            with self._db:
-                self._db.execute("DELETE FROM accounts WHERE id = ?", (aid,))
-            self._write_accounts_backup()
-            return True
+        with self._db_lock, self._db:
+            self._db.execute("DELETE FROM accounts WHERE id = ?", (aid,))
+            if swapped_row is not None:
+                self._db.execute(
+                    "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                    swapped_row,
+                )
+                self._persisted_account_seq[swapped_row[0]] = swapped_seq
+            self._persisted_account_seq[aid] = del_seq
+        self._write_accounts_backup()
+        return True
 
     VIDEO_WINDOW_SEC = 86400
     VIDEO_7D_WINDOW_SEC = 7 * 86400      # Muse's separate rolling 7-day video limit window
@@ -1226,31 +1550,53 @@ class Store:
         return reconciled
 
     @classmethod
-    def _video_cycle_bounds(cls, acc: dict, now: float | None = None) -> tuple[int, int]:
-        """Return inclusive (cycle_start, cycle_end) for the account's current 7-day video budget.
+    def _is_weekly_cooldown_reason(cls, reason: str) -> bool:
+        raw = str(reason or "").strip()
+        if raw in cls.WEEKLY_COOLDOWN_REASONS:
+            return True
+        return cls._summarize_cooldown_reason(raw, "quota") in cls.WEEKLY_COOLDOWN_REASONS
 
-        Uses Meta's quota.weekly_reset_at (advancing in 7-day steps when cached in the past),
-        tightened by video_cycle_floor_ts when an early server-side reset was observed.
-        Returns (now - 7d + 1, 0) when weekly_reset_at is unknown (rolling 7-day fallback),
-        so t >= cycle_start is uniformly inclusive across fixed cycles, rolling 7d, and floors.
+    @classmethod
+    def _video_cycle_bounds(
+        cls,
+        acc: dict,
+        now: float | None = None,
+        events_7d: list[tuple[int, int]] | None = None,
+    ) -> tuple[int, int]:
+        """Return inclusive (cycle_start, cycle_end) for the account's independent 7-day video cycle.
+
+        Muse tracks the 7-day video cap (~120s) on a fixed 7-day window starting from the first
+        video of the cycle, separate from Meta's token quota weekly_reset_at. Once cycle_end
+        passes, the entire cycle resets to 0s and the next video anchors the new 7-day window.
         """
         cur = int(now if now is not None else time.time())
         floor_ts = int(acc.get("video_cycle_floor_ts") or 0)
-        q = acc.get("quota")
-        raw_reset = int(q.get("weekly_reset_at") or 0) if isinstance(q, dict) and q.get("found") else 0
-        if raw_reset > 0:
-            cycle_end = raw_reset
-            if cycle_end <= cur:
-                steps = ((cur - cycle_end) // cls.VIDEO_7D_WINDOW_SEC) + 1
-                cycle_end += steps * cls.VIDEO_7D_WINDOW_SEC
-            cycle_start = cycle_end - cls.VIDEO_7D_WINDOW_SEC
-            if cycle_start < floor_ts <= cur:
-                cycle_start = floor_ts
-            return (cycle_start, cycle_end)
+        eff_floor = floor_ts if 0 < floor_ts <= cur else 0
+        vcs = int(acc.get("video_cycle_start") or 0)
+        if vcs > 0 and eff_floor > vcs:
+            vcs = 0
+
+        ev = events_7d if events_7d is not None else cls._prune_video_events_7d(acc, cur)
+        if vcs > 0:
+            vce = vcs + cls.VIDEO_7D_WINDOW_SEC
+            if vce > cur:
+                # Active video_cycle_start always has at least its anchoring clip unless externally overwritten.
+                if not ev or ev[-1][0] >= vcs:
+                    return (vcs, vce)
+            else:
+                min_next = max(vce, eff_floor)
+                for ts, _ in ev:
+                    if ts >= min_next:
+                        return (ts, ts + cls.VIDEO_7D_WINDOW_SEC)
+                return (cur + 1, 0)
+
+        if eff_floor > 0:
+            ev = [(t, d) for t, d in ev if t >= eff_floor]
+        if ev:
+            first_ts = ev[0][0]
+            return (first_ts, first_ts + cls.VIDEO_7D_WINDOW_SEC)
         rolling_start = cur - cls.VIDEO_7D_WINDOW_SEC + 1
-        if rolling_start < floor_ts <= cur:
-            return (floor_ts, 0)
-        return (rolling_start, 0)
+        return (max(rolling_start, eff_floor), 0)
 
     @staticmethod
     def _filter_cycle_events(events_7d: list[tuple[int, int]], cycle_start: int) -> list[tuple[int, int]]:
@@ -1260,7 +1606,7 @@ class Store:
     def _video_cycle_events(cls, acc: dict, now: float | None = None) -> tuple[list[tuple[int, int]], int, int]:
         cur = int(now if now is not None else time.time())
         events_7d = cls._prune_video_events_7d(acc, cur)
-        cycle_start, cycle_end = cls._video_cycle_bounds(acc, cur)
+        cycle_start, cycle_end = cls._video_cycle_bounds(acc, cur, events_7d)
         return (cls._filter_cycle_events(events_7d, cycle_start), cycle_start, cycle_end)
 
     @classmethod
@@ -1269,18 +1615,68 @@ class Store:
         if streak <= 0:
             return 0
         cur = int(now if now is not None else time.time())
+        vcs = int(acc.get("video_cycle_start") or 0)
+        floor_ts = int(acc.get("video_cycle_floor_ts") or 0)
+        hit_at = int(acc.get("video_quota_hit_at") or 0)
+        cool_until = int(acc.get("video_cooldown_until") or 0)
+        if vcs > 0 and vcs + cls.VIDEO_7D_WINDOW_SEC <= cur:
+            if hit_at == 0 or hit_at < vcs + cls.VIDEO_7D_WINDOW_SEC:
+                return 0
         cycle_start, cycle_end = cls._video_cycle_bounds(acc, cur)
-        if cycle_end > 0 or int(acc.get("video_cycle_floor_ts") or 0) > 0:
-            hit_at = int(acc.get("video_quota_hit_at") or 0)
-            if hit_at > 0:
-                if hit_at <= cycle_start:
-                    return 0
-            else:
-                # Legacy rows lack video_quota_hit_at; cooldown_until includes the 5m post-reset buffer.
-                cool_until = int(acc.get("video_cooldown_until") or 0)
-                if 0 < cool_until <= cycle_start + cls.VIDEO_QUOTA_BUFFER_SEC:
-                    return 0
+        if hit_at > 0:
+            if (cur - hit_at) >= cls.VIDEO_7D_WINDOW_SEC:
+                return 0
+            if 0 < floor_ts <= cur and hit_at <= floor_ts:
+                return 0
+            if cycle_end > 0 and hit_at < cycle_start:
+                return 0
+        else:
+            # Legacy rows lack video_quota_hit_at; cooldown_until includes the 5m post-reset buffer.
+            if 0 < cool_until <= cur - cls.VIDEO_7D_WINDOW_SEC:
+                return 0
+            if (cycle_end > 0 or floor_ts > 0) and 0 < cool_until <= cycle_start + cls.VIDEO_QUOTA_BUFFER_SEC:
+                return 0
         return streak
+
+    @classmethod
+    def _compute_7d_cooldown_until(
+        cls,
+        acc: dict,
+        now: int,
+        events_cycle: list[tuple[int, int]],
+        cycle_end: int,
+        streak: int,
+    ) -> int:
+        """Compute wake timestamp after hitting Muse's 7-day video limit from the video cycle itself."""
+        sum_cycle_sec = sum(d for _, d in events_cycle)
+        trusted = (
+            cycle_end > now
+            and (
+                bool(acc.get("video_cycle_anchored"))
+                or sum_cycle_sec >= cls.VIDEO_7D_TRACKED_MIN_SEC
+                or len(events_cycle) >= cls.VIDEO_7D_TRACKED_MIN
+            )
+        )
+        esc_7d = cls.VIDEO_7D_COOLDOWN_STEPS[min(max(1, streak) - 1, len(cls.VIDEO_7D_COOLDOWN_STEPS) - 1)]
+        vcs = int(acc.get("video_cycle_start") or 0)
+        ref_end = cycle_end if cycle_end > 0 else ((vcs + cls.VIDEO_7D_WINDOW_SEC) if vcs > 0 else 0)
+        if streak <= 1:
+            if trusted:
+                return min(cycle_end + cls.VIDEO_QUOTA_BUFFER_SEC, now + cls.VIDEO_7D_WINDOW_SEC)
+            if ref_end > 0 and 0 <= (now - ref_end) <= 3600:
+                # Expected video cycle end just passed; short retry avoids over-cooling on clock skew.
+                return now + cls.VIDEO_QUOTA_MIN_COOLDOWN
+            if cycle_end > now:
+                wake = cycle_end + cls.VIDEO_QUOTA_BUFFER_SEC
+                if wake - now < esc_7d:
+                    return max(now + cls.VIDEO_QUOTA_MIN_COOLDOWN, wake)
+                return min(now + esc_7d, wake)
+            return now + esc_7d
+        if cycle_end > now:
+            wake = cycle_end + cls.VIDEO_QUOTA_BUFFER_SEC
+            if wake - now < esc_7d:
+                return max(now + cls.VIDEO_QUOTA_MIN_COOLDOWN, wake)
+        return now + esc_7d
 
     @staticmethod
     def _opt_quota_pct(q: dict | None) -> float | None:
@@ -1297,10 +1693,11 @@ class Store:
 
     @classmethod
     def _apply_quota_reset_signals(cls, acc: dict, old_q: dict | None, new_q: dict | None, now: int) -> None:
-        """Detect normal or early server-side weekly resets from fresh quota snapshots.
+        """Detect unannounced mid-cycle server resets without coupling video cycles to token rollovers.
 
-        Keeps video usage, cooldown, and quota_streak aligned with Meta even when the server
-        resets early or shifts weekly_reset_at between checks.
+        Normal 7-day token quota rollovers (reset_rolled) leave the independent video cycle and
+        video cooldown untouched; only a mid-cycle percentage drop while the token week is still
+        active clears video state.
         """
         if not isinstance(new_q, dict) or not new_q.get("found"):
             return
@@ -1311,23 +1708,25 @@ class Store:
         checked_at = min(now, int(new_q.get("checked_at") or now))
         old_checked = int(old_q.get("checked_at") or 0) if isinstance(old_q, dict) else 0
         cd_reason = acc.get("video_cooldown_reason") or ""
-        is_weekly_cd = cd_reason in cls.WEEKLY_COOLDOWN_REASONS
+        is_weekly_cd = cls._is_weekly_cooldown_reason(cd_reason)
+
+        # Normal token rollover (cached token week already expired): leave independent video cycle untouched.
+        if old_reset > 0 and old_reset <= now + 3600:
+            return
+        # If weekly_reset_at jumped forward mid-cycle, only treat an actual wipe to 0% as an early server reset.
+        if old_reset > 0 and new_reset > old_reset + 3600 and new_pct != 0.0:
+            return
 
         pct_dropped = (
             old_pct is not None
             and new_pct is not None
             and ((old_pct >= 15.0 and new_pct <= old_pct - 15.0) or (old_pct >= 5.0 and new_pct == 0.0))
         )
-        reset_rolled = (
-            old_reset > 0
-            and new_reset > old_reset + 3600
-            and (old_reset <= now or (old_pct is not None and new_pct is not None and new_pct < old_pct))
-        )
 
         # Catch an unannounced 0% reading only when clips are >=10m old, no recent quota hit just fired,
         # and we did not already observe 0% after the newest tracked clip.
         zero_pct_stale = False
-        if new_pct == 0.0 and not reset_rolled:
+        if new_pct == 0.0:
             last_hit = int(acc.get("video_quota_hit_at") or 0)
             ev_cur, _, _ = cls._video_cycle_events(acc, now)
             if (
@@ -1339,64 +1738,35 @@ class Store:
             ):
                 zero_pct_stale = True
 
-        def _clear_weekly_cd(note_text: str) -> None:
-            if is_weekly_cd:
-                acc["video_cooldown_until"] = 0
-                acc["video_cooldown_reason"] = ""
-                acc["video_quota_streak"] = 0
-                acc["video_quota_hit_at"] = 0
-                acc["video_cooldown_cleared_at"] = now
-                if (acc.get("note") or "").startswith((
-                    "⏳ 视频",
-                    "视频额度冷却至",
-                    "Video cooldown until",
-                )):
-                    acc["note"] = note_text
-
-        if reset_rolled:
-            new_cycle_start = new_reset - cls.VIDEO_7D_WINDOW_SEC
-            hit_at = int(acc.get("video_quota_hit_at") or 0)
-            old_cycle_expired = old_reset <= now and (hit_at == 0 or hit_at < new_cycle_start + 3600)
-            if (
-                int(acc.get("video_cooldown_until") or 0) <= new_cycle_start + cls.VIDEO_QUOTA_BUFFER_SEC
-                or pct_dropped
-                or old_cycle_expired
-            ):
-                _clear_weekly_cd("Weekly video quota reset")
-            elif is_weekly_cd:
-                acc["video_quota_streak"] = 0
-                acc["video_quota_hit_at"] = 0
+        if not (pct_dropped or zero_pct_stale):
             return
 
-        if pct_dropped or zero_pct_stale:
-            ev_7d = cls._prune_video_events_7d(acc, now)
-            newest_ts = ev_7d[-1][0] if ev_7d else 0
-            if new_pct == 0.0:
-                floor_cand = (now - 60) if newest_ts > now - 60 else checked_at
-            elif old_checked > 0 and old_checked < now:
-                floor_cand = old_checked + 1
-            else:
-                floor_cand = checked_at
-            prev_floor = int(acc.get("video_cycle_floor_ts") or 0)
-            if floor_cand > prev_floor:
-                acc["video_cycle_floor_ts"] = int(floor_cand)
-            _clear_weekly_cd("Weekly video quota reset detected")
-            return
-
-        # Same cycle: if cooling on a 7-day limit, align wake time when we learn or tighten weekly_reset_at.
-        cur_until = int(acc.get("video_cooldown_until") or 0)
-        if (
-            cur_until > now
-            and cd_reason == "7-day video limit reached"
-            and new_reset > now
-        ):
-            target_until = min(new_reset + cls.VIDEO_QUOTA_BUFFER_SEC, now + cls.VIDEO_7D_WINDOW_SEC)
-            if old_reset == 0 or target_until < cur_until:
-                acc["video_cooldown_until"] = int(target_until)
-                wake_fmt = "%m-%d %H:%M" if (target_until - now) >= 18 * 3600 else "%H:%M"
-                wake_str = time.strftime(wake_fmt, time.localtime(target_until))
-                events_24h = cls._prune_video_ts(acc, now)
-                acc["note"] = f"Video cooldown until {wake_str} (24h: {len(events_24h)}): 7-day video limit reached"
+        ev_7d = cls._prune_video_events_7d(acc, now)
+        newest_ts = ev_7d[-1][0] if ev_7d else 0
+        if new_pct == 0.0:
+            floor_cand = (now - 60) if newest_ts > now - 60 else checked_at
+        elif old_checked > 0 and old_checked < now:
+            floor_cand = old_checked + 1
+        else:
+            floor_cand = checked_at
+        prev_floor = int(acc.get("video_cycle_floor_ts") or 0)
+        if floor_cand > prev_floor:
+            acc["video_cycle_floor_ts"] = int(floor_cand)
+        if int(acc.get("video_cycle_start") or 0) < int(acc.get("video_cycle_floor_ts") or 0):
+            acc["video_cycle_start"] = 0
+            acc["video_cycle_anchored"] = False
+        if is_weekly_cd:
+            acc["video_cooldown_until"] = 0
+            acc["video_cooldown_reason"] = ""
+            acc["video_quota_streak"] = 0
+            acc["video_quota_hit_at"] = 0
+            acc["video_cooldown_cleared_at"] = now
+            if (acc.get("note") or "").startswith((
+                "⏳ 视频",
+                "视频额度冷却至",
+                "Video cooldown until",
+            )):
+                acc["note"] = "Weekly video quota reset detected"
 
     def is_video_cooling(self, acc: dict, now: float | None = None) -> bool:
         cur = now if now is not None else time.time()
@@ -1450,6 +1820,26 @@ class Store:
             now = int(time.time())
             dur = self._parse_duration_sec(duration_sec)
             events_7d = self._prune_video_events_7d(a, now)
+            cur_vcs = int(a.get("video_cycle_start") or 0)
+            cur_floor = int(a.get("video_cycle_floor_ts") or 0)
+            eff_floor = cur_floor if 0 < cur_floor <= now else 0
+            active_prior = [(t, d) for t, d in events_7d if t >= eff_floor] if eff_floor > 0 else events_7d
+            if cur_vcs > 0 and (cur_vcs + self.VIDEO_7D_WINDOW_SEC) > now and active_prior and active_prior[-1][0] < cur_vcs:
+                cur_vcs = 0
+                a["video_cycle_start"] = 0
+                a["video_cycle_anchored"] = False
+            recovered_from_7d = (
+                (int(a.get("video_quota_hit_at") or 0) > 0 or int(a.get("video_quota_streak") or 0) > 0)
+                and self._is_weekly_cooldown_reason(a.get("video_cooldown_reason") or "")
+            )
+            cycle_expired = cur_vcs > 0 and (cur_vcs + self.VIDEO_7D_WINDOW_SEC) <= now
+            floor_passed = eff_floor > 0 and cur_vcs < eff_floor
+            if recovered_from_7d or cycle_expired or floor_passed or (cur_vcs <= 0 and not active_prior):
+                a["video_cycle_start"] = now
+                a["video_cycle_anchored"] = True
+            elif cur_vcs <= 0 and active_prior:
+                a["video_cycle_start"] = active_prior[0][0]
+                a["video_cycle_anchored"] = False
             events_7d.append((now, dur))
             a["video_timestamps"] = [t for t, _ in events_7d]
             a["video_events"] = [[t, d] for t, d in events_7d]
@@ -1459,7 +1849,7 @@ class Store:
             a["video_quota_hit_at"] = 0
             a["video_timeout_streak"] = 0
             self._index_account(a, now=now)
-            self._db_upsert_account(a)
+            self._mark_account_dirty_locked(aid)
 
     @staticmethod
     def _summarize_cooldown_reason(reason: str, mode: str = "quota") -> str:
@@ -1506,20 +1896,15 @@ class Store:
             if not a:
                 return int(until)
             events_7d = self._prune_video_events_7d(a, now)
-            cycle_start, _cycle_end = self._video_cycle_bounds(a, now)
+            cycle_start, cycle_end = self._video_cycle_bounds(a, now, events_7d)
             events_cycle = self._filter_cycle_events(events_7d, cycle_start)
-            q = a.get("quota")
-            raw_reset = int(q.get("weekly_reset_at") or 0) if isinstance(q, dict) and q.get("found") else 0
             vts_7d = [t for t, _ in events_7d]
-            vts_cycle = [t for t, _ in events_cycle]
-            sum_cycle_sec = sum(d for _, d in events_cycle)
             a["video_timestamps"] = vts_7d
             if events_7d or a.get("video_events"):
                 a["video_events"] = [[t, d] for t, d in events_7d]
             cutoff_24h = now - self.VIDEO_WINDOW_SEC
             vts = [t for t in vts_7d if t > cutoff_24h]
             rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
-            rolling_7d_wake = (min(vts_cycle) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts_cycle else 0
             short_reason = self._summarize_cooldown_reason(reason, mode)
 
             if mode == "region":
@@ -1529,22 +1914,7 @@ class Store:
                 a["video_quota_streak"] = streak
                 a["video_quota_hit_at"] = now
                 if short_reason == "7-day video limit reached":
-                    if raw_reset > now:
-                        until = min(raw_reset + self.VIDEO_QUOTA_BUFFER_SEC, now + self.VIDEO_7D_WINDOW_SEC)
-                    elif raw_reset > 0 and (now - raw_reset) <= 3600:
-                        # Reset time just passed; Meta's reset job may lag slightly, so avoid locking for 7 days.
-                        until = now + self.VIDEO_QUOTA_MIN_COOLDOWN
-                    else:
-                        esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[min(streak - 1, len(self.VIDEO_7D_COOLDOWN_STEPS) - 1)]
-                        if streak == 1 and rolling_7d_wake > now:
-                            if rolling_7d_wake - now < esc_7d:
-                                until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
-                            elif len(vts_cycle) >= self.VIDEO_7D_TRACKED_MIN or sum_cycle_sec >= self.VIDEO_7D_TRACKED_MIN_SEC:
-                                until = min(rolling_7d_wake, now + 24 * 3600)
-                            else:
-                                until = now + esc_7d
-                        else:
-                            until = now + esc_7d
+                    until = self._compute_7d_cooldown_until(a, now, events_cycle, cycle_end, streak)
                 else:
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
                     if streak == 1 and rolling_wake > now:
@@ -1574,7 +1944,7 @@ class Store:
             a["note"] = f"{tag} until {wake_str} (24h: {len(vts)}){suffix}"
             a["checked_at"] = now
             self._index_account(a, now=now)
-            self._db_upsert_account(a)
+            self._mark_account_dirty_locked(aid)
             return int(until)
 
     def clear_video_cooldown(self, aid: str) -> bool:
@@ -1600,8 +1970,20 @@ class Store:
             )):
                 a["note"] = "Video cooldown cleared"
             self._index_account(a, now=now)
-            self._db_upsert_account(a)
-            return True
+            self._account_seq_gen += 1
+            dirty_seq = self._account_seq_gen
+            self._account_dirty_seq.pop(aid, None)
+            self._dirty_account_ids.discard(aid)
+            acc_seq = self._account_seq.get(aid, len(self.accounts))
+            payload = json.dumps(a, ensure_ascii=False, separators=(",", ":"))
+        with self._db_lock, self._db:
+            self._db.execute(
+                "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                (aid, acc_seq, payload),
+            )
+            self._persisted_account_seq[aid] = dirty_seq
+        return True
 
     def seed_video_history_from_tasks(self):
         """Seed rolling 7d/24h video timestamps, durations, and active cooldown state from task history."""
@@ -1648,22 +2030,35 @@ class Store:
                 merged = list(self._prune_video_events_7d(a, now))
                 existing_len = len(merged)
                 matched_slots: set[int] = set()
+                drop_slots: set[int] = set()
                 for comp_ts, created_ts, dur in sorted(by_acc_ok.get(aid, []), key=lambda item: item[0]):
-                    matched_idx = None
+                    comp_idx = None
+                    created_idx = None
                     for m_idx in range(existing_len):
-                        if m_idx in matched_slots:
+                        if m_idx in matched_slots or m_idx in drop_slots:
                             continue
                         ex_ts, _ = merged[m_idx]
-                        if abs(ex_ts - comp_ts) <= 15 or (created_ts > 0 and abs(ex_ts - created_ts) <= 5):
-                            matched_idx = m_idx
-                            break
-                    if matched_idx is not None:
-                        matched_slots.add(matched_idx)
-                        ex_ts, ex_dur = merged[matched_idx]
+                        if comp_idx is None and abs(ex_ts - comp_ts) <= 15:
+                            comp_idx = m_idx
+                        elif created_ts > 0 and comp_ts - created_ts > 15 and created_idx is None and abs(ex_ts - created_ts) <= 5:
+                            created_idx = m_idx
+                    if comp_idx is not None:
+                        matched_slots.add(comp_idx)
+                        if created_idx is not None:
+                            # Pre-v2.1.0 restarts could seed created_at alongside completion updated_at.
+                            drop_slots.add(created_idx)
+                        ex_ts, ex_dur = merged[comp_idx]
                         if not had_saved_events and ex_dur == self.DEFAULT_VIDEO_DURATION_SEC and dur != ex_dur:
-                            merged[matched_idx] = (ex_ts, dur)
+                            merged[comp_idx] = (ex_ts, dur)
+                    elif created_idx is not None:
+                        matched_slots.add(created_idx)
+                        ex_ts, ex_dur = merged[created_idx]
+                        if not had_saved_events and ex_dur == self.DEFAULT_VIDEO_DURATION_SEC and dur != ex_dur:
+                            merged[created_idx] = (ex_ts, dur)
                     else:
                         merged.append((comp_ts, dur))
+                if drop_slots:
+                    merged = [item for m_idx, item in enumerate(merged) if m_idx not in drop_slots]
                 merged.sort(key=lambda pair: pair[0])
                 merged_ts = [t for t, _ in merged]
                 merged_ev = [[t, d] for t, d in merged]
@@ -1673,19 +2068,63 @@ class Store:
                 if (merged_ev or a.get("video_events")) and merged_ev != (a.get("video_events") or []):
                     a["video_events"] = merged_ev
                     acc_changed = True
+                if merged_ts and not a.get("video_cycle_anchored"):
+                    cur_vcs = int(a.get("video_cycle_start") or 0)
+                    eff_floor = int(a.get("video_cycle_floor_ts") or 0)
+                    eff_floor = eff_floor if 0 < eff_floor <= now else 0
+                    first_active = next((t for t in merged_ts if t >= eff_floor), 0)
+                    if cur_vcs > 0 and first_active > 0 and first_active < cur_vcs:
+                        a["video_cycle_start"] = first_active
+                        acc_changed = True
+
+                # Normalize legacy non-English cooldown reasons and tighten stale 7-day locks past cycle end.
+                raw_cd_reason = str(a.get("video_cooldown_reason") or "")
+                cur_until = int(a.get("video_cooldown_until") or 0)
+                if raw_cd_reason:
+                    if cur_until <= now:
+                        a["video_cooldown_reason"] = ""
+                        acc_changed = True
+                    else:
+                        norm_reason = self._summarize_cooldown_reason(raw_cd_reason, "quota")
+                        if norm_reason != raw_cd_reason:
+                            a["video_cooldown_reason"] = norm_reason
+                            acc_changed = True
 
                 merged_24h = [t for t in merged_ts if t > cutoff_24h]
-                cycle_start, cycle_end = self._video_cycle_bounds(a, now)
+                cycle_start, cycle_end = self._video_cycle_bounds(a, now, merged)
                 merged_cycle = self._filter_cycle_events(merged, cycle_start)
                 sum_cycle_sec = sum(d for _, d in merged_cycle)
-                q_seed = a.get("quota")
-                raw_reset = int(q_seed.get("weekly_reset_at") or 0) if isinstance(q_seed, dict) and q_seed.get("found") else 0
+                if (
+                    cur_until > now
+                    and a.get("video_cooldown_reason") == "7-day video limit reached"
+                    and cycle_end > 0
+                    and (
+                        bool(a.get("video_cycle_anchored"))
+                        or sum_cycle_sec >= self.VIDEO_7D_TRACKED_MIN_SEC
+                        or len(merged_cycle) >= self.VIDEO_7D_TRACKED_MIN
+                    )
+                ):
+                    target_until = cycle_end + self.VIDEO_QUOTA_BUFFER_SEC
+                    if target_until <= now:
+                        a["video_cooldown_until"] = 0
+                        a["video_cooldown_reason"] = ""
+                        a["video_quota_streak"] = 0
+                        a["video_quota_hit_at"] = 0
+                        cur_until = 0
+                        acc_changed = True
+                    elif cur_until > target_until:
+                        a["video_cooldown_until"] = int(target_until)
+                        cur_until = int(target_until)
+                        wake_fmt = "%m-%d %H:%M" if (target_until - now) >= 18 * 3600 else "%H:%M"
+                        wake_str = time.strftime(wake_fmt, time.localtime(target_until))
+                        a["note"] = f"Video cooldown until {wake_str} (24h: {len(merged_24h)}): 7-day video limit reached"
+                        acc_changed = True
+
                 has_cycle_anchor = cycle_end > now or int(a.get("video_cycle_floor_ts") or 0) > 0
                 latest = by_acc_latest.get(aid)
                 if latest and latest.get("status") == "failed":
                     fts = int(latest.get("updated_at") or latest.get("created_at") or 0)
                     cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
-                    cur_until = int(a.get("video_cooldown_until") or 0)
                     err_txt = str(latest.get("error") or "")
                     if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         err_low = err_txt.lower()
@@ -1701,26 +2140,11 @@ class Store:
                                 err_txt, "quota" if is_quota else "timeout",
                             )
                             rolling_wake = (min(merged_24h) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged_24h else 0
-                            cycle_ts = [t for t, _ in merged_cycle]
-                            rolling_7d_wake = (min(cycle_ts) + self.VIDEO_7D_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if cycle_ts else 0
                             if is_quota and short_reason == "7-day video limit reached":
                                 if has_cycle_anchor and fts < cycle_start:
                                     until = 0
-                                elif raw_reset > now:
-                                    until = min(raw_reset + self.VIDEO_QUOTA_BUFFER_SEC, now + self.VIDEO_7D_WINDOW_SEC)
-                                elif raw_reset > 0 and (now - raw_reset) <= 3600:
-                                    until = now + self.VIDEO_QUOTA_MIN_COOLDOWN
                                 else:
-                                    esc_7d = self.VIDEO_7D_COOLDOWN_STEPS[0]
-                                    if rolling_7d_wake > now and (rolling_7d_wake - now) < esc_7d:
-                                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, rolling_7d_wake)
-                                    elif rolling_7d_wake > now and (
-                                        len(cycle_ts) >= self.VIDEO_7D_TRACKED_MIN
-                                        or sum_cycle_sec >= self.VIDEO_7D_TRACKED_MIN_SEC
-                                    ):
-                                        until = min(rolling_7d_wake, now + 24 * 3600)
-                                    else:
-                                        until = fts + esc_7d
+                                    until = self._compute_7d_cooldown_until(a, now, merged_cycle, cycle_end, streak=1)
                             elif rolling_wake > now:
                                 until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
                                             min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN))
@@ -1739,7 +2163,7 @@ class Store:
                 if acc_changed:
                     changed_rows.append((aid, idx, json.dumps(a, ensure_ascii=False, separators=(",", ":"))))
             if changed_rows:
-                with self._db:
+                with self._db_lock, self._db:
                     self._db.executemany(
                         "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
                         "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
@@ -1802,7 +2226,8 @@ class Store:
                 self._save_accounts(debounced=True, account=acc)
             return acc
 
-    def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
+    def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = "", *,
+                        block_reason: str | None = None):
         """When ok=None, record an unconfirmed probe while preserving prior health, keep-alive time, and expiry."""
         with _LOCK:
             self._ensure_index()
@@ -1813,17 +2238,21 @@ class Store:
             if ok is not None:
                 a["ok"] = ok
             if ok is True:
+                a["block_reason"] = ""
                 a["last_keepalive"] = now_ts
                 # ponytail: trust only actual cookie expiry or the original import anchor, never extend 48h on probe success.
                 a["expires_at"] = account_expiry(
                     a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
+            elif ok is False and block_reason is not None:
+                a["block_reason"] = str(block_reason)
             if note:
                 a["note"] = note[:500]
             a["checked_at"] = now_ts
             self._index_account(a, now=now_ts)
-            self._db_upsert_account(a)
+            self._mark_account_dirty_locked(aid)
 
-    def mark(self, aid: str, ok: bool, note: str = ""):
+    def mark(self, aid: str, ok: bool, note: str = "", *,
+             block_reason: str | None = None):
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
@@ -1831,19 +2260,23 @@ class Store:
                 return
             now_ts = int(time.time())
             a["ok"] = ok
+            if ok is True:
+                a["block_reason"] = ""
+            elif block_reason is not None:
+                a["block_reason"] = str(block_reason)
             # Keep active video cooldown note intact when Image/Chat succeeds on the same account.
             if note or not (ok is True and self.is_video_cooling(a, now_ts)):
                 a["note"] = note[:500]
             a["checked_at"] = now_ts
             self._index_account(a, now=now_ts)
-            self._db_upsert_account(a)
+            self._mark_account_dirty_locked(aid)
 
     def get_account(self, aid: str) -> dict | None:
         with _LOCK:
             self._ensure_index()
             return self._accounts_by_id.get(aid)
 
-    def update_account(self, aid: str, **kw) -> dict | None:
+    def update_account(self, aid: str, *, debounced: bool = False, **kw) -> dict | None:
         """Update label, enabled flag, cookies, expiry, etc.; fields set to None are skipped.
 
         Passing cookies_exp recomputes expires_at automatically.
@@ -1862,9 +2295,32 @@ class Store:
                 kw["cookies"], _ = clean_auth_cookies(kw["cookies"], None)
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
                 _, kw["cookies_exp"] = clean_auth_cookies(None, kw["cookies_exp"])
+            if "credentials" in kw and kw["credentials"] is not None:
+                raw_creds = kw.pop("credentials")
+                cred_email = str(raw_creds.get("email") or "").strip() if isinstance(raw_creds, dict) else ""
+                cred_pw = str(raw_creds.get("password") or "") if isinstance(raw_creds, dict) else ""
+                cred_otp_url = str(raw_creds.get("otp_url") or "").strip() if isinstance(raw_creds, dict) else ""
+                cred_email_otp = bool(raw_creds.get("email_otp")) if isinstance(raw_creds, dict) else False
+                if cred_email and (cred_pw or cred_otp_url or cred_email_otp):
+                    cred_doc = {
+                        "email": cred_email,
+                        "password": cred_pw,
+                        "totp_secret": str(raw_creds.get("totp_secret") or "").strip(),
+                    }
+                    if cred_otp_url:
+                        cred_doc["otp_url"] = cred_otp_url
+                    if cred_email_otp:
+                        cred_doc["email_otp"] = True
+                    a["credentials"] = cred_doc
+                else:
+                    a.pop("credentials", None)
             for k, v in kw.items():
                 if v is not None or k == "ok":
                     a[k] = v
+            if "block_reason" not in kw and (
+                kw.get("ok") is True or ("cookies" in kw and kw.get("ok") is None)
+            ):
+                a["block_reason"] = ""
             if "quota" in kw and kw["quota"] is not None:
                 self._apply_quota_reset_signals(a, old_quota, kw["quota"], int(time.time()))
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
@@ -1876,12 +2332,27 @@ class Store:
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
             self._index_account(a)
-            self._db_upsert_account(a)
-            self._write_accounts_backup()
-            return a
+            if debounced:
+                self._mark_account_dirty_locked(aid)
+                return a
+            self._account_seq_gen += 1
+            dirty_seq = self._account_seq_gen
+            self._account_dirty_seq.pop(aid, None)
+            self._dirty_account_ids.discard(aid)
+            acc_seq = self._account_seq.get(aid, len(self.accounts))
+            payload = json.dumps(a, ensure_ascii=False, separators=(",", ":"))
+        with self._db_lock, self._db:
+            self._db.execute(
+                "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                (aid, acc_seq, payload),
+            )
+            self._persisted_account_seq[aid] = dirty_seq
+        self._write_accounts_backup()
+        return a
 
     def update_quota(self, aid: str, quota: dict) -> dict | None:
-        """Update cached quota with a single-row SQLite upsert (avoids full JSON backup on hot path)."""
+        """Update cached quota with coalesced SQLite persistence (avoids disk fsync under _LOCK)."""
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
@@ -1891,13 +2362,16 @@ class Store:
             a["quota"] = quota
             self._apply_quota_reset_signals(a, old_quota, quota, int(time.time()))
             self._index_account(a)
-            self._db_upsert_account(a)
+            self._mark_account_dirty_locked(aid)
             return a
 
     def bulk_update_accounts(self, updates: list[tuple[str, dict]]) -> None:
-        """Apply many account field updates in one SQLite transaction and one backup write."""
+        """Apply many account field updates in one SQLite transaction and one backup write outside _LOCK."""
         if not updates:
             return
+        rows: list[tuple[str, int, str]] = []
+        applied_seqs: list[tuple[str, int]] = []
+        backup_raw: str | None = None
         with _LOCK:
             self._ensure_index()
             dirty: set[str] = set()
@@ -1915,28 +2389,54 @@ class Store:
                 self._index_account(a, now=now_ts)
                 dirty.add(aid)
             if dirty:
-                self._db_upsert_accounts_batch(dirty)
-                self._write_accounts_backup()
+                for aid in dirty:
+                    acc = self._accounts_by_id.get(aid)
+                    if acc is None:
+                        continue
+                    self._account_seq_gen += 1
+                    dseq = self._account_seq_gen
+                    self._account_dirty_seq.pop(aid, None)
+                    self._dirty_account_ids.discard(aid)
+                    rows.append((aid, self._account_seq.get(aid, 0), json.dumps(acc, ensure_ascii=False, separators=(",", ":"))))
+                    applied_seqs.append((aid, dseq))
+        if rows:
+            with self._db_lock, self._db:
+                self._db.executemany(
+                    "INSERT INTO accounts (id, seq, payload) VALUES (?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, payload=excluded.payload",
+                    rows,
+                )
+                for aid, dseq in applied_seqs:
+                    self._persisted_account_seq[aid] = dseq
+            self._write_accounts_backup()
 
     def stats(self) -> dict:
         with _LOCK:
-            now = int(time.time())
-            total = len(self.accounts)
-            enabled = sum(1 for a in self.accounts if a.get("enabled", True))
-            bad = sum(1 for a in self.accounts
-                      if a.get("enabled", True) and a.get("ok") is False)
-            healthy = sum(1 for a in self.accounts
-                          if a.get("enabled", True) and a.get("ok") is True)
-            expiring = sum(1 for a in self.accounts
-                           if a.get("enabled", True)
-                           and a.get("expires_at")
-                           and a["expires_at"] - now < 3 * 86400)
-            expired = sum(1 for a in self.accounts
-                          if a.get("enabled", True)
-                          and a.get("expires_at") and a["expires_at"] <= now)
-            return {"total": total, "enabled": enabled, "disabled": total - enabled,
-                    "healthy": healthy, "error": bad,
-                    "expiring": expiring, "expired": expired}
+            accs = list(self.accounts)
+        now = int(time.time())
+        total = len(accs)
+        enabled = bad = blocked = healthy = expiring = expired = 0
+        expiring_horizon = now + 3 * 86400
+        for a in accs:
+            if not a.get("enabled", True):
+                continue
+            enabled += 1
+            ok = a.get("ok")
+            if ok is True:
+                healthy += 1
+            elif ok is False:
+                bad += 1
+                if self._is_hard_blocked(a):
+                    blocked += 1
+            exp = a.get("expires_at")
+            if exp:
+                if exp <= now:
+                    expired += 1
+                if exp < expiring_horizon:
+                    expiring += 1
+        return {"total": total, "enabled": enabled, "disabled": total - enabled,
+                "healthy": healthy, "error": bad, "blocked": blocked,
+                "expiring": expiring, "expired": expired}
 
     def quota_snapshot(self, limit: int = 50) -> dict:
         """Return pool counts and a bounded account slice under lock."""
@@ -1964,14 +2464,231 @@ class Store:
         }
 
     # ---------- Tasks ----------
-    def _prune_tasks(self) -> list[str]:
-        """Keep all queued/processing tasks and only the newest max_tasks finished records."""
+    @staticmethod
+    def _task_bucket(kind: str | None) -> str:
+        return "video" if kind == "video" else "image"
+
+    def _rebuild_task_index(self) -> None:
+        active = {"image": 0, "video": 0}
+        queued = {"image": 0, "video": 0}
+        finished = 0
+        img_keys: dict[str, str] = {}
+        for tid, t in self.tasks.items():
+            if not isinstance(t, dict):
+                continue
+            st = t.get("status")
+            bucket = self._task_bucket(t.get("kind"))
+            if st in ("queued", "processing"):
+                active[bucket] += 1
+                if st == "queued":
+                    queued[bucket] += 1
+            else:
+                finished += 1
+            ikey = t.get("image_request_key")
+            if ikey:
+                img_keys[ikey] = tid
+        self._active_task_counts = active
+        self._queued_task_counts = queued
+        self._finished_task_count = finished
+        self._image_key_index = img_keys
+        self._tasks_dict_ref = self.tasks
+        self._tasks_len_snap = len(self.tasks)
+
+    def _ensure_task_index(self) -> None:
+        if self._tasks_dict_ref is not self.tasks or len(self.tasks) != self._tasks_len_snap:
+            self._rebuild_task_index()
+
+    def _task_index_add(self, tid: str, t: dict) -> None:
+        st = t.get("status")
+        bucket = self._task_bucket(t.get("kind"))
+        if st in ("queued", "processing"):
+            self._active_task_counts[bucket] += 1
+            if st == "queued":
+                self._queued_task_counts[bucket] += 1
+        else:
+            self._finished_task_count += 1
+        ikey = t.get("image_request_key")
+        if ikey:
+            self._image_key_index[ikey] = tid
+
+    def _task_index_remove(self, tid: str, t: dict) -> None:
+        st = t.get("status")
+        bucket = self._task_bucket(t.get("kind"))
+        if st in ("queued", "processing"):
+            self._active_task_counts[bucket] = max(0, self._active_task_counts[bucket] - 1)
+            if st == "queued":
+                self._queued_task_counts[bucket] = max(0, self._queued_task_counts[bucket] - 1)
+        else:
+            self._finished_task_count = max(0, self._finished_task_count - 1)
+        ikey = t.get("image_request_key")
+        if ikey and self._image_key_index.get(ikey) == tid:
+            self._image_key_index.pop(ikey, None)
+
+    def _mark_task_dirty_locked(self, tid: str) -> int:
+        self._task_seq_gen += 1
+        seq = self._task_seq_gen
+        self._task_dirty_seq[tid] = seq
+        self._task_delete_seq.pop(tid, None)
+        self._dirty_task_ids.add(tid)
+        return seq
+
+    def _mark_tasks_deleted_locked(self, tids: list[str]) -> None:
+        for tid in tids:
+            self._task_seq_gen += 1
+            self._task_delete_seq[tid] = self._task_seq_gen
+            self._task_dirty_seq.pop(tid, None)
+            self._dirty_task_ids.discard(tid)
+
+    def _ensure_task_flusher(self) -> None:
+        if self._task_flusher_started:
+            return
+        self._task_flusher_started = True
+        ref = weakref.ref(self)
+        wake = self._task_flush_event
+
+        def _loop():
+            while True:
+                st = ref()
+                if st is None:
+                    return
+                interval = max(0.02, float(getattr(st, "_task_flush_interval", 0.2)))
+                del st
+                wake.wait(timeout=interval)
+                wake.clear()
+                st = ref()
+                if st is None:
+                    return
+                try:
+                    st._flush_pending_tasks_once()
+                    acc_interval = max(0.05, float(getattr(st, "_account_flush_interval", 0.5)))
+                    now_m = time.monotonic()
+                    if (
+                        len(st._account_dirty_seq) >= int(getattr(st, "_account_flush_batch_size", 2000))
+                        or (now_m - st._last_acc_use_write) >= acc_interval
+                    ):
+                        st._flush_pending_accounts_once()
+                except sqlite3.ProgrammingError:
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Background store flush error: %s", exc)
+                del st
+
+        threading.Thread(target=_loop, name="store-task-flusher", daemon=True).start()
+
+    def _flush_pending_tasks_once(self) -> int:
+        with _LOCK:
+            if not self._task_dirty_seq and not self._task_delete_seq:
+                return 0
+            upsert_items: list[tuple[str, int, str, int, int, str]] = []
+            for tid, seq in list(self._task_dirty_seq.items()):
+                t = self.tasks.get(tid)
+                if not isinstance(t, dict):
+                    self._task_dirty_seq.pop(tid, None)
+                    self._dirty_task_ids.discard(tid)
+                    continue
+                upsert_items.append((
+                    tid,
+                    seq,
+                    str(t.get("status") or ""),
+                    int(t.get("created_at") or 0),
+                    int(t.get("updated_at") or 0),
+                    json.dumps(t, ensure_ascii=False, separators=(",", ":")),
+                ))
+            delete_items = list(self._task_delete_seq.items())
+            seq_horizon = self._task_seq_gen
+
+        if not upsert_items and not delete_items:
+            return 0
+
+        committed = 0
+        with self._db_lock:
+            if self._db is None:
+                return 0
+            sql_upserts = []
+            applied_upserts: list[tuple[str, int]] = []
+            for tid, seq, status, created_at, updated_at, payload in upsert_items:
+                if seq > self._persisted_task_seq.get(tid, 0):
+                    sql_upserts.append((tid, status, created_at, updated_at, payload))
+                    applied_upserts.append((tid, seq))
+            sql_deletes = []
+            applied_deletes: list[tuple[str, int]] = []
+            for tid, seq in delete_items:
+                if seq > self._persisted_task_seq.get(tid, 0):
+                    sql_deletes.append((tid,))
+                    applied_deletes.append((tid, seq))
+            if sql_upserts or sql_deletes:
+                with self._db:
+                    if sql_upserts:
+                        self._db.executemany(
+                            "INSERT INTO tasks (id, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, payload=excluded.payload",
+                            sql_upserts,
+                        )
+                    if sql_deletes:
+                        self._db.executemany("DELETE FROM tasks WHERE id = ?", sql_deletes)
+                for tid, seq in applied_upserts:
+                    self._persisted_task_seq[tid] = seq
+                for tid, seq in applied_deletes:
+                    self._persisted_task_seq[tid] = seq
+                self._task_flush_tx_count += 1
+                committed = len(applied_upserts) + len(applied_deletes)
+                if len(self._persisted_task_seq) > 50000:
+                    cutoff = seq_horizon - 10000
+                    self._persisted_task_seq = {
+                        k: v for k, v in self._persisted_task_seq.items() if v >= cutoff
+                    }
+
+        with _LOCK:
+            for tid, seq, *_ in upsert_items:
+                if self._task_dirty_seq.get(tid, 0) <= seq:
+                    self._task_dirty_seq.pop(tid, None)
+                    self._dirty_task_ids.discard(tid)
+            for tid, seq in delete_items:
+                if self._task_delete_seq.get(tid, 0) <= seq:
+                    self._task_delete_seq.pop(tid, None)
+            self._last_task_disk_write = time.monotonic()
+        return committed
+
+    def active_task_count(self, kind: str | None = None) -> int:
+        with _LOCK:
+            self._ensure_task_index()
+            if kind is None:
+                return self._active_task_counts["image"] + self._active_task_counts["video"]
+            return self._active_task_counts[self._task_bucket(kind)]
+
+    def queued_task_counts(self) -> tuple[int, int]:
+        with _LOCK:
+            self._ensure_task_index()
+            return self._queued_task_counts["image"], self._queued_task_counts["video"]
+
+    def find_task_by_image_key(self, key_hash: str | None) -> dict | None:
+        if not key_hash:
+            return None
+        with _LOCK:
+            self._ensure_task_index()
+            tid = self._image_key_index.get(key_hash)
+            if tid:
+                t = self.tasks.get(tid)
+                if isinstance(t, dict) and t.get("image_request_key") == key_hash:
+                    return t
+                self._rebuild_task_index()
+                tid = self._image_key_index.get(key_hash)
+                return self.tasks.get(tid) if tid else None
+            return None
+
+    def _prune_tasks(self, force: bool = False) -> list[str]:
+        """Keep all queued/processing tasks and only the newest max_tasks finished records.
+        Uses 10% hysteresis slack on steady-state creates so pruning runs in batches instead of sorting every task."""
         max_keep = max(50, int(getattr(self.cfg, "max_tasks", 500) or 500))
+        slack = 0 if force else max(10, min(2000, max_keep // 10))
+        if self._finished_task_count <= (max_keep + slack):
+            return []
         finished = [
             (k, t) for k, t in self.tasks.items()
             if isinstance(t, dict) and t.get("status") not in ("queued", "processing")
         ]
         if len(finished) <= max_keep:
+            self._finished_task_count = len(finished)
             return []
         finished.sort(
             key=lambda kv: (kv[1].get("created_at") or 0, kv[1].get("updated_at") or 0),
@@ -1979,50 +2696,55 @@ class Store:
         )
         drop = [k for k, _ in finished[max_keep:]]
         for k in drop:
-            self.tasks.pop(k, None)
+            removed = self.tasks.pop(k, None)
+            if isinstance(removed, dict):
+                self._task_index_remove(k, removed)
+        self._tasks_len_snap = len(self.tasks)
         return drop
 
-    def create_task(self, kind: str, prompt: str) -> dict:
+    def create_task(self, kind: str, prompt: str, **extra) -> dict:
         with _LOCK:
+            self._ensure_task_index()
             tid = "task_" + uuid.uuid4().hex[:20]
+            now = int(time.time())
             t = {"id": tid, "object": "task", "kind": kind, "prompt": prompt,
-                 "status": "queued", "created_at": int(time.time()),
-                 "updated_at": int(time.time()), "result": None, "error": None}
+                 "status": "queued", "created_at": now,
+                 "updated_at": now, "result": None, "error": None}
+            if extra:
+                t.update(extra)
             self.tasks[tid] = t
+            self._task_index_add(tid, t)
+            self._tasks_len_snap = len(self.tasks)
+            self._mark_task_dirty_locked(tid)
             dropped = self._prune_tasks()
             if dropped:
-                self._db_delete_tasks(dropped)
-            self._db_upsert_task(t)
-            self._last_task_disk_write = time.monotonic()
+                self._mark_tasks_deleted_locked(dropped)
+            self._ensure_task_flusher()
+            if (len(self._task_dirty_seq) + len(self._task_delete_seq)) >= self._task_flush_batch_size:
+                self._task_flush_event.set()
             return t
 
     def update_task(self, tid: str, **kw):
         with _LOCK:
+            self._ensure_task_index()
             t = self.tasks.get(tid)
             if not t:
                 return None
-            old_progress = t.get("progress") or 0
+            idx_changed = (
+                ("status" in kw and kw["status"] != t.get("status"))
+                or ("kind" in kw and kw["kind"] != t.get("kind"))
+                or ("image_request_key" in kw and kw["image_request_key"] != t.get("image_request_key"))
+            )
+            if idx_changed:
+                self._task_index_remove(tid, t)
             t.update(kw)
             t["updated_at"] = int(time.time())
-            progress_only = bool(kw) and set(kw.keys()) <= {"progress", "queue_elapsed"}
-            now_mono = time.monotonic()
-            new_progress = t.get("progress") or 0
-            should_flush = (
-                not progress_only
-                or abs(float(new_progress) - float(old_progress)) >= 20
-                or (now_mono - self._last_task_disk_write) >= 5.0
-            )
-            if should_flush:
-                self._dirty_task_ids.add(tid)
-                dirty_tasks = [self.tasks[k] for k in self._dirty_task_ids if k in self.tasks]
-                if len(dirty_tasks) == 1:
-                    self._db_upsert_task(dirty_tasks[0])
-                elif dirty_tasks:
-                    self._db_upsert_tasks(dirty_tasks)
-                self._dirty_task_ids.clear()
-                self._last_task_disk_write = now_mono
-            else:
-                self._dirty_task_ids.add(tid)
+            if idx_changed:
+                self._task_index_add(tid, t)
+            self._mark_task_dirty_locked(tid)
+            self._ensure_task_flusher()
+            if len(self._task_dirty_seq) >= self._task_flush_batch_size:
+                self._task_flush_event.set()
             return t
 
     def snapshot_tasks(self) -> list[dict]:
@@ -2041,10 +2763,20 @@ class Store:
 
     def delete_task(self, tid: str) -> bool:
         with _LOCK:
-            if tid in self.tasks:
-                del self.tasks[tid]
+            self._ensure_task_index()
+            removed = self.tasks.pop(tid, None)
+            if removed is not None:
+                if isinstance(removed, dict):
+                    self._task_index_remove(tid, removed)
+                self._tasks_len_snap = len(self.tasks)
+                self._task_seq_gen += 1
+                seq = self._task_seq_gen
+                self._task_dirty_seq.pop(tid, None)
+                self._task_delete_seq.pop(tid, None)
                 self._dirty_task_ids.discard(tid)
-                self._db_delete_tasks([tid])
+                with self._db_lock:
+                    self._db_delete_tasks([tid])
+                    self._persisted_task_seq[tid] = seq
                 return True
             return False
 
@@ -2055,6 +2787,16 @@ class Store:
             keep_ids = {t["id"] for t in items[:keep]}
             drop_ids = [k for k in self.tasks if k not in keep_ids]
             self.tasks = {k: v for k, v in self.tasks.items() if k in keep_ids}
+            self._rebuild_task_index()
             self._dirty_task_ids.intersection_update(keep_ids)
-            self._db_delete_tasks(drop_ids)
+            del_seqs = []
+            for tid in drop_ids:
+                self._task_seq_gen += 1
+                del_seqs.append((tid, self._task_seq_gen))
+                self._task_dirty_seq.pop(tid, None)
+                self._task_delete_seq.pop(tid, None)
+            with self._db_lock:
+                self._db_delete_tasks(drop_ids)
+                for tid, seq in del_seqs:
+                    self._persisted_task_seq[tid] = seq
             return len(drop_ids)

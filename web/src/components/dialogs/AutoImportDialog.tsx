@@ -41,6 +41,7 @@ interface AutoImportDialogProps {
 interface ParsedItem {
   email: string
   has_2fa?: boolean
+  has_email_otp?: boolean
   existing_id?: string | null
   proxy?: { server: string } | null
 }
@@ -60,6 +61,11 @@ export function AutoImportDialog({
   const [lines, setLines] = useState("")
   const [upsert, setUpsert] = usePersistedState<boolean>(
     "muse2api_ai_upsert",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [saveCreds, setSaveCreds] = usePersistedState<boolean>(
+    "muse2api_ai_save_creds",
     true,
     (v): v is boolean => typeof v === "boolean"
   )
@@ -154,11 +160,10 @@ export function AutoImportDialog({
   const poolSummary = () => {
     const enabled = proxies.filter(isProxyEligible)
     if (!enabled.length) return tr("ai_pool_empty")
-    const idle = enabled.filter((p) => !(p.assigned_accounts && p.assigned_accounts.length)).length
     const cap = maxAccountsPerProxy || 5
     const total = enabled.length * cap
     const free = enabled.reduce((acc, p) => acc + Math.max(0, cap - (p.assigned_accounts?.length || 0)), 0)
-    return tr("ai_pool_slots", { free, total, idle, enabled: enabled.length })
+    return tr("ai_pool_slots", { free, total, enabled: enabled.length })
   }
 
   const handleValidate = async (rawOverride?: string) => {
@@ -212,6 +217,7 @@ export function AutoImportDialog({
         body: {
           lines,
           upsert_by_label: upsert,
+          save_credentials: saveCreds,
           proxy_mode: proxyMode,
           allow_proxy_sharing: allowShare,
           run_http_test: httpTest,
@@ -266,6 +272,38 @@ export function AutoImportDialog({
 
   const running = job?.status === "running"
 
+  const rowStatusLabel = (st: string): string => {
+    switch (st) {
+      case "pending":
+        return tr("ai_st_pending")
+      case "logging_in":
+        return tr("ai_st_logging_in")
+      case "needs_human":
+        return tr("ai_st_needs_human")
+      case "testing_http":
+        return tr("ai_st_testing_http")
+      case "testing_browser":
+        return tr("ai_st_testing_browser")
+      case "succeeded":
+        return tr("ai_st_succeeded")
+      case "warning":
+        return tr("ai_st_warning")
+      case "failed":
+        return tr("ai_st_failed")
+      case "skipped":
+        return tr("ai_st_skipped")
+      default:
+        return st
+    }
+  }
+
+  const jobStatusLabel = (st: string): string => {
+    if (st === "running") return tr("ai_job_running")
+    if (st === "finished") return tr("ai_job_finished")
+    if (st === "cancelled") return tr("ai_job_cancelled")
+    return st
+  }
+
   const renderStatus = (row: AutoImportRow) => {
     const st = row.status
     const variant =
@@ -280,7 +318,7 @@ export function AutoImportDialog({
               : "secondary"
     return (
       <div className="space-y-1">
-        <Badge variant={variant}>{st}</Badge>
+        <Badge variant={variant}>{rowStatusLabel(st)}</Badge>
         {row.message && (
           <div className="text-[11px] text-muted-foreground leading-snug max-w-[240px] whitespace-normal">
             {translateServerMessage(row.message, lang)}
@@ -345,7 +383,7 @@ export function AutoImportDialog({
               rows={4}
               value={lines}
               onChange={(e) => setLines(e.target.value)}
-              placeholder={"email|pass|2fa\nemail|pass|2fa|socks5://user:pass@host:1080"}
+              placeholder={"email|pass|2fa\nemail|pass|invite_code|cookie\nemail|https://otp.example/read?...|cookie\nemail|https://tempmail.plus/en/?email"}
               className="max-h-36 font-mono text-[13px] leading-relaxed"
               spellCheck={false}
             />
@@ -356,6 +394,14 @@ export function AutoImportDialog({
               <label className="flex items-center gap-2 cursor-pointer">
                 <Checkbox checked={upsert} onCheckedChange={(v) => setUpsert(v === true)} />
                 <span>{tr("opt_ai_upsert")}</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox
+                  checked={saveCreds}
+                  onCheckedChange={(v) => setSaveCreds(v === true)}
+                  data-testid="ai-save-creds-checkbox"
+                />
+                <span>{tr("opt_ai_save_creds")}</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <Checkbox checked={httpTest} onCheckedChange={(v) => setHttpTest(v === true)} />
@@ -410,7 +456,13 @@ export function AutoImportDialog({
           {(job || summaryText) && (
             <div className="shrink-0 text-[13px] text-muted-foreground tabular-nums">
               {job
-                ? `${job.status}: ${job.counts?.succeeded || 0}/${job.counts?.total || 0} OK, ${job.counts?.warning || 0} warn, ${job.counts?.failed || 0} fail`
+                ? tr("ai_summary_line", {
+                    status: jobStatusLabel(job.status),
+                    ok: job.counts?.succeeded || 0,
+                    total: job.counts?.total || 0,
+                    warn: job.counts?.warning || 0,
+                    fail: job.counts?.failed || 0,
+                  })
                 : summaryText}
             </div>
           )}
@@ -444,8 +496,8 @@ export function AutoImportDialog({
                         </div>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
-                        <Badge variant={row.has_2fa ? "success" : "secondary"}>
-                          {row.has_2fa ? "TOTP" : tr("ai_none")}
+                        <Badge variant={row.has_2fa ? "success" : row.has_email_otp ? "info" : "secondary"}>
+                          {row.has_2fa ? "TOTP" : row.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 font-mono text-xs">
@@ -515,8 +567,8 @@ export function AutoImportDialog({
                         </div>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
-                        <Badge variant={it.has_2fa ? "success" : "secondary"}>
-                          {it.has_2fa ? "TOTP" : tr("ai_none")}
+                        <Badge variant={it.has_2fa ? "success" : it.has_email_otp ? "info" : "secondary"}>
+                          {it.has_2fa ? "TOTP" : it.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 font-mono text-xs whitespace-nowrap">

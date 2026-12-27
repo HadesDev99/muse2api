@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.3-brightgreen" alt="Version 2.1.3" />
+  <img src="https://img.shields.io/badge/Version-2.2.0-brightgreen" alt="Version 2.2.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -16,20 +16,22 @@
 
 Chuyển đổi toàn bộ năng lực đa phương thức của **[muse.ai](https://muse.ai/)** (hội thoại AI kèm luồng suy luận, tạo/sửa ảnh Muse Image 2, tạo video Muse Video 2 có âm thanh đồng bộ) thành **API Gateway tương thích OpenAI, Anthropic, Gemini và MCP**.
 
-Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối trực tiếp tới máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256` (không chạy Chromium trên đường nóng), kết hợp **SQLite bền vững + bộ lập lịch chỉ mục `O(1)/O(log N)`**, **kho Proxy WireGuard 1 tiến trình (`wiremux` Rust) / HTTP / SOCKS5** và **Cloudflare Tunnel tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt hàng chục nghìn tài khoản.
+Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối trực tiếp tới máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256` (không chạy Chromium trên đường nóng), kết hợp **SQLite bền vững ghi gom lô + bộ lập lịch chỉ mục `O(1)/O(log N)`**, **kho Proxy WireGuard 1 tiến trình (`wiremux v2.0.2` Rust) / HTTP / SOCKS5** và **Cloudflare Tunnel tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải tới **10.000 tác vụ đồng thời** trên luồng bất đồng bộ không giữ thread Python và quản lý mượt hàng chục nghìn tài khoản.
 
 > **Giao diện Tiếng Việt & English sạch 100%** (mặc định Tiếng Việt, chuyển đổi trực tiếp trên Web Admin hoặc ứng dụng Desktop macOS / Windows), phát triển độc lập từ nền tảng ban đầu của [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
 
 ---
 
-## Tính năng nổi bật (v2.1.3)
+## Tính năng nổi bật (v2.2.0)
 
-- **Rust Tokio Noise Worker & Đường nóng không Chromium**: Hội thoại SSE, tạo/sửa ảnh và tạo video chạy trực tiếp qua bể kết nối WebSocket Noise giữ ấm, tự khởi động lại khi lỗi, hỗ trợ tải tư liệu tới 150 MiB và chỉ dùng Chromium khi đăng nhập có hướng dẫn, tự động nhập hàng loạt hoặc dự phòng.
+- **Kiến trúc bất đồng bộ 10.000 luồng & Rust Noise Worker 64 nhánh (`v2.2.0`)**: Toàn bộ luồng tạo ảnh, tạo video và 4 cổng chat SSE đi thẳng qua cầu nối HTTP keep-alive bất đồng bộ trên `uvloop` (không giữ thread Python khi chờ), `NoisePool` chia 64 shard (16.384 kết nối ấm), bộ nhớ đệm ảnh/video tham chiếu đổ đĩa (`ref_spool`) tránh phình RAM, ghi gom lô SQLite nền và khóa tài khoản `O(1)` hỗ trợ chỉnh nóng `max_concurrency` từ `1 đến 10000`.
+- **Chẩn đoán tài khoản bị chặn, tự đăng nhập lại & thao tác hàng loạt (`v2.2.0`)**: Tự nhận diện trạng thái `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist` và `reactivation` ngay lúc nhập/đăng nhập có hướng dẫn lẫn lúc chạy; lưu thông tin đăng nhập cục bộ để tự đăng nhập lại khi hết phiên (hỗ trợ tự đọc mã OTP 6 số từ `tempmail.plus` và URL OTP); tab Tài khoản hỗ trợ chọn nhiều tài khoản để bật/tắt, cập nhật hạn mức, gỡ tạm nghỉ, tự đăng nhập lại hoặc xóa hàng loạt.
+- **Gia cố Proxy `wiremux v2.0.2` & Khôi phục mạng tự động (`v2.2.0`)**: Nâng cấp sidecar `wiremux` lên `v2.0.2` (chống tái sử dụng handle socket TCP khi đóng đột ngột, chống rò rỉ `SocketSet`, mở đệm TCP 256 KiB / 1024 socket mỗi tunnel, giữ bộ nhớ đệm DNS cũ 30 phút khi DNS ngoài chập chờn và chủ động bắt tay lại WireGuard); tầng vận chuyển tự phân biệt lỗi proxy với lỗi tài khoản để xoay proxy/tài khoản sạch thay vì đứt tác vụ.
 - **Hạn mức & Dung lượng Video theo giây chuẩn chu kỳ tuần (`v2.1.0`)**: Đo trực tiếp thời lượng thật từ phần header file MP4/WebM (không nạp cả file vào RAM), bám đúng mốc `weekly_reset_at` của từng tài khoản từ Meta (tự tịnh tiến khi tắt máy qua ngày reset và tự phát hiện server reset sớm giữa tuần). Bộ điều phối ưu tiên tài khoản tiêu ít giây nhất; tab Pool hiển thị thẻ **Dung lượng video 7 ngày** theo giây khả dụng trên tổng sức chứa, số giây sắp hồi trong 24 giờ tới, cảnh báo sắp chạm trần và ô chỉnh trần mặc định `120s/acc`.
 - **Studio chạy song song & Media đa phương thức**: Hỗ trợ `muse-image-2.0` (2K) và `muse-video-2.0` (clip đơn **4 đến 30 giây**, 720p, 24fps, âm thanh gốc, đủ 6 tỉ lệ khung hình, thẻ `@Image1` / `@Video1` / `@Audio1`, chế độ `edit` / `extend`). Studio hỗ trợ chạy song song `1 đến 20` luồng, nhập nhiều dòng prompt theo lô và tách riêng ngân sách chờ hàng đợi với thời gian xử lý thực để không cắt sớm job xếp hàng lâu.
 - **Tương thích trọn bộ AI Coding Agent, SDK & MCP**: Hỗ trợ `/v1/chat/completions`, `/v1/responses` (+ `/compact` + `function_call`), `/v1/messages` (+ `/count_tokens`), Gemini gốc `/v1beta/models` (`:generateContent`, `:streamGenerateContent`) và MCP Server `POST /mcp` / Stdio (`ask_muse`, `muse_generate_image`, `muse_edit_image`, `muse_generate_video`, `muse_quota`). Tích hợp Tool Calling bảo vệ nonce theo phiên, xuất JSON chuẩn lược đồ (`json_schema`), tách luồng suy luận (`reasoning_content` / `thinking`), bộ nhớ đệm phiên chat nhiều lượt (`ThreadCache`), nén đầu ra tool RTK và cài 1 chạm cho 6 AI CLI trong tab Tài liệu. Xem báo cáo thực tế **13 Agent & 5 SDK đạt 100% PASS** tại [docs/AGENT_COMPATIBILITY_REPORT.md](docs/AGENT_COMPATIBILITY_REPORT.md).
 - **Kho Proxy 4 lớp chất lượng & Cloudflare Tunnel tích hợp**: Hỗ trợ WireGuard `.conf` ghép kênh trong 1 tiến trình Rust duy nhất qua **[wiremux](https://github.com/HadesDev99/wiremux)** (chỉ ~1 MB binary, ~4 đến 6 MB RAM cho hàng chục đến cả trăm tunnel, tra cứu DNS trực tiếp trong tunnel, hot-reload không rớt kết nối, hỗ trợ cả HTTP lẫn SOCKS5) cùng proxy HTTP/SOCKS5 bên ngoài, kiểm tra IP 4 lớp kèm tự cách ly và chuyển tài khoản sang proxy sạch, tùy chỉnh `1 đến 1000` tài khoản mỗi proxy. Tích hợp Quick Tunnel 1 chạm và Custom Domain OAuth (mặc định chỉ mở API, chặn truy cập trang quản trị từ xa).
-- **Lưu trữ bền vững & Cài đặt nóng không cần khởi động lại**: Mặc định dùng SQLite chế độ ghi thẳng `DELETE` (`synchronous=FULL`) chống hỏng file trên Docker VirtioFS kèm bản sao lưu nguyên tử `muse2api.accounts.backup.json` tự phục hồi; Reset VM và đọc hạn mức thuần HTTP; toàn bộ cài đặt vận hành (bao gồm `max_concurrency` `1 đến 1000`, `queue_timeout`, Tool Calling, MCP, RTK) chỉnh nóng và lưu bền vững tại `data/runtime-settings.json`.
+- **Lưu trữ bền vững & Cài đặt nóng không cần khởi động lại**: Mặc định dùng SQLite chế độ ghi thẳng `DELETE` (`synchronous=FULL`) chống hỏng file trên Docker VirtioFS kèm bản sao lưu nguyên tử `muse2api.accounts.backup.json` tự phục hồi; Reset VM và đọc hạn mức thuần HTTP; toàn bộ cài đặt vận hành (bao gồm `max_concurrency` `1 đến 10000`, `queue_timeout`, Tool Calling, MCP, RTK) chỉnh nóng và lưu bền vững tại `data/runtime-settings.json`.
 - **Gia cố bảo mật mặc định**: So khớp API Key thời gian hằng số (`hmac.compare_digest`), header `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox` trên `/v1/media/*`, chặn đọc tệp cục bộ / SSRF mặc định, khóa quyền `chmod 600` cho `.env`, và Docker mặc định chỉ lắng nghe `127.0.0.1`.
 
 ---
@@ -278,7 +280,7 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | `MUSE2API_PUBLIC_BASE` | Trống | URL công khai bên ngoài (ví dụ `https://api.yourdomain.com`) |
 | `MUSE2API_TRANSPORT` | `auto` | Kênh kết nối: `auto` (ưu tiên Noise, dự phòng Chromium), `noise`, hoặc `browser` |
 | `MUSE2API_RUST_WORKER` / `..._PORT` | `1` / `18619` | Bật/tắt và cổng loopback nội bộ của Rust Tokio Noise Worker |
-| `MUSE2API_CONCURRENCY` | `8` (`1000` Docker) | Số tác vụ đồng thời tối đa (chỉnh nóng `1 đến 1000` trong Cài đặt) |
+| `MUSE2API_CONCURRENCY` | `8` (`10000` Docker) | Số tác vụ đồng thời tối đa (chỉnh nóng `1 đến 10000` trong Cài đặt) |
 | `MUSE2API_IMAGE_TIMEOUT` / `VIDEO` / `CHAT` | `240` / `600` / `300` | Giới hạn thời gian xử lý từng loại tác vụ (giây) |
 | `MUSE2API_DB_PATH` | `data/muse2api.db` | Đường dẫn tệp cơ sở dữ liệu SQLite |
 | `MUSE2API_MAX_TASKS` | `500` (`2000` Docker) | Số bản ghi tác vụ tối đa giữ trong lịch sử |
@@ -339,7 +341,7 @@ Toàn bộ trạng thái cần sao lưu nằm trong `.env` và thư mục `data/
 Chạy toàn bộ bộ kiểm thử offline chuẩn trước khi commit hoặc mở PR (không cần tài khoản thật hay mạng ngoài):
 
 ```bash
-# Toàn bộ chuỗi kiểm thử (version sync, admin.html, bản dịch, lỗi API, Studio polling, Rust worker, 25 bộ test Python)
+# Toàn bộ chuỗi kiểm thử (version sync, admin.html, bản dịch, lỗi API, Studio polling, Rust worker, 29 bộ test Python)
 python3 tools/release.py check --skip-layout --use-current-python
 
 # Chạy kèm kiểm thử giao diện thật trên Chromium (5 cỡ màn hình, VI/EN)

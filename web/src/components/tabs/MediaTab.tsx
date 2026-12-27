@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { CheckSquare, Download, ExternalLink, Play, RefreshCw, Trash2 } from "lucide-react"
+import { CheckSquare, Download, ExternalLink, Play, RefreshCw, Search, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
 import type { MediaPreviewItem } from "@/components/dialogs/MediaPreviewDialog"
@@ -7,6 +7,7 @@ import { PaginationBar } from "@/components/PaginationBar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Input } from "@/components/ui/input"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { ApiFn } from "@/lib/api"
 import type { TextKey } from "@/lib/i18n"
@@ -29,6 +30,7 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
     "all",
     (v): v is "all" | "video" | "image" => v === "all" || v === "video" || v === "image"
   )
+  const [search, setSearch] = useState("")
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = usePersistedState<number>(
@@ -37,9 +39,18 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
     (v): v is number => typeof v === "number" && [12, 24, 48].includes(v)
   )
 
-  const filtered = useMemo(
-    () => (kind === "all" ? media : media.filter((m) => m.kind === kind)),
-    [media, kind]
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return media.filter((m) => {
+      if (kind !== "all" && m.kind !== kind) return false
+      if (q && !m.name.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [media, kind, search])
+
+  const totalBytes = useMemo(
+    () => filtered.reduce((sum, m) => sum + (m.bytes || 0), 0),
+    [filtered]
   )
 
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -92,7 +103,7 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
   return (
     <div className="rounded-xl border bg-card shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <Tabs
             value={kind}
             onValueChange={(v) => {
@@ -109,6 +120,28 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
           <Badge variant="secondary" className="tabular-nums">
             {filtered.length}
           </Badge>
+          {totalBytes > 0 && (
+            <Badge
+              variant="outline"
+              data-testid="media-total-size"
+              className="font-mono text-[11px] font-normal tabular-nums text-muted-foreground"
+            >
+              {tr("media_total_size", { size: fmtBytes(totalBytes) })}
+            </Badge>
+          )}
+          <div className="relative min-w-[160px] max-w-[220px]">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value)
+                setPage(1)
+              }}
+              placeholder={tr("search_media")}
+              data-testid="media-search-input"
+              className="h-8 pl-8 text-xs bg-background"
+            />
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -183,7 +216,22 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
                       <button
                         type="button"
                         data-play-video
-                        onClick={() => onPreview({ kind: "video", title: m.name, url: m.url })}
+                        onClick={() =>
+                          onPreview({
+                            kind: "video",
+                            title: m.name,
+                            url: m.url,
+                            onDelete: () =>
+                              onConfirm({
+                                title: tr("confirm_title"),
+                                message: tr("confirm_delete_media", { name: m.name }),
+                                confirmLabel: tr("btn_delete"),
+                                cancelLabel: tr("btn_cancel"),
+                                destructive: true,
+                                onConfirm: () => deleteNames([m.name]),
+                              }),
+                          })
+                        }
                         className="relative flex size-full items-center justify-center cursor-pointer"
                         aria-label={m.name}
                       >
@@ -206,7 +254,22 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
                     ) : (
                       <button
                         type="button"
-                        onClick={() => onPreview({ kind: "image", title: m.name, url: m.url })}
+                        onClick={() =>
+                          onPreview({
+                            kind: "image",
+                            title: m.name,
+                            url: m.url,
+                            onDelete: () =>
+                              onConfirm({
+                                title: tr("confirm_title"),
+                                message: tr("confirm_delete_media", { name: m.name }),
+                                confirmLabel: tr("btn_delete"),
+                                cancelLabel: tr("btn_cancel"),
+                                destructive: true,
+                                onConfirm: () => deleteNames([m.name]),
+                              }),
+                          })
+                        }
                         className="size-full cursor-pointer"
                       >
                         <img src={m.url} loading="lazy" alt={m.name} className="size-full object-cover" />
@@ -277,7 +340,7 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
         <PaginationBar
           total={filtered.length}
           allTotal={media.length}
-          hasFilter={kind !== "all"}
+          hasFilter={kind !== "all" || Boolean(search.trim())}
           page={safePage}
           pageSize={pageSize}
           pageSizes={[12, 24, 48]}

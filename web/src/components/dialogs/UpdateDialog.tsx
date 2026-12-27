@@ -258,11 +258,13 @@ export function UpdateDialog({
   onUpgradeNow,
 }: UpdateDialogProps) {
   const [showEarlier, setShowEarlier] = useState(false)
+  const [showCommits, setShowCommits] = useState(false)
   const [toggled, setToggled] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     if (!open) {
       setShowEarlier(false)
+      setShowCommits(false)
       setToggled({})
     }
   }, [open])
@@ -336,13 +338,11 @@ export function UpdateDialog({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-3.5">
             <div className="min-w-0">
               <div className="text-xs text-muted-foreground">{tr("upd_installed")}</div>
-              <div className="mt-1 font-mono text-sm font-medium break-words">
+              <div
+                className="mt-1 font-mono text-sm font-medium break-words"
+                title={!isDesktop && status?.local_sha ? `SHA: ${status.local_sha}` : undefined}
+              >
                 {`v${localVer}`}
-                {!isDesktop && status?.local_sha ? (
-                  <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                    {`(${status.local_sha})`}
-                  </span>
-                ) : null}
               </div>
             </div>
             <div className="min-w-0">
@@ -352,13 +352,9 @@ export function UpdateDialog({
                   "mt-1 font-mono text-sm font-medium break-words",
                   info.notify && "text-amber-600 dark:text-amber-400"
                 )}
+                title={!isDesktop && status?.remote_sha ? `SHA: ${status.remote_sha}` : undefined}
               >
                 {remoteVer ? `v${remoteVer}` : tr("expiry_unknown")}
-                {!isDesktop && status?.remote_sha ? (
-                  <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                    {`(${status.remote_sha})`}
-                  </span>
-                ) : null}
               </div>
             </div>
             <div className="sm:col-span-2 pt-2 border-t text-xs break-words">
@@ -503,28 +499,42 @@ export function UpdateDialog({
           )}
 
           {!isDesktop && status?.recent_commits && status.recent_commits.length > 0 && (
-            <div className="space-y-2 min-w-0">
-              <div className="font-medium text-foreground">{tr("upd_commits")}</div>
-              <div className="min-w-0 overflow-hidden rounded-lg border divide-y">
-                {status.recent_commits.slice(0, 5).map((c) => (
-                  <div key={c.sha} className="flex min-w-0 items-center gap-2.5 px-3.5 py-2">
-                    <a
-                      href={c.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono text-xs text-blue-500 hover:underline shrink-0"
-                    >
-                      {c.sha}
-                    </a>
-                    <span className="min-w-0 truncate flex-1 text-foreground/90" title={c.message}>
-                      {c.message}
-                    </span>
-                    <span className="font-mono text-xs text-muted-foreground shrink-0">
-                      {(c.date || "").slice(0, 10)}
-                    </span>
-                  </div>
-                ))}
-              </div>
+            <div className="space-y-2 min-w-0 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowCommits((v) => !v)}
+                aria-expanded={showCommits}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+              >
+                {showCommits ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronRight className="size-3.5" />
+                )}
+                <span>{`${tr("upd_commits")} (${Math.min(5, status.recent_commits.length)})`}</span>
+              </button>
+              {showCommits && (
+                <div className="min-w-0 overflow-hidden rounded-lg border divide-y">
+                  {status.recent_commits.slice(0, 5).map((c) => (
+                    <div key={c.sha} className="flex min-w-0 items-center gap-2.5 px-3.5 py-2">
+                      <a
+                        href={c.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-xs text-blue-500 hover:underline shrink-0"
+                      >
+                        {c.sha}
+                      </a>
+                      <span className="min-w-0 truncate flex-1 text-foreground/90" title={c.message}>
+                        {c.message}
+                      </span>
+                      <span className="font-mono text-xs text-muted-foreground shrink-0">
+                        {(c.date || "").slice(0, 10)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

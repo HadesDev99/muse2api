@@ -32,13 +32,18 @@ accounts = [
         "proxy": None,
         "note": "会话有效 \u00b7 自动保活 (VM: RUNNING)" if i % 2 == 0 else "Session valid, auto keep-alive (VM standby)",
         "last_used": now - 43200,
+        "use_count": 12 + i,
         "expires_at": now + 172800,
+        "vml_expires_at": now + 172800,
+        "sess_expires_at": now + 25 * 86400,
+        "one_tap_ready": i == 0,
         "video_enabled": True,
         "video_24h_count": 2 if i == 0 else (3 if i == 1 else (1 if i == 2 else 0)),
         "video_7d_count": 5 if i == 0 else (6 if i == 1 else (2 if i == 2 else 0)),
         "video_24h_sec": 40 if i == 0 else (60 if i == 1 else (20 if i == 2 else 0)),
         "video_7d_sec": 100 if i == 0 else (160 if i == 1 else (40 if i == 2 else (120 if i == 6 else 0))),
         "video_cycle_reset_at": (now + 1800) if i == 6 else None,
+        "video_next_slot_at": (now + 1800) if i == 6 else None,
         "video_recovering_24h_sec": 20 if i == 0 else (40 if i == 1 else (120 if i == 6 else 0)),
         "video_cooldown_left": 1800 if i == 6 else 0,
         "quota": {
@@ -558,9 +563,11 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             wait("!!document.querySelector('[data-testid=\"update-banner\"]')")
             check(bool(page.js("!!document.querySelector('[data-testid=\"update-banner\"]')")), f"{lang}: update banner hidden")
 
-            # Lazy video check in Media tab
+            # Lazy video check, total disk size, and search in Media tab
             page.js("document.querySelector('[data-nav=\"media\"]').click()")
             wait("document.querySelectorAll('[data-testid=\"media-grid\"] [data-tile-name]').length===2")
+            check(bool(page.js("!!document.querySelector('[data-testid=\"media-total-size\"]')")), f"{lang}: media total size badge missing")
+            check(bool(page.js("!!document.querySelector('[data-testid=\"media-search-input\"]')")), f"{lang}: media search input missing")
             check(page.js("document.querySelectorAll('[data-testid=\"media-grid\"] video').length===0"), f"{lang}: video preloaded in grid")
             check(not any(x["path"].endswith(".mp4") for x in network), f"{lang}: listing downloaded mp4")
             page.js("document.querySelector('[data-play-video]').click()")
@@ -573,14 +580,15 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
             wait("document.querySelectorAll('[data-testid=\"media-player\"] video').length===0")
 
-            # Tasks tab duration localization
+            # Tasks tab: prompt-first layout, clean duration, hidden raw ID
             page.js("document.querySelector('[data-nav=\"tasks\"]').click()")
-            wait("document.querySelector('[data-testid=\"tasks-tbody\"]').textContent.includes('fixture-task')")
+            wait("document.querySelector('[data-testid=\"tasks-tbody\"]').textContent.includes('fixture task')")
             tasks_text = page.js("document.querySelector('[data-testid=\"tasks-tbody\"]').innerText")
             check("Fixture-0" in tasks_text, f"{lang}: task account label missing")
-            words = ["Queue", "Generate", "Total"] if lang == "en" else ["Chờ", "Tạo", "Tổng"]
-            for w in words:
-                check(w in tasks_text, f"{lang}: task duration missing {w}")
+            check("fixture-task" not in tasks_text, f"{lang}: raw task ID leaked into table text")
+            check("7.0s" in tasks_text, f"{lang}: task total duration missing")
+            q_word = "Queue" if lang == "en" else "Chờ"
+            check(q_word in tasks_text, f"{lang}: task queue duration missing {q_word}")
             check(not re.search(r"[\u3400-\u9fff]", tasks_text), f"{lang}: CJK leaked into Tasks tab")
 
             # Studio tab layout, state persistence across tab switch, and immediate error surfacing on failed video
@@ -640,7 +648,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 # Switch to Image 2K mode and verify POST /v1/images/tasks + b64_json image preview
                 events.clear()
                 page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-image\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
-                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/images/tasks')")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]')?.getAttribute('data-studio-mode') === 'image'")
                 page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"studio-stage-canvas\"] img[src^=\"data:image/png;base64,\"]')")
                 img_posts = [e for e in events if e["path"] == "/v1/images/tasks"]
@@ -711,7 +719,8 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
 
                 # Verify Studio bug fixes: long prompt scroll cap, >600s video timeout, queued->completed lifecycle, 404 fast-fail, URL guard, and stale video_mode suppression
                 page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-video\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
-                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/videos')")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]')?.getAttribute('data-studio-mode') === 'video'")
+                check("460s" in (page.js("document.querySelector('[data-testid=\"studio-video-pool-left\"]')?.innerText") or "").replace(".", "").replace(",", ""), "Studio video pool estimate missing")
                 # Clear refs while videoMode was previously 'edit'; next video POST must NOT send stale video_mode='edit'
                 page.js("Array.from(document.querySelectorAll('[data-testid=\"studio-workspace\"] button')).find(b => b.textContent?.includes('Xóa hết'))?.click()")
                 wait("!document.querySelector('[data-testid=\"studio-ref-list\"]')")
@@ -759,14 +768,14 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check(len(hits_404) == 1, f"HTTP 404 poll should fail immediately in 1 hit, got {len(hits_404)}")
                 # Switching from Video (timeout=1200) to Image must clamp timeout to 600 so native max=600 never blocks submit
                 page.js("(() => { const el = document.querySelector('[data-testid=\"studio-mode-image\"]'); el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); el.click(); })()")
-                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/images/tasks')")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]')?.getAttribute('data-studio-mode') === 'image'")
                 check(page.js("document.querySelector('#studio-timeout').value") == "600", "Switching to Image mode should clamp timeout from 1200 to 600")
                 # Generate an image, click 'Làm Video' on it: must reset prior sticky videoMode='edit' to 'auto' and switch to video with image ref
                 page.js("(() => { const el = document.querySelector('#studio-prompt'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'Ref seed image'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 page.js("document.querySelector('[data-testid=\"studio-generate-btn\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"studio-stage-canvas\"] img[src^=\"data:image/png;base64,\"]')")
                 page.js("Array.from(document.querySelectorAll('[data-testid=\"studio-workspace\"] button')).find(b => b.textContent?.trim() === 'Làm Video')?.click()")
-                wait("document.querySelector('[data-testid=\"studio-workspace\"]').innerText.includes('POST /v1/videos') && !!document.querySelector('[data-testid=\"studio-ref-list\"]')")
+                wait("document.querySelector('[data-testid=\"studio-workspace\"]')?.getAttribute('data-studio-mode') === 'video' && !!document.querySelector('[data-testid=\"studio-ref-list\"]')")
                 page.js("document.querySelector('[data-testid=\"studio-clear-finished\"]')?.click()")
                 wait("!document.querySelector('[data-testid=\"studio-job-queue\"]')")
                 # Sequential distinct prompts submitted while first video is still queued (cat -> chicken)
@@ -856,19 +865,24 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             check("\u00b7" not in all_settings_text and "\u2014" not in all_settings_text and "\u2013" not in all_settings_text, f"{lang}: forbidden dash/middot in settings tab")
             check(not re.search(r"[\u3400-\u9fff]", all_settings_text), f"{lang}: CJK leaked into settings tab")
             if lang == "vi":
-                # Smart collapse defaults: stopped tunnel & already-configured password start collapsed
+                # Smart collapse defaults: tunnel, configured password, advanced chat/agent, and runtime start collapsed
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-tunnel\"]')?.getAttribute('aria-expanded') === 'false'"), "Stopped tunnel should start collapsed")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'false'"), "Configured password card should start collapsed")
-                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]')?.getAttribute('aria-expanded') === 'true'"), "Chat & Tool Call card should start expanded")
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]')?.getAttribute('aria-expanded') === 'false'"), "Chat & Tool Call card should start collapsed")
+                check(page.js("document.querySelector('[data-testid=\"collapse-toggle-runtime\"]')?.getAttribute('aria-expanded') === 'false'"), "Runtime card should start collapsed")
 
-                # Live Tool Call switch toggle updates badge and persists via PUT /admin/runtime-settings
+                # Expand Chat & Tool Call card and toggle switch live
+                page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"switch-tool-protocol\"]')")
                 events.clear()
                 page.js("document.querySelector('[data-testid=\"switch-tool-protocol\"]').click()")
                 wait("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')")
                 rt_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
                 check(len(rt_puts) == 1 and rt_puts[0]["body"] == {"tool_protocol": True}, f"Tool protocol PUT mismatch: {rt_puts}")
 
-                # Verify live max_concurrency field updates via PUT /admin/runtime-settings
+                # Expand Runtime card and verify live max_concurrency field updates via PUT /admin/runtime-settings
+                page.js("document.querySelector('[data-testid=\"collapse-toggle-runtime\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"input-max-concurrency\"]')")
                 events.clear()
                 page.js("(() => { const el = document.querySelector('[data-testid=\"input-max-concurrency\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '6'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
@@ -903,6 +917,11 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 page.js("window.__reload_check=true;location.reload()")
                 wait("!window.__reload_check && !!document.querySelector('[data-tab-panel=\"settings\"]') && getComputedStyle(document.querySelector('[data-tab-panel=\"settings\"]')).display !== 'none'")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'"), "Collapse state did not persist across reload")
+                # Wait briefly for GET /admin/status to hydrate runtime_settings after reload before asserting server-backed badge text.
+                try:
+                    wait("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')")
+                except AssertionError:
+                    pass
                 check(page.js("document.querySelector('[data-testid=\"badge-tool-protocol\"]')?.innerText.includes('Bật')"), "Tool Call badge state lost after reload")
 
             # Return to pool and check 7d video capacity (seconds), warnings, filter, and responsive viewports
@@ -918,12 +937,25 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check("120s" in used24_text, f"Expected last-24h usage 120s, got {used24_text!r}")
                 rec_text = page.js("document.querySelector('[data-testid=\"pool-capacity-recovering\"]')?.innerText") or ""
                 check("+140s" in rec_text, f"Expected +140s recovering in 24h (i=0 +20s and resetting cooling i=6 +120s), got {rec_text!r}")
-                check(
-                    page.js("document.querySelectorAll('[data-testid=\"badge-video-near-limit\"]').length === 2"),
-                    "Expected 2 near-video-limit badges for default 120s cap (i=0 100s, i=1 160s; cooling i=6 shows cooldown badge)",
-                )
+                check(bool(page.js("!!document.querySelector('[data-testid=\"pool-next-slot\"]')")), "Expected earliest next-slot badge when cooling account exists")
+                check(not page.js("!!document.querySelector('[data-testid=\"pool-expiry-banner\"]')"), "25d sessions must not trigger false expiry alarm")
+                pool_text = page.js("document.querySelector('[data-testid=\"pool-tbody\"]').innerText") or ""
+                check("One-Tap" in pool_text, "One-Tap account should show subtle One-Tap sub-label")
+                check("Tự gia hạn" not in pool_text, "Expiry badge should show real session days rather than promising auto-renew")
+                check("Còn 25 ngày" in pool_text, "Account should show real 25-day session expiry")
+                check("2.0 ngày" not in pool_text, "48h VM token expiry should not be shown on main table")
+                check("fixture00000" not in pool_text, "Raw account ID should be hidden from table text")
+                check("Phiên hợp lệ" not in pool_text, "Routine healthy keepalive notes should stay hidden in Note column")
+                # Bulk selection bar check
+                page.js("document.querySelector('[data-testid=\"pool-select-all\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"pool-bulk-bar\"]')")
+                page.js("document.querySelector('[data-testid=\"pool-select-all\"]').click()")
+                wait("!document.querySelector('[data-testid=\"pool-bulk-bar\"]')")
+                # Near-limit filter + cap adjustment behind toggle
                 page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===3")
+                page.js("document.querySelector('[data-testid=\"pool-cap-adjust-btn\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"pool-video-limit-input\"]')")
                 page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '180'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===2")
                 check(

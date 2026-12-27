@@ -6,7 +6,7 @@ COPY rust-worker/src ./src
 RUN cargo build --release
 
 ARG WIREMUX_REPO=https://github.com/HadesDev99/wiremux.git
-ARG WIREMUX_REF=v2.0.1
+ARG WIREMUX_REF=v2.0.2
 WORKDIR /build/wiremux
 RUN git clone --depth 1 --branch "${WIREMUX_REF}" "${WIREMUX_REPO}" . \
     && cargo build --release --locked --bin wiremux
@@ -64,4 +64,4 @@ VOLUME ["/app/data"]
 EXPOSE 18610
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "-m", "uvicorn", "muse2api.app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "2048"]
+CMD ["python", "-m", "uvicorn", "muse2api.app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "16384"]

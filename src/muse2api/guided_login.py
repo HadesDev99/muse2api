@@ -781,6 +781,7 @@ class GuidedLoginManager:
         start_url: str = MUSE_LOGIN_URL,
         site_host: str = "muse.ai",
         on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        on_saved: Callable[[str], Coroutine[Any, Any, dict[str, Any] | None]] | None = None,
         mode: str = "login",
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
@@ -889,6 +890,7 @@ class GuidedLoginManager:
                 start_url=str(start_url or MUSE_LOGIN_URL),
                 site_host=str(site_host or "muse.ai"),
                 on_tick=on_tick,
+                on_saved=on_saved,
                 mode=session_mode,
                 initial_cookies=seed_cookies if session_mode == "browse" else None,
                 initial_cookies_exp=seed_exp if session_mode == "browse" else None,
@@ -977,6 +979,7 @@ class GuidedLoginManager:
         start_url: str = MUSE_LOGIN_URL,
         site_host: str = "muse.ai",
         on_tick: Callable[[CDPPageBridge, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        on_saved: Callable[[str], Coroutine[Any, Any, dict[str, Any] | None]] | None = None,
         mode: str = "login",
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
@@ -1251,12 +1254,29 @@ class GuidedLoginManager:
                 save_proxy=save_proxy,
                 max_accounts_per_proxy=max_accounts_per_proxy,
             )
-            session["status"] = "succeeded"
             session["account_id"] = acc.get("id")
             session["label"] = acc.get("label")
             session["cookie_count"] = len(captured_cookies)
             session["expires_at"] = acc.get("expires_at")
             session["updated"] = updated
+            if on_saved is not None and acc.get("id"):
+                session["message"] = "Verifying Muse account usability..."
+                await _push_status()
+                try:
+                    verify_res = await on_saved(str(acc["id"]))
+                except Exception as exc:
+                    log.debug("Guided login post-save verification skipped: %s", exc)
+                    verify_res = None
+                if isinstance(verify_res, dict) and verify_res.get("block_reason"):
+                    block_msg = str(verify_res.get("error") or "Account blocked on muse.ai")
+                    session["status"] = "failed"
+                    session["block_reason"] = str(verify_res["block_reason"])
+                    session["error"] = block_msg
+                    session["message"] = block_msg
+                    await _push_status()
+                    await asyncio.sleep(1.5)
+                    return
+            session["status"] = "succeeded"
             session["message"] = (
                 f"Updated account: {acc.get('label')} ({acc.get('id')})"
                 if updated

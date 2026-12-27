@@ -29,7 +29,7 @@ ICONS_DIR = TAURI_DIR / "icons"
 BUILD_TMP_DIR = DESKTOP_DIR / ".build"
 
 WIREMUX_REPO = os.environ.get("MUSE2API_WIREMUX_REPO", "https://github.com/HadesDev99/wiremux.git")
-WIREMUX_REF = os.environ.get("MUSE2API_WIREMUX_REF", "v2.0.1")
+WIREMUX_REF = os.environ.get("MUSE2API_WIREMUX_REF", "v2.0.2")
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
