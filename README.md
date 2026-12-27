@@ -10,6 +10,10 @@
   <img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License" />
 </p>
 
+<p align="center">
+  <strong>Tiếng Việt</strong> | <a href="README_EN.md">English</a>
+</p>
+
 Chuyển đổi toàn bộ năng lực đa phương thức của **[muse.ai](https://muse.ai/)** (hội thoại AI kèm luồng suy luận, tạo/sửa ảnh Muse Image 2, tạo video Muse Video 2 có âm thanh đồng bộ) thành **API Gateway tương thích OpenAI, Anthropic, Gemini và MCP**.
 
 Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối trực tiếp tới máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256` (không chạy Chromium trên đường nóng), kết hợp **SQLite bền vững + bộ lập lịch chỉ mục `O(1)/O(log N)`**, **kho Proxy WireGuard 1 tiến trình (`wiremux` Rust) / HTTP / SOCKS5** và **Cloudflare Tunnel tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt hàng chục nghìn tài khoản.
