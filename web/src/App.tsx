@@ -159,8 +159,10 @@ export function App() {
   const [wireproxyAvailable, setWireproxyAvailable] = useState(true)
   const [portRange, setPortRange] = useState<[number, number]>([18801, 18900])
   const [maxAccountsPerProxy, setMaxAccountsPerProxy] = useState(5)
+  const [proxySweepInterval, setProxySweepInterval] = useState(5)
 
   const [tasks, setTasks] = useState<TaskItem[]>([])
+  const [tasksRefreshTick, setTasksRefreshTick] = useState(0)
   const [media, setMedia] = useState<MediaItem[]>([])
 
   const [repoStatus, setRepoStatus] = useState<RepoStatus | null>(null)
@@ -262,6 +264,9 @@ export function App() {
     if (typeof d.max_accounts_per_proxy === "number" && d.max_accounts_per_proxy > 0) {
       setMaxAccountsPerProxy(d.max_accounts_per_proxy)
     }
+    if (typeof d.sweep_interval_minutes === "number" && d.sweep_interval_minutes >= 1) {
+      setProxySweepInterval(d.sweep_interval_minutes)
+    }
   }, [])
 
   const loadPool = useCallback(async () => {
@@ -283,14 +288,9 @@ export function App() {
     }
   }, [api, applyProxyPayload])
 
-  const loadTasks = useCallback(async () => {
-    try {
-      const d = await api<{ tasks?: TaskItem[] }>("/admin/tasks?limit=200")
-      setTasks(d.tasks || [])
-    } catch {
-      // Ignore
-    }
-  }, [api])
+  const loadTasks = useCallback(() => {
+    setTasksRefreshTick((n) => n + 1)
+  }, [])
 
   const loadMedia = useCallback(async () => {
     try {
@@ -434,7 +434,7 @@ export function App() {
     if (!merged) await loadPool()
     const jobs: Array<Promise<unknown>> = [loadProxies(), loadApikey(), loadRepoStatus(false)]
     const cur = activeTabRef.current
-    if (cur === "tasks") jobs.push(loadTasks())
+    if (cur === "tasks") loadTasks()
     if (cur === "media" || cur === "play") jobs.push(loadMedia())
     if (cur === "settings") jobs.push(loadTunnel())
     await Promise.all(jobs)
@@ -682,7 +682,7 @@ export function App() {
       void loadStatus().then((merged) => {
         if (!merged) void loadPool()
       })
-      if (activeTabRef.current === "tasks") void loadTasks()
+      if (activeTabRef.current === "tasks") loadTasks()
       if (activeTabRef.current === "proxies" || activeTabRef.current === "vpn") void loadProxies()
     }, 8000)
 
@@ -711,7 +711,6 @@ export function App() {
       setProxyMenuOpen(true)
       void loadProxies()
     }
-    if (tab === "tasks") void loadTasks()
     if (tab === "media" || tab === "play") void loadMedia()
     if (tab === "settings") void loadTunnel()
   }
@@ -1143,6 +1142,7 @@ export function App() {
                   accounts={accounts}
                   proxies={proxies}
                   stats={poolStats}
+                  keepaliveIntervalMin={runtimeSettings?.keepalive_interval_min ?? 15}
                   lang={lang}
                   api={api}
                   tr={tr}
@@ -1175,6 +1175,7 @@ export function App() {
                   wireproxyAvailable={wireproxyAvailable}
                   portRange={portRange}
                   maxAccountsPerProxy={maxAccountsPerProxy}
+                  sweepIntervalMinutes={proxySweepInterval}
                   sourceFilter={proxySourceFilter}
                   onSourceFilterChange={setProxySourceFilter}
                   lang={lang}
@@ -1232,15 +1233,15 @@ export function App() {
             {visitedTabs.has("tasks") && (
               <div className={activeTab === "tasks" ? "" : "hidden"} data-tab-panel="tasks">
                 <TasksTab
-                  tasks={tasks}
                   accounts={accounts}
                   isActive={activeTab === "tasks"}
+                  refreshTick={tasksRefreshTick}
                   searchOverride={tasksSearchOverride}
                   onSearchOverrideConsumed={() => setTasksSearchOverride(null)}
+                  onTasksLoaded={setTasks}
                   lang={lang}
                   api={api}
                   tr={tr}
-                  onRefresh={loadTasks}
                   onPreview={setPreviewItem}
                   onConfirm={setConfirmState}
                 />
@@ -1273,7 +1274,8 @@ export function App() {
                 tr={tr}
                 onRefreshMedia={loadMedia}
                 onMediaCreated={async () => {
-                  await Promise.all([loadMedia(), loadTasks()])
+                  await loadMedia()
+                  loadTasks()
                 }}
               />
             </div>

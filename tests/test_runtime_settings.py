@@ -96,6 +96,10 @@ class RuntimeSettingsTests(unittest.TestCase):
                     "video_hedge": False,
                     "busy_retries": 5,
                     "keepalive_disabled_accounts": True,
+                    "keepalive_interval_min": 10,
+                    "auto_relogin_batch_size": 8,
+                    "auto_relogin_cooldown_hours": 3,
+                    "save_media": False,
                     "media_retention_days": 7,
                     "max_tasks": 1200,
                     "public_base": "https://api.example.com/v1/",
@@ -121,6 +125,18 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(app.CFG.chat_timeout, 240)
         self.assertFalse(app.VIDEO_HEDGE)
         self.assertEqual(app.BUSY_RETRIES, 5)
+        self.assertTrue(app.CFG.keepalive_disabled_accounts)
+        self.assertEqual(s["keepalive_interval_min"], 10)
+        self.assertEqual(app.CFG.keepalive_interval_min, 10)
+        self.assertEqual(app._keepalive_interval_sec(), 600)
+        self.assertEqual(s["auto_relogin_batch_size"], 8)
+        self.assertEqual(app.CFG.auto_relogin_batch_size, 8)
+        self.assertEqual(app._auto_relogin_batch_size(), 8)
+        self.assertEqual(s["auto_relogin_cooldown_hours"], 3)
+        self.assertEqual(app.CFG.auto_relogin_cooldown_hours, 3)
+        self.assertEqual(app._auto_relogin_cooldown_sec(), 10800)
+        self.assertFalse(s["save_media"])
+        self.assertFalse(app.CFG.save_media)
         self.assertEqual(app.CFG.media_retention_days, 7)
         self.assertEqual(app.CFG.max_tasks, 1200)
         self.assertEqual(app.CFG.public_base, "https://api.example.com")
@@ -167,6 +183,20 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(reloaded.snapshot()["max_concurrency"], 12)
         self.assertEqual(app.CFG.max_concurrency, 12)
         self.assertEqual(app.GEN_LOCK.limit, 12)
+        self.assertEqual(reloaded.snapshot()["keepalive_interval_min"], 10)
+        self.assertEqual(reloaded.snapshot()["auto_relogin_batch_size"], 8)
+        self.assertEqual(reloaded.snapshot()["auto_relogin_cooldown_hours"], 3)
+
+        for field_name, bad_vals in (
+            ("keepalive_interval_min", (0, 1441)),
+            ("auto_relogin_batch_size", (0, 51)),
+            ("auto_relogin_cooldown_hours", (0, 169)),
+        ):
+            for bad_val in bad_vals:
+                st_bad_ka, _ = asyncio.run(
+                    _asgi_req("PUT", "/admin/runtime-settings", {field_name: bad_val})
+                )
+                self.assertEqual(st_bad_ka, 422, f"Expected 422 for {field_name}={bad_val}")
 
         st_hi_c, b_hi_c = asyncio.run(
             _asgi_req("PUT", "/admin/runtime-settings", {"max_concurrency": 2000})
@@ -200,6 +230,60 @@ class RuntimeSettingsTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 app.RUNTIME_SETTINGS.update(app.RuntimeSettingsPatch(chat_timeout=111))
         self.assertEqual(app.CFG.chat_timeout, prev_timeout)
+
+    def test_save_media_disabled_prunes_ephemeral_and_sync_b64(self):
+        import time
+
+        os.makedirs(app.CFG.media_dir, exist_ok=True)
+        old_file = os.path.join(app.CFG.media_dir, "old_relay.mp4")
+        fresh_file = os.path.join(app.CFG.media_dir, "fresh_relay.mp4")
+        b64_file = os.path.join(app.CFG.media_dir, "sync_b64.webp")
+        for path in (old_file, fresh_file, b64_file):
+            with open(path, "wb") as f:
+                f.write(b"media-bytes")
+        old_ts = time.time() - (app._EPHEMERAL_MEDIA_TTL + 120)
+        os.utime(old_file, (old_ts, old_ts))
+
+        prev_save = app.CFG.save_media
+        prev_ret = app.CFG.media_retention_days
+        try:
+            # Keep-forever (save_media=True, media_retention_days=0) must not delete old files
+            app.CFG.save_media = True
+            app.CFG.media_retention_days = 0
+            self.assertEqual(app._cleanup_ephemeral_media_sync(), 0)
+            app._cleanup_storage_sync()
+            self.assertTrue(os.path.isfile(old_file))
+
+            # Sync b64_json keeps local file while save_media=True
+            res_keep = app._image_response(
+                app.ImageRequest(prompt="test", response_format="b64_json"),
+                {"filename": "sync_b64.webp", "path": b64_file, "size": 11, "kind": "image"},
+                cleanup_b64=True,
+            )
+            self.assertIn("b64_json", res_keep["data"][0])
+            self.assertTrue(os.path.isfile(b64_file))
+
+            # Turning save_media off prunes files older than ephemeral TTL even when retention_days=0
+            app.CFG.save_media = False
+            removed = app._cleanup_ephemeral_media_sync()
+            self.assertGreaterEqual(removed, 1)
+            self.assertFalse(os.path.isfile(old_file))
+            self.assertTrue(os.path.isfile(fresh_file))
+
+            # Sync b64_json removes the temp file immediately when save_media=False
+            res_drop = app._image_response(
+                app.ImageRequest(prompt="test", response_format="b64_json"),
+                {"filename": "sync_b64.webp", "path": b64_file, "size": 11, "kind": "image"},
+                cleanup_b64=True,
+            )
+            self.assertIn("b64_json", res_drop["data"][0])
+            self.assertFalse(os.path.isfile(b64_file))
+        finally:
+            app.CFG.save_media = prev_save
+            app.CFG.media_retention_days = prev_ret
+            for path in (old_file, fresh_file, b64_file):
+                if os.path.exists(path):
+                    os.remove(path)
 
 
 if __name__ == "__main__":

@@ -79,6 +79,11 @@ function addMonthsToToday(months: number): string {
   return `${d.getFullYear()}-${mm}-${dd}`
 }
 
+function isExpiredAccount(acc: VpnAccountEntry, nowSec: number): boolean {
+  const exp = acc.subscription_expires_at
+  return typeof exp === "number" && exp > 0 && exp <= nowSec
+}
+
 function isExpiringOrExpired(acc: VpnAccountEntry, nowSec: number): boolean {
   if ((acc.subscription_delinquent || 0) > 0) return true
   const exp = acc.subscription_expires_at
@@ -118,8 +123,7 @@ export function VpnAccountsTab({
   const [editNote, setEditNote] = useState("")
   const [savingEdit, setSavingEdit] = useState(false)
 
-  const [deleteTarget, setDeleteTarget] = useState<VpnAccountEntry | null>(null)
-  const [revokeRemote, setRevokeRemote] = useState(false)
+  const [deleteTargets, setDeleteTargets] = useState<VpnAccountEntry[]>([])
   const [deleting, setDeleting] = useState(false)
 
   const nowSec = Math.floor(Date.now() / 1000)
@@ -130,14 +134,16 @@ export function VpnAccountsTab({
     let headroom = 0
     let reauthCount = 0
     let expiringCount = 0
+    const expiredAccounts: VpnAccountEntry[] = []
     for (const acc of vpnAccounts) {
       totalProxies += acc.proxy_count
       totalHealthy += acc.healthy_proxy_count
       headroom += Math.max(0, acc.recommended_limit - acc.proxy_count)
       if (acc.status === "needs_reauth") reauthCount += 1
       if (isExpiringOrExpired(acc, nowSec)) expiringCount += 1
+      if (isExpiredAccount(acc, nowSec)) expiredAccounts.push(acc)
     }
-    return { totalProxies, totalHealthy, headroom, reauthCount, expiringCount }
+    return { totalProxies, totalHealthy, headroom, reauthCount, expiringCount, expiredAccounts }
   }, [vpnAccounts, nowSec])
 
   const filtered = useMemo(() => {
@@ -299,18 +305,104 @@ export function VpnAccountsTab({
   }
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleting) return
+    if (!deleteTargets.length || deleting) return
     setDeleting(true)
     try {
-      const r = await api<ProxyPoolResponse>(
-        `/admin/vpn-accounts/${encodeURIComponent(deleteTarget.id)}?delete_proxies=true&revoke_remote=${revokeRemote ? "true" : "false"}&force=true`,
-        { method: "DELETE" }
-      )
-      onApplied(r)
-      if (deleteTarget.proxy_count > 0) await onRefreshPool()
-      toast.success(tr("toast_deleted"))
-      setDeleteTarget(null)
-      setRevokeRemote(false)
+      const totalLinked = deleteTargets.reduce((sum, a) => sum + (a.proxy_count || 0), 0)
+      let deletedAccounts = 0
+      let deletedProxies = 0
+      let migratedCount = 0
+      let unboundCount = 0
+      let skippedCount = 0
+
+      if (deleteTargets.length === 1) {
+        const target = deleteTargets[0]
+        const r = await api<
+          ProxyPoolResponse & {
+            deleted_proxies?: number
+            migrated_count?: number
+            unbound_count?: number
+          }
+        >(
+          `/admin/vpn-accounts/${encodeURIComponent(target.id)}?delete_proxies=true&migrate_accounts=true&force=true`,
+          { method: "DELETE" }
+        )
+        onApplied(r)
+        deletedAccounts = 1
+        deletedProxies = Number(r.deleted_proxies || 0)
+        migratedCount = Number(r.migrated_count || 0)
+        unboundCount = Number(r.unbound_count || 0)
+      } else {
+        const r = await api<
+          ProxyPoolResponse & {
+            deleted_accounts?: number
+            deleted_proxies?: number
+            migrated_count?: number
+            unbound_count?: number
+            skipped_busy?: string[]
+          }
+        >("/admin/vpn-accounts/batch-delete", {
+          method: "POST",
+          body: {
+            ids: deleteTargets.map((a) => a.id),
+            delete_proxies: true,
+            migrate_accounts: true,
+            force: true,
+          },
+        })
+        onApplied(r)
+        deletedAccounts = Number(r.deleted_accounts || 0)
+        deletedProxies = Number(r.deleted_proxies || 0)
+        migratedCount = Number(r.migrated_count || 0)
+        unboundCount = Number(r.unbound_count || 0)
+        skippedCount = Array.isArray(r.skipped_busy) ? r.skipped_busy.length : 0
+      }
+
+      if (totalLinked > 0 || migratedCount > 0 || unboundCount > 0) {
+        await onRefreshPool()
+      }
+      if (skippedCount > 0) {
+        toast.warning(tr("toast_vpn_deleted_skipped", { accounts: deletedAccounts, skip: skippedCount }))
+      } else if (migratedCount > 0 && unboundCount > 0) {
+        toast.success(
+          tr("toast_vpn_deleted_mixed", {
+            accounts: deletedAccounts,
+            proxies: deletedProxies,
+            migrated: migratedCount,
+            unbound: unboundCount,
+          })
+        )
+      } else if (migratedCount > 0) {
+        toast.success(
+          tr("toast_vpn_deleted_migrated", {
+            accounts: deletedAccounts,
+            proxies: deletedProxies,
+            migrated: migratedCount,
+          })
+        )
+      } else if (unboundCount > 0) {
+        toast.success(
+          tr("toast_vpn_deleted_unbound", {
+            accounts: deletedAccounts,
+            proxies: deletedProxies,
+            unbound: unboundCount,
+          })
+        )
+      } else {
+        toast.success(
+          tr("toast_vpn_deleted_summary", {
+            accounts: deletedAccounts,
+            proxies: deletedProxies,
+          })
+        )
+      }
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev
+        const next = new Set(prev)
+        for (const t of deleteTargets) next.delete(t.id)
+        return next
+      })
+      setDeleteTargets([])
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
     } finally {
@@ -337,7 +429,7 @@ export function VpnAccountsTab({
         />
       </div>
 
-      {summary.expiringCount > 0 && statusFilter !== "expiring" && (
+      {summary.expiringCount > 0 && (statusFilter !== "expiring" || summary.expiredAccounts.length > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
           <div className="flex items-center gap-2 min-w-0">
             <CalendarClock className="size-4 shrink-0" />
@@ -345,9 +437,25 @@ export function VpnAccountsTab({
               {tr("vpn_expiring_banner_title", { n: summary.expiringCount })}
             </span>
           </div>
-          <Button type="button" size="xs" variant="outline" onClick={() => setStatusFilter("expiring")}>
-            {tr("vpn_expiring_banner_action")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {statusFilter !== "expiring" && (
+              <Button type="button" size="xs" variant="outline" onClick={() => setStatusFilter("expiring")}>
+                {tr("vpn_expiring_banner_action")}
+              </Button>
+            )}
+            {summary.expiredAccounts.length > 0 && (
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                data-testid="vpn-delete-expired-btn"
+                onClick={() => setDeleteTargets(summary.expiredAccounts)}
+              >
+                <Trash2 className="size-3" />
+                {tr("btn_vpn_delete_expired", { n: summary.expiredAccounts.length })}
+              </Button>
+            )}
+          </div>
         </div>
       )}
 
@@ -491,11 +599,26 @@ export function VpnAccountsTab({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={syncingBulk}
+                disabled={syncingBulk || deleting}
                 onClick={() => void handleSyncBulk(Array.from(selectedIds))}
               >
                 <RefreshCw className={`size-3 ${syncingBulk ? "animate-spin" : ""}`} />
                 {tr("btn_vpn_sync_selected")}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                disabled={syncingBulk || deleting}
+                data-testid="vpn-delete-selected-btn"
+                onClick={() => {
+                  const picked = vpnAccounts.filter((a) => selectedIds.has(a.id))
+                  if (!picked.length) return
+                  setDeleteTargets(picked)
+                }}
+              >
+                <Trash2 className="size-3" />
+                {tr("btn_vpn_delete_selected")}
               </Button>
               <Button type="button" size="xs" variant="ghost" onClick={() => setSelectedIds(new Set())}>
                 {tr("btn_clear_selection")}
@@ -799,10 +922,7 @@ export function VpnAccountsTab({
                           size="icon-xs"
                           variant="ghost"
                           className="text-red-500 hover:bg-red-500/10 hover:text-red-500"
-                          onClick={() => {
-                            setRevokeRemote(false)
-                            setDeleteTarget(acc)
-                          }}
+                          onClick={() => setDeleteTargets([acc])}
                           title={tr("btn_delete")}
                           aria-label={tr("btn_delete")}
                         >
@@ -913,53 +1033,41 @@ export function VpnAccountsTab({
       </Dialog>
 
       <Dialog
-        open={Boolean(deleteTarget)}
+        open={deleteTargets.length > 0}
         onOpenChange={(open) => {
           if (!open && !deleting) {
-            setDeleteTarget(null)
-            setRevokeRemote(false)
+            setDeleteTargets([])
           }
         }}
       >
         <DialogContent className="sm:max-w-md" data-testid="vpn-delete-dialog">
           <DialogHeader>
-            <DialogTitle>{tr("vpn_delete_title")}</DialogTitle>
+            <DialogTitle>
+              {deleteTargets.length > 1
+                ? tr("vpn_delete_bulk_title", { n: deleteTargets.length })
+                : tr("vpn_delete_title")}
+            </DialogTitle>
             <DialogDescription className="pt-1 text-sm text-muted-foreground">
-              {deleteTarget
+              {deleteTargets.length === 1
                 ? tr("confirm_delete_vpn", {
-                    name: deleteTarget.label,
-                    n: deleteTarget.proxy_count,
+                    name: deleteTargets[0].label,
+                    n: deleteTargets[0].proxy_count,
                   })
-                : ""}
+                : deleteTargets.length > 1
+                  ? tr("confirm_delete_vpn_bulk", {
+                      accounts: deleteTargets.length,
+                      proxies: deleteTargets.reduce((sum, a) => sum + (a.proxy_count || 0), 0),
+                    })
+                  : ""}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex items-start gap-2.5 rounded-lg border bg-muted/30 px-3 py-2.5">
-            <Checkbox
-              id="vpn-delete-revoke"
-              checked={revokeRemote}
-              disabled={deleting}
-              onCheckedChange={(checked) => setRevokeRemote(checked === true)}
-              className="mt-0.5"
-            />
-            <div className="grid gap-0.5 leading-snug">
-              <Label htmlFor="vpn-delete-revoke" className="text-sm font-medium cursor-pointer">
-                {tr("vpn_delete_revoke_label")}
-              </Label>
-              <span className="text-xs text-muted-foreground">
-                {tr("vpn_delete_revoke_hint")}
-              </span>
-            </div>
-          </div>
           <DialogFooter>
             <Button
               type="button"
               variant="outline"
               size="sm"
               disabled={deleting}
-              onClick={() => {
-                setDeleteTarget(null)
-                setRevokeRemote(false)
-              }}
+              onClick={() => setDeleteTargets([])}
             >
               {tr("btn_cancel")}
             </Button>

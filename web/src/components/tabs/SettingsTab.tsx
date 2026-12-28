@@ -164,7 +164,7 @@ export function SettingsTab({
   const [savingRuntimeForm, setSavingRuntimeForm] = useState(false)
   const [savingPublicBase, setSavingPublicBase] = useState(false)
 
-  const eff: RuntimeSettings & { max_concurrency: number } = {
+  const eff: RuntimeSettings & { max_concurrency: number; save_media: boolean } = {
     tool_protocol: runtimeSettings?.tool_protocol ?? false,
     stream_reasoning: runtimeSettings?.stream_reasoning ?? true,
     thread_cache_enabled: runtimeSettings?.thread_cache_enabled ?? true,
@@ -180,6 +180,10 @@ export function SettingsTab({
     video_hedge: runtimeSettings?.video_hedge ?? false,
     busy_retries: runtimeSettings?.busy_retries ?? 3,
     keepalive_disabled_accounts: runtimeSettings?.keepalive_disabled_accounts ?? false,
+    keepalive_interval_min: runtimeSettings?.keepalive_interval_min ?? 15,
+    auto_relogin_batch_size: runtimeSettings?.auto_relogin_batch_size ?? 5,
+    auto_relogin_cooldown_hours: runtimeSettings?.auto_relogin_cooldown_hours ?? 6,
+    save_media: runtimeSettings?.save_media ?? true,
     media_retention_days: runtimeSettings?.media_retention_days ?? 0,
     max_tasks: runtimeSettings?.max_tasks ?? 500,
     public_base: runtimeSettings?.public_base ?? "",
@@ -194,6 +198,15 @@ export function SettingsTab({
   const [mediaRetention, setMediaRetention] = useState(String(eff.media_retention_days))
   const [maxTasksInput, setMaxTasksInput] = useState(String(eff.max_tasks))
   const [busyRetriesInput, setBusyRetriesInput] = useState(String(eff.busy_retries))
+  const [keepaliveIntervalInput, setKeepaliveIntervalInput] = useState(
+    String(eff.keepalive_interval_min ?? 15)
+  )
+  const [reloginBatchInput, setReloginBatchInput] = useState(
+    String(eff.auto_relogin_batch_size ?? 5)
+  )
+  const [reloginCooldownInput, setReloginCooldownInput] = useState(
+    String(eff.auto_relogin_cooldown_hours ?? 6)
+  )
 
   const [currentPw, setCurrentPw] = useState("")
   const [newPw, setNewPw] = useState("")
@@ -217,6 +230,9 @@ export function SettingsTab({
     setMediaRetention(String(eff.media_retention_days))
     setMaxTasksInput(String(eff.max_tasks))
     setBusyRetriesInput(String(eff.busy_retries))
+    setKeepaliveIntervalInput(String(eff.keepalive_interval_min ?? 15))
+    setReloginBatchInput(String(eff.auto_relogin_batch_size ?? 5))
+    setReloginCooldownInput(String(eff.auto_relogin_cooldown_hours ?? 6))
   }, [
     eff.max_concurrency,
     eff.image_timeout,
@@ -225,6 +241,9 @@ export function SettingsTab({
     eff.media_retention_days,
     eff.max_tasks,
     eff.busy_retries,
+    eff.keepalive_interval_min,
+    eff.auto_relogin_batch_size,
+    eff.auto_relogin_cooldown_hours,
   ])
 
   const tunnelActiveOrError = Boolean(
@@ -321,6 +340,15 @@ export function SettingsTab({
         if (Number(maxTasksInput) !== eff.max_tasks) body.max_tasks = Number(maxTasksInput)
         if (Number(busyRetriesInput) !== eff.busy_retries) {
           body.busy_retries = Number(busyRetriesInput)
+        }
+        if (Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15)) {
+          body.keepalive_interval_min = Number(keepaliveIntervalInput)
+        }
+        if (Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5)) {
+          body.auto_relogin_batch_size = Number(reloginBatchInput)
+        }
+        if (Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)) {
+          body.auto_relogin_cooldown_hours = Number(reloginCooldownInput)
         }
         if (Object.keys(body).length === 0) return
         const r = await api<{ settings?: RuntimeSettings; base_url?: string }>(
@@ -433,7 +461,10 @@ export function SettingsTab({
     Number(chatTimeout) !== eff.chat_timeout ||
     Number(mediaRetention) !== eff.media_retention_days ||
     Number(maxTasksInput) !== eff.max_tasks ||
-    Number(busyRetriesInput) !== eff.busy_retries
+    Number(busyRetriesInput) !== eff.busy_retries ||
+    Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15) ||
+    Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5) ||
+    Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)
 
   const chatSwitches: Array<{
     field: keyof Pick<
@@ -790,10 +821,12 @@ export function SettingsTab({
                 c: eff.chat_timeout,
               })}
             </Badge>
-            <Badge variant="outline" className="font-normal">
-              {eff.media_retention_days > 0
-                ? tr("summary_retention_days", { n: eff.media_retention_days })
-                : tr("summary_retention_forever")}
+            <Badge variant={eff.save_media ? "outline" : "secondary"} className="font-normal">
+              {!eff.save_media
+                ? tr("summary_retention_off")
+                : eff.media_retention_days > 0
+                  ? tr("summary_retention_days", { n: eff.media_retention_days })
+                  : tr("summary_retention_forever")}
             </Badge>
           </>
         }
@@ -889,6 +922,7 @@ export function SettingsTab({
                   min={0}
                   max={365}
                   required
+                  disabled={!eff.save_media}
                   value={mediaRetention}
                   onChange={(e) => setMediaRetention(e.target.value)}
                   className="font-mono"
@@ -922,6 +956,64 @@ export function SettingsTab({
                   className="font-mono"
                 />
               </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-keepalive-interval">
+                    {tr("label_keepalive_interval")}
+                  </Label>
+                  <InfoHint text={tr("keepalive_interval_hint")} />
+                </div>
+                <Input
+                  id="settings-keepalive-interval"
+                  data-testid="input-keepalive-interval"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  required
+                  value={keepaliveIntervalInput}
+                  onChange={(e) => setKeepaliveIntervalInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-relogin-batch">{tr("label_relogin_batch")}</Label>
+                  <InfoHint text={tr("relogin_batch_hint")} />
+                </div>
+                <Input
+                  id="settings-relogin-batch"
+                  data-testid="input-relogin-batch"
+                  type="number"
+                  min={1}
+                  max={50}
+                  required
+                  value={reloginBatchInput}
+                  onChange={(e) => setReloginBatchInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-relogin-cooldown">
+                    {tr("label_relogin_cooldown")}
+                  </Label>
+                  <InfoHint text={tr("relogin_cooldown_hint")} />
+                </div>
+                <Input
+                  id="settings-relogin-cooldown"
+                  data-testid="input-relogin-cooldown"
+                  type="number"
+                  min={1}
+                  max={168}
+                  required
+                  value={reloginCooldownInput}
+                  onChange={(e) => setReloginCooldownInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
             </div>
 
             <div className="flex justify-end">
@@ -936,7 +1028,25 @@ export function SettingsTab({
             </div>
           </form>
 
-          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2 lg:grid-cols-3">
+            <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+              <div className="flex flex-col gap-1 min-w-0">
+                <div className="text-xs font-medium">{tr("opt_save_media_label")}</div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {tr("opt_save_media_desc")}
+                </p>
+              </div>
+              <Switch
+                checked={eff.save_media}
+                disabled={Boolean(savingSwitches.save_media)}
+                onCheckedChange={(checked) =>
+                  void patchRuntimeSetting({ save_media: checked }, "save_media")
+                }
+                aria-label={tr("opt_save_media_label")}
+                data-testid="switch-save-media"
+              />
+            </div>
+
             <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
               <div className="flex flex-col gap-1 min-w-0">
                 <div className="text-xs font-medium">{tr("opt_video_hedge_label")}</div>

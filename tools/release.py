@@ -96,6 +96,7 @@ RELEASE_PYTHON_TESTS = (
     "test_mcp_server.py",
     "test_agent_compat.py",
     "test_runtime_settings.py",
+    "test_admin_tasks_pagination.py",
     "test_release_integration.py",
     "test_release_tooling.py",
 )

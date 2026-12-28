@@ -386,6 +386,144 @@ class ProxyPoolManagerTests(unittest.TestCase):
         self.assertEqual(get_mock.call_count, 1)
         sleep_mock.assert_not_called()
 
+    def test_recover_auto_disabled_respects_eligibility_backoff_and_wireguard_cleanup(self):
+        base_now = 1_800_000_000
+        # 1. Transient HTTP proxy (e.g. Hetzner VPN) auto-disabled 5 min ago -> eligible
+        e_http = self.mgr.add_http_or_socks("http://10.0.0.31:10001", name="ss-us-recover")
+        e_http["enabled"] = False
+        e_http["status"] = {
+            "ok": False,
+            "reachable": False,
+            "quality_ok": False,
+            "quality_code": "unreachable",
+            "checked_at": base_now - 300,
+            "error": "ProxyError: tunnel timeout",
+            "auto_disabled": True,
+        }
+        # 2. Manually disabled HTTP proxy -> must never be probed
+        e_manual = self.mgr.add_http_or_socks("http://10.0.0.32:10002", name="ss-manual-off")
+        e_manual["enabled"] = False
+        e_manual["status"] = {}
+        # 3. Geo-blocked proxy via mark_bad (no reachable key) -> must never be probed
+        e_geo = self.mgr.add_http_or_socks("http://10.0.0.33:10003", name="ss-geo-blocked")
+        self.mgr.mark_bad(e_geo["id"], "Proxy IP blocked by Muse region check", quality_code="muse_geo_blocked", disable=True)
+        e_geo["status"]["checked_at"] = base_now - 90000
+        # 4. Auth 407 proxy -> must never be probed
+        e_407 = self.mgr.add_http_or_socks("http://10.0.0.34:10004", name="ss-407")
+        e_407["enabled"] = False
+        e_407["status"] = {
+            "ok": False,
+            "reachable": False,
+            "quality_ok": False,
+            "quality_code": "unreachable",
+            "checked_at": base_now - 90000,
+            "error": "ProxyError: 407 Proxy Authentication Required",
+            "auto_disabled": True,
+        }
+        # 5. WireGuard proxy auto-disabled 5 min ago -> probed, stays down on 1st attempt, recovers on 2nd after backoff
+        with patch.object(self.mgr, "start_entry"):
+            e_wg = self.mgr.add_wireguard(_sample_wg_conf(_make_key(77)), name="us-wg-recover")
+        e_wg["enabled"] = False
+        e_wg["status"] = {
+            "ok": False,
+            "reachable": False,
+            "quality_ok": False,
+            "quality_code": "unreachable",
+            "checked_at": base_now - 300,
+            "error": "ProxyError: connect failed",
+            "auto_disabled": True,
+        }
+
+        probed_servers = []
+
+        def _fake_probe(cfg, **kwargs):
+            srv = cfg["server"]
+            probed_servers.append(srv)
+            if srv == e_http["server"]:
+                return {
+                    "ok": True,
+                    "reachable": True,
+                    "quality_ok": True,
+                    "quality_code": "ok",
+                    "exit_ip": "151.240.254.99",
+                    "country": "US",
+                    "cf_country": "US",
+                    "latency_ms": 420,
+                    "checked_at": base_now,
+                    "error": "",
+                    "auto_disabled": False,
+                }
+            return {
+                "ok": False,
+                "reachable": False,
+                "quality_ok": False,
+                "quality_code": "unreachable",
+                "latency_ms": 10000,
+                "checked_at": base_now,
+                "error": "ProxyError: still down",
+                "auto_disabled": False,
+            }
+
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now),
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+            patch.object(self.mgr, "_sync_wiremux") as sync_mock,
+            patch.object(self.mgr, "_probe_proxy", side_effect=_fake_probe),
+        ):
+            rec1 = self.mgr.recover_auto_disabled()
+
+        # Only e_http and e_wg are probed; manual/geo/407 are skipped.
+        self.assertEqual(set(probed_servers), {e_http["server"], e_wg["server"]})
+        self.assertEqual([e["id"] for e in rec1], [e_http["id"]])
+        self.assertTrue(e_http["enabled"])
+        self.assertFalse(e_http["status"]["auto_disabled"])
+        self.assertFalse(e_wg["enabled"])
+        self.assertTrue(e_wg["status"]["auto_disabled"])
+        self.assertEqual(e_wg["status"]["recovery_attempts"], 1)
+        self.assertEqual(self.mgr._probing_wg_ids, set())
+        sleep_mock.assert_called_once_with(self.mgr._WG_HANDSHAKE_WAIT_SEC)
+        # WireMux started for probe AND cleaned up afterward since e_wg failed.
+        self.assertEqual(sync_mock.call_count, 2)
+
+        # Too soon (only 5 min later, backoff for attempt 1 is 10 min) -> skipped
+        probed_servers.clear()
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now + 300),
+            patch.object(self.mgr, "_sync_wiremux") as sync_mock2,
+            patch.object(self.mgr, "_probe_proxy", side_effect=_fake_probe),
+        ):
+            rec2 = self.mgr.recover_auto_disabled()
+        self.assertEqual(rec2, [])
+        self.assertEqual(probed_servers, [])
+        sync_mock2.assert_not_called()
+
+        # After 10 min -> e_wg probed again and recovers; wiremux does not tear it down
+        ok_wg = {
+            "ok": True,
+            "reachable": True,
+            "quality_ok": True,
+            "quality_code": "ok",
+            "exit_ip": "72.14.148.28",
+            "country": "US",
+            "cf_country": "US",
+            "latency_ms": 880,
+            "checked_at": base_now + 660,
+            "error": "",
+            "auto_disabled": False,
+        }
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now + 660),
+            patch("muse2api.proxy_pool.time.sleep"),
+            patch.object(self.mgr, "_sync_wiremux") as sync_mock3,
+            patch.object(self.mgr, "_probe_proxy", return_value=ok_wg),
+        ):
+            rec3 = self.mgr.recover_auto_disabled()
+        self.assertEqual([e["id"] for e in rec3], [e_wg["id"]])
+        self.assertTrue(e_wg["enabled"])
+        self.assertFalse(e_wg["status"]["auto_disabled"])
+        self.assertEqual(self.mgr._probing_wg_ids, set())
+        self.assertEqual(sync_mock3.call_count, 1)
+
 
 class ProxyPoolRouteTests(unittest.TestCase):
     def setUp(self):
@@ -393,6 +531,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
         self._orig_entries = list(app.proxy_pool.entries)
         self._orig_accounts = list(app.store.accounts)
         self._orig_max_per_proxy = app.proxy_pool.max_accounts_per_proxy
+        self._orig_sweep_interval = app.proxy_pool.sweep_interval_minutes
         app.proxy_pool.entries = []
         app.store.accounts = [
             {
@@ -409,6 +548,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
         app.proxy_pool.stop_all()
         app.proxy_pool.entries = self._orig_entries
         app.proxy_pool.set_max_accounts_per_proxy(self._orig_max_per_proxy)
+        app.proxy_pool.set_sweep_interval_minutes(self._orig_sweep_interval)
         app.store.accounts = self._orig_accounts
 
     def test_full_http_and_wireguard_routes(self):
@@ -658,19 +798,32 @@ class ProxyPoolRouteTests(unittest.TestCase):
     def test_configurable_max_accounts_per_proxy_and_balanced_auto_assign(self):
         async def _run():
             # Reject invalid limits
+            r_empty = await self.client.put("/admin/proxies/settings", json_data={})
+            self.assertEqual(r_empty.status_code, 400)
             r_zero = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 0})
             self.assertEqual(r_zero.status_code, 422)
             r_huge = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 1001})
             self.assertEqual(r_huge.status_code, 422)
+            r_sweep_bad = await self.client.put("/admin/proxies/settings", json_data={"sweep_interval_minutes": 0})
+            self.assertEqual(r_sweep_bad.status_code, 422)
+            r_sweep_huge = await self.client.put("/admin/proxies/settings", json_data={"sweep_interval_minutes": 1441})
+            self.assertEqual(r_sweep_huge.status_code, 422)
             with self.assertRaises(ProxyPoolError):
                 app.proxy_pool.set_max_accounts_per_proxy(True)
+            with self.assertRaises(ProxyPoolError):
+                app.proxy_pool.set_sweep_interval_minutes(True)
 
-            # Set limit to 2 and verify persistence across ProxyPoolManager reload
+            # Set limit to 2 and sweep interval to 15 independently, verifying both persist across reload
             r_set = await self.client.put("/admin/proxies/settings", json_data={"max_accounts_per_proxy": 2})
             self.assertEqual(r_set.status_code, 200)
             self.assertEqual(r_set.json()["max_accounts_per_proxy"], 2)
+            r_sweep = await self.client.put("/admin/proxies/settings", json_data={"sweep_interval_minutes": 15})
+            self.assertEqual(r_sweep.status_code, 200)
+            self.assertEqual(r_sweep.json()["max_accounts_per_proxy"], 2)
+            self.assertEqual(r_sweep.json()["sweep_interval_minutes"], 15)
             reloaded = ProxyPoolManager(app.CFG)
             self.assertEqual(reloaded.max_accounts_per_proxy, 2)
+            self.assertEqual(reloaded.sweep_interval_minutes, 15)
 
             # 2 healthy proxies + 6 enabled accounts (1 busy) -> assigns 4 evenly (2 each), skips busy, leaves 2
             r1 = await self.client.post(

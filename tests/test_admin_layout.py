@@ -74,6 +74,10 @@ runtime_settings = {
     "video_hedge": False,
     "busy_retries": 3,
     "keepalive_disabled_accounts": False,
+    "keepalive_interval_min": 15,
+    "auto_relogin_batch_size": 5,
+    "auto_relogin_cooldown_hours": 6,
+    "save_media": True,
     "media_retention_days": 3,
     "max_tasks": 2000,
     "public_base": "",
@@ -932,6 +936,24 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 conc_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
                 check(len(conc_puts) == 1 and conc_puts[0]["body"] == {"max_concurrency": 6}, f"Max concurrency PUT mismatch: {conc_puts}")
+
+                # Verify auto-renewal timing inputs save live and reflect on Pool badge
+                for tid in ("input-keepalive-interval", "input-relogin-batch", "input-relogin-cooldown"):
+                    check(bool(page.js(f"!!document.querySelector('[data-testid=\"{tid}\"]')")), f"Missing runtime input {tid}")
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"input-keepalive-interval\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '10'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
+                wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                ka_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
+                check(len(ka_puts) == 1 and ka_puts[0]["body"] == {"keepalive_interval_min": 10}, f"Keepalive interval PUT mismatch: {ka_puts}")
+                page.js("document.querySelector('[data-nav=\"pool\"]').click()")
+                wait("document.querySelector('[data-testid=\"pool-keepalive-badge\"]')?.innerText.includes('10p')")
+                page.js("document.querySelector('[data-nav=\"settings\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"tunnel-card\"]')")
 
                 for sw in [1440, 390]:
                     page.send("Emulation.setDeviceMetricsOverride", {"width": sw, "height": 900, "deviceScaleFactor": 1, "mobile": False})

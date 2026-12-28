@@ -43,6 +43,7 @@ interface ProxiesTabProps {
   wireproxyAvailable: boolean
   portRange: [number, number]
   maxAccountsPerProxy: number
+  sweepIntervalMinutes: number
   sourceFilter: string
   onSourceFilterChange: (val: string) => void
   lang: Lang
@@ -65,6 +66,7 @@ export function ProxiesTab({
   stats,
   wireproxyAvailable,
   maxAccountsPerProxy,
+  sweepIntervalMinutes,
   sourceFilter,
   onSourceFilterChange,
   lang,
@@ -83,6 +85,8 @@ export function ProxiesTab({
   const [testingId, setTestingId] = useState<string | null>(null)
   const [maxLimitInput, setMaxLimitInput] = useState(String(maxAccountsPerProxy))
   const [savingLimit, setSavingLimit] = useState(false)
+  const [sweepIntervalInput, setSweepIntervalInput] = useState(String(sweepIntervalMinutes))
+  const [savingSweep, setSavingSweep] = useState(false)
 
   const [search, setSearch] = useState("")
   const [kindFilter, setKindFilter] = useState<"all" | "wireguard" | "http" | "socks5">("all")
@@ -99,6 +103,10 @@ export function ProxiesTab({
   useEffect(() => {
     setMaxLimitInput(String(maxAccountsPerProxy))
   }, [maxAccountsPerProxy])
+
+  useEffect(() => {
+    setSweepIntervalInput(String(sweepIntervalMinutes))
+  }, [sweepIntervalMinutes])
 
   useEffect(() => {
     if (sourceFilter === "all" || sourceFilter === "vpn" || sourceFilter === "manual") return
@@ -235,6 +243,30 @@ export function ProxiesTab({
       setMaxLimitInput(String(maxAccountsPerProxy))
     } finally {
       setSavingLimit(false)
+    }
+  }
+
+  const trimmedSweep = sweepIntervalInput.trim()
+  const parsedSweep = /^\d+$/.test(trimmedSweep) ? Number(trimmedSweep) : NaN
+  const sweepValid = Number.isInteger(parsedSweep) && parsedSweep >= 1 && parsedSweep <= 1440
+  const sweepDirty = sweepValid && parsedSweep !== sweepIntervalMinutes
+
+  const handleSaveSweepInterval = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!sweepValid || savingSweep) return
+    setSavingSweep(true)
+    try {
+      const r = await api<ProxyPoolResponse>("/admin/proxies/settings", {
+        method: "PUT",
+        body: { sweep_interval_minutes: parsedSweep },
+      })
+      onApplied(r)
+      toast.success(tr("toast_proxy_sweep_saved", { n: r.sweep_interval_minutes ?? parsedSweep }))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+      setSweepIntervalInput(String(sweepIntervalMinutes))
+    } finally {
+      setSavingSweep(false)
     }
   }
 
@@ -449,6 +481,36 @@ export function ProxiesTab({
                 size="xs"
                 data-testid="proxy-max-limit-save"
                 disabled={savingLimit || !limitDirty}
+              >
+                {tr("btn_save")}
+              </Button>
+            </form>
+            <form
+              onSubmit={(e) => void handleSaveSweepInterval(e)}
+              className="flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1"
+              title={tr("proxy_sweep_interval_hint")}
+              data-testid="proxy-sweep-interval-form"
+            >
+              <label htmlFor="proxy-sweep-interval-input" className="text-xs text-muted-foreground whitespace-nowrap">
+                {tr("label_proxy_sweep_interval")}
+              </label>
+              <Input
+                id="proxy-sweep-interval-input"
+                data-testid="proxy-sweep-interval-input"
+                type="number"
+                min={1}
+                max={1440}
+                step={1}
+                value={sweepIntervalInput}
+                onChange={(e) => setSweepIntervalInput(e.target.value)}
+                className="h-6 w-16 px-1.5 font-mono text-xs text-center"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                size="xs"
+                data-testid="proxy-sweep-interval-save"
+                disabled={savingSweep || !sweepDirty}
               >
                 {tr("btn_save")}
               </Button>

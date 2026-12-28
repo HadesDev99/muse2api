@@ -286,7 +286,8 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | `MUSE2API_IMAGE_TIMEOUT` / `VIDEO` / `CHAT` | `240` / `600` / `300` | Giới hạn thời gian xử lý từng loại tác vụ (giây) |
 | `MUSE2API_DB_PATH` | `data/muse2api.db` | Đường dẫn tệp cơ sở dữ liệu SQLite |
 | `MUSE2API_MAX_TASKS` | `500` (`2000` Docker) | Số bản ghi tác vụ tối đa giữ trong lịch sử |
-| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Số ngày giữ tệp media (`0` = giữ vĩnh viễn) |
+| `MUSE2API_SAVE_MEDIA` | `1` | Bật/tắt lưu tệp media cục bộ (`0` = chỉ giữ tạm 15 phút để client tải rồi tự xóa) |
+| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Số ngày giữ tệp media khi bật lưu (`0` = giữ vĩnh viễn) |
 | `MUSE2API_TOOL_PROTOCOL` | `0` (`1` Docker) | Bật giao thức Tool Calling cho AI Agent (hoặc header `X-Muse2api-Tool-Protocol`) |
 | `MUSE2API_STREAM_REASONING` | `1` | Tách luồng suy luận sang `reasoning_content` / `thinking` |
 | `MUSE2API_THREAD_CACHE` / `AUTO_DELETE_THREADS` | `1` / `1` | Bộ nhớ đệm hội thoại nhiều lượt và tự xóa chat tạm trên Muse |

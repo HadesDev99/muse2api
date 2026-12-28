@@ -286,7 +286,8 @@ Most operational parameters below can also be updated live and persisted inside 
 | `MUSE2API_IMAGE_TIMEOUT` / `VIDEO` / `CHAT` | `240` / `600` / `300` | Per-task timeout in seconds |
 | `MUSE2API_DB_PATH` | `data/muse2api.db` | Path to SQLite database file |
 | `MUSE2API_MAX_TASKS` | `500` (`2000` Docker) | Max task records kept in history |
-| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Days to retain media files (`0` = keep forever) |
+| `MUSE2API_SAVE_MEDIA` | `1` | Toggle local media storage (`0` = temporary 15m relay only, then auto-delete) |
+| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Days to retain media files when saving is enabled (`0` = keep forever) |
 | `MUSE2API_TOOL_PROTOCOL` | `0` (`1` Docker) | Enable Tool Calling protocol for AI Agents (or `X-Muse2api-Tool-Protocol` header) |
 | `MUSE2API_STREAM_REASONING` | `1` | Split reasoning stream into `reasoning_content` / `thinking` |
 | `MUSE2API_THREAD_CACHE` / `AUTO_DELETE_THREADS` | `1` / `1` | Multi-turn thread cache and automatic cleanup of temp Muse chats |

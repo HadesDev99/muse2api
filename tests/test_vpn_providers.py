@@ -1229,6 +1229,100 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
             app.proxy_pool = orig_pool
             app.vpn_accounts = orig_vpn
 
+    def test_delete_vpn_auto_migrates_and_batch_delete_skips_busy(self):
+        from muse2api.vpn_providers import build_surfshark_conf
+
+        orig_pool = app.proxy_pool
+        orig_vpn = app.vpn_accounts
+        orig_accounts = list(app.store.accounts)
+        orig_busy = set(app.ACCOUNT_POOL.busy_accounts)
+        app.proxy_pool = self.pool
+        app.vpn_accounts = self.mgr
+        app.store.accounts = []
+        app.ACCOUNT_POOL.busy_accounts.clear()
+        client = QueryClient(app.app, {"Authorization": "Bearer vpn-test-key"})
+        try:
+            # Clean healthy fallback proxy outside the doomed VPN accounts.
+            clean_px = app.proxy_pool.add_http_or_socks("http://198.51.100.77:8080", name="clean-fallback")
+            clean_px["status"] = {"ok": True, "quality_ok": True, "latency_ms": 20}
+
+            v1 = app.vpn_accounts.upsert_account(provider="surfshark", label="Exp 1", cookies={"c": "1"})
+            v2 = app.vpn_accounts.upsert_account(provider="surfshark", label="Exp 2", cookies={"c": "2"})
+            v3 = app.vpn_accounts.upsert_account(provider="surfshark", label="Busy 3", cookies={"c": "3"})
+
+            p1 = app.proxy_pool.add_wireguard(
+                build_surfshark_conf(_make_key(11), _make_key(12), "198.51.100.11:51820", "US 1", "k1"),
+                name="wg-v1",
+                vpn_account_id=v1["id"],
+                vpn_provider="surfshark",
+                sync_wiremux=False,
+            )
+            p1["status"] = {"ok": True, "quality_ok": True, "latency_ms": 10}
+            p2 = app.proxy_pool.add_wireguard(
+                build_surfshark_conf(_make_key(13), _make_key(14), "198.51.100.12:51820", "US 2", "k2"),
+                name="wg-v2",
+                vpn_account_id=v2["id"],
+                vpn_provider="surfshark",
+                sync_wiremux=False,
+            )
+            p2["status"] = {"ok": True, "quality_ok": True, "latency_ms": 10}
+            p3 = app.proxy_pool.add_wireguard(
+                build_surfshark_conf(_make_key(15), _make_key(16), "198.51.100.13:51820", "US 3", "k3"),
+                name="wg-v3",
+                vpn_account_id=v3["id"],
+                vpn_provider="surfshark",
+                sync_wiremux=False,
+            )
+
+            m1 = app.store.add_account({"hatch_sess": "s1"}, label="muse-1")
+            app.store.update_account(m1["id"], proxy={"server": p1["server"]})
+            m2 = app.store.add_account({"hatch_sess": "s2"}, label="muse-2")
+            app.store.update_account(m2["id"], proxy={"server": p2["server"]})
+            m3 = app.store.add_account({"hatch_sess": "s3"}, label="muse-3")
+            app.store.update_account(m3["id"], proxy={"server": p3["server"]})
+            app.ACCOUNT_POOL.busy_accounts.add(m3["id"])
+
+            async def _run():
+                # Batch delete v1, v2, v3 -> v1 & v2 deleted and m1/m2 both migrate to clean_px (never onto each other), v3 skipped busy.
+                with patch.object(app.proxy_pool, "sync_wireguard_tunnels") as sync_mock:
+                    r = await client.post(
+                        "/admin/vpn-accounts/batch-delete",
+                        json_data={"ids": [v1["id"], v2["id"], v3["id"]], "delete_proxies": True, "migrate_accounts": True},
+                    )
+                self.assertEqual(r.status_code, 200)
+                body = r.json()
+                self.assertEqual(body["deleted_accounts"], 2)
+                self.assertEqual(body["deleted_proxies"], 2)
+                self.assertEqual(body["migrated_count"], 2)
+                self.assertEqual(body["unbound_count"], 0)
+                self.assertEqual(body["skipped_busy"], ["Busy 3"])
+                self.assertEqual(sync_mock.call_count, 1)
+                self.assertEqual(app.store.get_account(m1["id"])["proxy"]["server"], clean_px["server"])
+                self.assertEqual(app.store.get_account(m2["id"])["proxy"]["server"], clean_px["server"])
+                self.assertEqual(app.store.get_account(m3["id"])["proxy"]["server"], p3["server"])
+
+                # Release busy on m3, remove clean_px so no fallback exists -> single delete unbinds m3 cleanly.
+                app.ACCOUNT_POOL.busy_accounts.discard(m3["id"])
+                app.proxy_pool.delete_entry(clean_px["id"], sync_wiremux=False)
+                with patch.object(app.proxy_pool, "sync_wireguard_tunnels") as sync_mock2:
+                    r2 = await client.delete(f"/admin/vpn-accounts/{v3['id']}?delete_proxies=true&migrate_accounts=true&force=true")
+                self.assertEqual(r2.status_code, 200)
+                b2 = r2.json()
+                self.assertEqual(b2["deleted_proxies"], 1)
+                self.assertEqual(b2["migrated_count"], 0)
+                self.assertEqual(b2["unbound_count"], 1)
+                self.assertEqual(sync_mock2.call_count, 1)
+                self.assertEqual(app.store.get_account(m3["id"]).get("proxy"), {})
+                self.assertEqual(b2["vpn_accounts"], [])
+
+            asyncio.run(_run())
+        finally:
+            app.ACCOUNT_POOL.busy_accounts.clear()
+            app.ACCOUNT_POOL.busy_accounts.update(orig_busy)
+            app.store.accounts = orig_accounts
+            app.proxy_pool = orig_pool
+            app.vpn_accounts = orig_vpn
+
 
 if __name__ == "__main__":
     unittest.main()

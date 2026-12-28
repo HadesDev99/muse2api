@@ -109,6 +109,7 @@ interface PoolTabProps {
   accounts: Account[]
   proxies?: ProxyPoolEntry[]
   stats: PoolStats
+  keepaliveIntervalMin?: number
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
@@ -164,6 +165,7 @@ export function PoolTab({
   accounts,
   proxies = [],
   stats,
+  keepaliveIntervalMin = 15,
   lang,
   api,
   tr,
@@ -1003,11 +1005,11 @@ export function PoolTab({
       <div className="rounded-xl border bg-card shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
           <div className="flex items-center gap-2">
-            <Badge variant="success" className="font-normal">
+            <Badge variant="success" className="font-normal" data-testid="pool-keepalive-badge">
               <span className="size-1.5 rounded-full bg-emerald-500" />
-              {tr("auto_keepalive")}
+              {tr("auto_keepalive", { n: keepaliveIntervalMin })}
             </Badge>
-            <InfoHint text={tr("auto_keepalive_hint")} />
+            <InfoHint text={tr("auto_keepalive_hint", { n: keepaliveIntervalMin })} />
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

@@ -118,6 +118,9 @@ export interface RuntimeSettings {
   video_hedge: boolean
   busy_retries: number
   keepalive_disabled_accounts: boolean
+  keepalive_interval_min?: number
+  auto_relogin_batch_size?: number
+  auto_relogin_cooldown_hours?: number
   save_media?: boolean
   media_retention_days: number
   max_tasks: number
@@ -271,6 +274,7 @@ export interface ProxyPoolResponse {
   wireproxy_available?: boolean
   port_range?: [number, number]
   max_accounts_per_proxy?: number
+  sweep_interval_minutes?: number
   stats?: {
     total?: number
     enabled?: number
@@ -318,6 +322,23 @@ export interface TaskItem {
     url?: string
     bytes?: number
   } | null
+}
+
+export interface TaskStats {
+  total: number
+  succeeded: number
+  processing: number
+  queued: number
+  failed: number
+}
+
+export interface TasksResponse {
+  tasks?: TaskItem[]
+  total?: number
+  filtered?: number
+  offset?: number
+  limit?: number
+  stats?: TaskStats
 }
 
 export interface MediaItem {

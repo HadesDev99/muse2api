@@ -452,6 +452,64 @@ class GuidedLoginTests(unittest.TestCase):
         self.assertEqual((kwargs.get("env") or {}).get("DISPLAY"), ":67")
         self.assertIn(888881, terminated)
 
+    def test_detach_last_viewer_auto_closes_headless_session_after_grace(self):
+        class FakeWS:
+            async def send_text(self, text):
+                pass
+
+        async def run():
+            mgr = GuidedLoginManager()
+            mgr.VIEWER_DISCONNECT_GRACE_SEC = 0.05
+
+            # 1. Headless browse session auto-cancels after last viewer closes tab
+            sid1 = "browseclose1"
+            mgr._sessions[sid1] = {
+                "session_id": sid1,
+                "mode": "browse",
+                "status": "browsing",
+                "headless": True,
+                "cancelled": False,
+            }
+            ws1 = FakeWS()
+            await mgr.attach_viewer(sid1, ws1)
+            mgr.detach_viewer(sid1, ws1)
+            await asyncio.sleep(0.09)
+            self.assertTrue(mgr._sessions[sid1]["cancelled"])
+            self.assertEqual(mgr._sessions[sid1]["status"], "cancelled")
+
+            # 2. Reconnecting within grace window (e.g. F5 reload) keeps session alive
+            sid2 = "browsereload"
+            mgr._sessions[sid2] = {
+                "session_id": sid2,
+                "mode": "browse",
+                "status": "browsing",
+                "headless": True,
+                "cancelled": False,
+            }
+            ws2a, ws2b = FakeWS(), FakeWS()
+            await mgr.attach_viewer(sid2, ws2a)
+            mgr.detach_viewer(sid2, ws2a)
+            await asyncio.sleep(0.02)
+            await mgr.attach_viewer(sid2, ws2b)
+            await asyncio.sleep(0.06)
+            self.assertFalse(mgr._sessions[sid2]["cancelled"])
+            self.assertEqual(mgr._sessions[sid2]["status"], "browsing")
+
+            # 3. Non-headless desktop window and provisioning sessions are not cancelled on tab close
+            for sid, state in (
+                ("desktopwin", {"mode": "vpn", "status": "waiting_login", "headless": False, "cancelled": False}),
+                ("vpnprov", {"mode": "vpn", "status": "provisioning", "headless": True, "cancelled": False}),
+            ):
+                mgr._sessions[sid] = {"session_id": sid, **state}
+                ws = FakeWS()
+                await mgr.attach_viewer(sid, ws)
+                mgr.detach_viewer(sid, ws)
+            await asyncio.sleep(0.08)
+            self.assertFalse(mgr._sessions["desktopwin"]["cancelled"])
+            self.assertFalse(mgr._sessions["vpnprov"]["cancelled"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

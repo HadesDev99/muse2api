@@ -179,6 +179,12 @@ class Config:
     # to preserve session liveness, while remaining excluded from image/video/chat scheduling.
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
+    keepalive_interval_min: int = field(
+        default_factory=lambda: max(1, min(1440, int(_env("MUSE2API_KEEPALIVE_INTERVAL_MIN", "15")))))
+    auto_relogin_batch_size: int = field(
+        default_factory=lambda: max(1, min(50, int(_env("MUSE2API_AUTO_RELOGIN_BATCH_SIZE", "5")))))
+    auto_relogin_cooldown_hours: int = field(
+        default_factory=lambda: max(1, min(168, int(_env("MUSE2API_AUTO_RELOGIN_COOLDOWN_HOURS", "6")))))
 
     # Concurrency and proxy pool port range
     wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
@@ -193,9 +199,13 @@ class Config:
         default_factory=lambda: _env("MUSE2API_CLOUDFLARED_BIN", "").strip()
     )
 
-    # Storage cleanup: temporary download dirs default to 2h TTL; historical media defaults to 0 (keep forever; set days to enable pruning)
+    # Storage cleanup: temporary download dirs default to 2h TTL; save_media defaults to True
+    # (when False, media files are only kept briefly for client relay then auto-deleted);
+    # historical media retention defaults to 0 (keep forever; set days to enable pruning)
     download_temp_ttl: int = field(
         default_factory=lambda: max(600, int(_env("MUSE2API_DOWNLOAD_TEMP_TTL", "7200"))))
+    save_media: bool = field(
+        default_factory=lambda: _env("MUSE2API_SAVE_MEDIA", "1").strip().lower() not in ("0", "false", "no"))
     media_retention_days: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
 

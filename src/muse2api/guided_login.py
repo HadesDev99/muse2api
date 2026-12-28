@@ -1056,6 +1056,10 @@ def refresh_vpn_profile_session(
 class GuidedLoginManager:
     """Manages isolated Chromium sessions for interactive Muse.ai login."""
 
+    # Short grace window on viewer disconnect so F5 reload or 1.5s WS reconnects survive,
+    # while closing the tab shuts down Chromium/Xvfb promptly instead of idling until timeout.
+    VIEWER_DISCONNECT_GRACE_SEC = 5.0
+
     def __init__(self) -> None:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._secrets: dict[str, str] = {}
@@ -1064,6 +1068,7 @@ class GuidedLoginManager:
         self._clients: dict[str, SimpleCDPClient] = {}
         self._meta: dict[str, dict[str, Any]] = {}
         self._viewers: dict[str, set[Any]] = {}
+        self._disconnect_timers: dict[str, asyncio.Task] = {}
 
     @staticmethod
     def get_capabilities(configured_chromium: str = "") -> dict[str, Any]:
@@ -1096,9 +1101,16 @@ class GuidedLoginManager:
             count += _ACTIVE_VPN_REFRESHES
         return count
 
+    def _cancel_disconnect_timer(self, session_id: str) -> None:
+        timer = self._disconnect_timers.pop(session_id, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+
     def shutdown_all_sync(self) -> int:
         """Cancel all interactive browser sessions and terminate any Chromium/Xvfb children."""
         active_states = {"starting", "waiting_login", "browsing", "saving", "provisioning"}
+        for sid in list(self._disconnect_timers):
+            self._cancel_disconnect_timer(sid)
         for sid, session in list(self._sessions.items()):
             if session.get("status") in active_states:
                 session["cancelled"] = True
@@ -1129,6 +1141,7 @@ class GuidedLoginManager:
                     bucket.discard(ws)
 
     async def attach_viewer(self, session_id: str, websocket: Any) -> None:
+        self._cancel_disconnect_timer(session_id)
         bucket = self._viewers.setdefault(session_id, set())
         bucket.add(websocket)
         session = self.get_status(session_id)
@@ -1146,6 +1159,43 @@ class GuidedLoginManager:
         bucket = self._viewers.get(session_id)
         if bucket is not None:
             bucket.discard(websocket)
+        if bucket:
+            return
+        session = self._sessions.get(session_id)
+        if (
+            not session
+            or not session.get("headless", True)
+            or session.get("cancelled")
+            or session.get("status") not in {"starting", "waiting_login", "browsing"}
+        ):
+            return
+        self._cancel_disconnect_timer(session_id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _close_if_orphaned() -> None:
+            try:
+                await asyncio.sleep(self.VIEWER_DISCONNECT_GRACE_SEC)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._disconnect_timers.get(session_id) is asyncio.current_task():
+                    self._disconnect_timers.pop(session_id, None)
+            if self._viewers.get(session_id):
+                return
+            cur = self._sessions.get(session_id)
+            if (
+                cur
+                and cur.get("headless", True)
+                and not cur.get("cancelled")
+                and cur.get("status") in {"starting", "waiting_login", "browsing"}
+            ):
+                log.info("[GUIDED_LOGIN] Auto-closing session %s after last viewer disconnected", session_id)
+                await self.cancel_session(session_id)
+
+        self._disconnect_timers[session_id] = loop.create_task(_close_if_orphaned())
 
     async def handle_viewer_message(self, session_id: str, msg: dict[str, Any]) -> None:
         if not isinstance(msg, dict):
@@ -1842,9 +1892,11 @@ class GuidedLoginManager:
             finally:
                 if locked_vid:
                     release_vpn_profile(locked_vid)
+                self._cancel_disconnect_timer(session_id)
                 self._tasks.pop(session_id, None)
 
     async def cancel_session(self, session_id: str) -> bool:
+        self._cancel_disconnect_timer(session_id)
         session = self._sessions.get(session_id)
         if not session:
             return False
@@ -2242,6 +2294,7 @@ class GuidedLoginManager:
                 except Exception:
                     pass
             shutil.rmtree(profile_dir, ignore_errors=True)
+            self._cancel_disconnect_timer(session_id)
             self._tasks.pop(session_id, None)
 
 

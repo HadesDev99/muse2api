@@ -918,6 +918,33 @@ STATIC_DIR = _detect_static_dir()
 _PUBLIC_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-:\[\]]+(?:/[A-Za-z0-9._~\-/]*)?$")
 
 
+_KEEPALIVE_WAKE_LOOP: asyncio.AbstractEventLoop | None = None
+_KEEPALIVE_WAKE_EVENT: asyncio.Event | None = None
+
+
+def _keepalive_interval_sec() -> int:
+    return max(60, min(1440 * 60, int(getattr(CFG, "keepalive_interval_min", 15) or 15) * 60))
+
+
+def _auto_relogin_batch_size() -> int:
+    return max(1, min(50, int(getattr(CFG, "auto_relogin_batch_size", 5) or 5)))
+
+
+def _auto_relogin_cooldown_sec() -> int:
+    return max(3600, min(168 * 3600, int(getattr(CFG, "auto_relogin_cooldown_hours", 6) or 6) * 3600))
+
+
+def _wake_keepalive_loop() -> None:
+    loop = _KEEPALIVE_WAKE_LOOP
+    ev = _KEEPALIVE_WAKE_EVENT
+    if loop is None or ev is None or loop.is_closed():
+        return
+    try:
+        loop.call_soon_threadsafe(ev.set)
+    except RuntimeError:
+        pass
+
+
 class RuntimeSettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tool_protocol: bool | None = None
@@ -935,6 +962,9 @@ class RuntimeSettingsPatch(BaseModel):
     video_hedge: bool | None = None
     busy_retries: int | None = Field(default=None, ge=0, le=10)
     keepalive_disabled_accounts: bool | None = None
+    keepalive_interval_min: int | None = Field(default=None, ge=1, le=1440)
+    auto_relogin_batch_size: int | None = Field(default=None, ge=1, le=50)
+    auto_relogin_cooldown_hours: int | None = Field(default=None, ge=1, le=168)
     save_media: bool | None = None
     media_retention_days: int | None = Field(default=None, ge=0, le=365)
     max_tasks: int | None = Field(default=None, ge=50, le=100000)
@@ -984,6 +1014,9 @@ class RuntimeSettingsManager:
         "video_timeout",
         "chat_timeout",
         "keepalive_disabled_accounts",
+        "keepalive_interval_min",
+        "auto_relogin_batch_size",
+        "auto_relogin_cooldown_hours",
         "save_media",
         "media_retention_days",
         "max_tasks",
@@ -1026,6 +1059,11 @@ class RuntimeSettingsManager:
             BUSY_RETRIES = int(values["busy_retries"])
         if "queue_timeout" in values:
             QUEUE_POLICY.save(QueueSettings(queue_timeout=int(values["queue_timeout"])))
+        if "keepalive_interval_min" in values:
+            ks = globals().get("KEEPALIVE_STATE")
+            if isinstance(ks, dict) and ks.get("last_run"):
+                ks["next_run"] = int(ks["last_run"]) + _keepalive_interval_sec()
+            _wake_keepalive_loop()
 
     def _write_locked(self, data: dict[str, Any]) -> None:
         parent = os.path.dirname(self.path)
@@ -1080,6 +1118,9 @@ class RuntimeSettingsManager:
                 "video_hedge": bool(VIDEO_HEDGE),
                 "busy_retries": int(BUSY_RETRIES),
                 "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
+                "keepalive_interval_min": int(getattr(CFG, "keepalive_interval_min", 15)),
+                "auto_relogin_batch_size": int(getattr(CFG, "auto_relogin_batch_size", 5)),
+                "auto_relogin_cooldown_hours": int(getattr(CFG, "auto_relogin_cooldown_hours", 6)),
                 "save_media": bool(getattr(CFG, "save_media", True)),
                 "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
                 "max_tasks": int(getattr(CFG, "max_tasks", 500)),
@@ -2542,7 +2583,8 @@ class ProxyPoolAutoAssignRequest(BaseModel):
 
 
 class ProxyPoolSettingsRequest(BaseModel):
-    max_accounts_per_proxy: int = Field(ge=1, le=1000)
+    max_accounts_per_proxy: int | None = Field(default=None, ge=1, le=1000)
+    sweep_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
 
 
 class VpnAccountConnectRequest(BaseModel):
@@ -2565,6 +2607,14 @@ class VpnAccountGenerateRequest(BaseModel):
 
 class VpnAccountSyncAllRequest(BaseModel):
     ids: list[str] = Field(default_factory=list)
+
+
+class VpnAccountBatchDeleteRequest(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+    delete_proxies: bool = True
+    revoke_remote: bool = False
+    migrate_accounts: bool = True
+    force: bool = True
 
 
 class VpnAccountPatchRequest(BaseModel):
@@ -8615,6 +8665,7 @@ def _proxies_payload() -> dict:
         "wireproxy_available": proxy_pool.wiremux_available(),
         "port_range": [CFG.wg_port_start, CFG.wg_port_end],
         "max_accounts_per_proxy": proxy_pool.max_accounts_per_proxy,
+        "sweep_interval_minutes": proxy_pool.sweep_interval_minutes,
         "stats": {
             "total": len(items),
             "enabled": sum(1 for p in items if p.get("enabled", True)),
@@ -9031,40 +9082,67 @@ async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(aut
     }
 
 
-@app.delete("/admin/vpn-accounts/{vid}")
-async def delete_vpn_account(
+def _delete_vpn_account_sync(
     vid: str,
+    *,
     delete_proxies: bool = True,
     revoke_remote: bool = False,
+    migrate_accounts: bool = True,
     force: bool = True,
-    _=Depends(auth),
-):
-    def _run():
-        acc = vpn_accounts.get_account(vid)
-        if not acc:
-            raise HTTPException(404, "VPN account not found")
-        linked = [e for e in proxy_pool.entries if e.get("vpn_account_id") == vid]
-        unbound_count = 0
-        deleted_count = 0
-        revoked_keys = 0
-        if delete_proxies and linked:
-            servers = {e.get("server") for e in linked if e.get("server")}
-            with ACCOUNT_POOL.cond:
-                bound = [
-                    a for a in store.accounts
-                    if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in servers
-                ]
-                if bound and not force:
-                    raise HTTPException(
-                        409,
-                        f"{len(bound)} accounts are still bound to this VPN account's proxies, confirm force delete",
+    exclude_servers: set[str] | None = None,
+    sync_wiremux: bool = True,
+) -> dict[str, Any]:
+    acc = vpn_accounts.get_account(vid)
+    if not acc:
+        raise HTTPException(404, "VPN account not found")
+    acc_label = str(acc.get("label") or vid)
+    linked = [e for e in proxy_pool.entries if e.get("vpn_account_id") == vid]
+    migrated_count = 0
+    unbound_count = 0
+    deleted_count = 0
+    revoked_keys = 0
+    if delete_proxies and linked:
+        servers = {str(e.get("server") or "") for e in linked if e.get("server")}
+        excluded = set(exclude_servers or ()) | servers
+        with ACCOUNT_POOL.cond:
+            bound = [
+                a for a in store.accounts
+                if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in servers
+            ]
+            if bound and not force:
+                raise HTTPException(
+                    409,
+                    f"{len(bound)} accounts are still bound to this VPN account's proxies, confirm force delete",
+                )
+            for a in bound:
+                if a["id"] in ACCOUNT_POOL.busy_accounts:
+                    raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
+            for a in bound:
+                aid = a["id"]
+                picked = (
+                    proxy_pool.pick_proxy(
+                        list(store.accounts),
+                        allow_sharing=True,
+                        exclude_account_id=aid,
+                        exclude_servers=excluded,
                     )
-                for a in bound:
-                    if a["id"] in ACCOUNT_POOL.busy_accounts:
-                        raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
-                for a in bound:
+                    if migrate_accounts
+                    else None
+                )
+                if picked:
                     store.update_account(
-                        a["id"],
+                        aid,
+                        proxy=picked["config"],
+                        synced_at=0,
+                        last_keepalive=0,
+                        checked_at=0,
+                        proxy_status={},
+                        note=f"Auto-switched from removed VPN account {acc_label}",
+                    )
+                    migrated_count += 1
+                else:
+                    store.update_account(
+                        aid,
                         proxy={},
                         synced_at=0,
                         last_keepalive=0,
@@ -9073,31 +9151,118 @@ async def delete_vpn_account(
                         ok=None,
                         note="Proxy removed with VPN account",
                     )
-                    engine._last_http_renew.pop(a["id"], None)
-                    invalidate_token_cache(a["id"])
-                unbound_count = len(bound)
-            if revoke_remote:
-                revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
-                    acc,
-                    [str(e.get("vpn_key_id") or "") for e in linked if e.get("vpn_key_id")],
-                )
-            for e in linked:
-                proxy_pool.delete_entry(e["id"], sync_wiremux=False)
-                _clear_proxy_region_strikes(e.get("server"))
-                deleted_count += 1
-            if deleted_count > 0:
-                proxy_pool.sync_wireguard_tunnels(start_if_stopped=False)
-        elif revoke_remote and linked:
+                    unbound_count += 1
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+        if revoke_remote:
             revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
                 acc,
                 [str(e.get("vpn_key_id") or "") for e in linked if e.get("vpn_key_id")],
             )
-        vpn_accounts.delete_account(vid)
+        for e in linked:
+            proxy_pool.delete_entry(e["id"], sync_wiremux=False)
+            _clear_proxy_region_strikes(e.get("server"))
+            deleted_count += 1
+        if sync_wiremux and deleted_count > 0:
+            proxy_pool.sync_wireguard_tunnels(start_if_stopped=False)
+    elif revoke_remote and linked:
+        revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
+            acc,
+            [str(e.get("vpn_key_id") or "") for e in linked if e.get("vpn_key_id")],
+        )
+    vpn_accounts.delete_account(vid)
+    return {
+        "deleted_proxies": deleted_count,
+        "migrated_count": migrated_count,
+        "unbound_count": unbound_count,
+        "revoked_keys": revoked_keys,
+    }
+
+
+@app.post("/admin/vpn-accounts/batch-delete")
+async def batch_delete_vpn_accounts(req: VpnAccountBatchDeleteRequest, _=Depends(auth)):
+    uniq_ids = [i for i in dict.fromkeys(req.ids) if i]
+    if not uniq_ids:
+        raise HTTPException(400, "Select at least one VPN account")
+
+    def _run():
+        existing = [vid for vid in uniq_ids if vpn_accounts.get_account(vid) is not None]
+        if not existing:
+            raise HTTPException(404, "No matching VPN accounts found")
+        existing_set = set(existing)
+        # Exclude every proxy being deleted in this batch so accounts never migrate onto a doomed peer.
+        batch_servers = {
+            str(e.get("server") or "")
+            for e in proxy_pool.entries
+            if e.get("vpn_account_id") in existing_set and e.get("server")
+        }
+        deleted_accounts = 0
+        deleted_proxies = 0
+        migrated_count = 0
+        unbound_count = 0
+        revoked_keys = 0
+        skipped_busy: list[str] = []
+        for vid in existing:
+            acc = vpn_accounts.get_account(vid)
+            if not acc:
+                continue
+            try:
+                res = _delete_vpn_account_sync(
+                    vid,
+                    delete_proxies=req.delete_proxies,
+                    revoke_remote=req.revoke_remote,
+                    migrate_accounts=req.migrate_accounts,
+                    force=req.force,
+                    exclude_servers=batch_servers,
+                    sync_wiremux=False,
+                )
+                deleted_accounts += 1
+                deleted_proxies += int(res["deleted_proxies"])
+                migrated_count += int(res["migrated_count"])
+                unbound_count += int(res["unbound_count"])
+                revoked_keys += int(res["revoked_keys"])
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    skipped_busy.append(str(acc.get("label") or vid))
+                    continue
+                raise
+        if deleted_proxies > 0:
+            proxy_pool.sync_wireguard_tunnels(start_if_stopped=False)
         return {
             "ok": True,
-            "deleted_proxies": deleted_count,
+            "deleted_accounts": deleted_accounts,
+            "deleted_proxies": deleted_proxies,
+            "migrated_count": migrated_count,
             "unbound_count": unbound_count,
             "revoked_keys": revoked_keys,
+            "skipped_busy": skipped_busy,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.delete("/admin/vpn-accounts/{vid}")
+async def delete_vpn_account(
+    vid: str,
+    delete_proxies: bool = True,
+    revoke_remote: bool = False,
+    migrate_accounts: bool = True,
+    force: bool = True,
+    _=Depends(auth),
+):
+    def _run():
+        res = _delete_vpn_account_sync(
+            vid,
+            delete_proxies=delete_proxies,
+            revoke_remote=revoke_remote,
+            migrate_accounts=migrate_accounts,
+            force=force,
+            sync_wiremux=True,
+        )
+        return {
+            "ok": True,
+            **res,
             **_proxies_payload(),
         }
 
@@ -9354,8 +9519,14 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
 
 @app.put("/admin/proxies/settings")
 def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
+    if req.max_accounts_per_proxy is None and req.sweep_interval_minutes is None:
+        raise HTTPException(400, "No proxy pool settings provided")
     try:
-        proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
+        if req.max_accounts_per_proxy is not None:
+            proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
+        if req.sweep_interval_minutes is not None:
+            proxy_pool.set_sweep_interval_minutes(req.sweep_interval_minutes)
+            _wake_proxy_sweep_loop()
     except ProxyPoolError as exc:
         raise HTTPException(400, str(exc)) from None
     return {"ok": True, **_proxies_payload()}
@@ -9846,8 +10017,27 @@ def _persist_env(key: str, value: str):
 
 # ------------------------- Admin: Tasks / Media -------------------------
 @app.get("/admin/tasks")
-def admin_tasks(limit: int = 50, _=Depends(auth)):
-    return {"tasks": store.list_tasks(limit)}
+def admin_tasks(
+    limit: int = 50,
+    offset: int = 0,
+    q: str = "",
+    status: str = "",
+    kind: str = "",
+    from_ts: float | None = None,
+    to_ts: float | None = None,
+    sort: str = "desc",
+    _=Depends(auth),
+):
+    return store.query_tasks(
+        limit=limit,
+        offset=offset,
+        q=q,
+        status=status,
+        kind=kind,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        sort_desc=(sort or "desc").strip().lower() != "asc",
+    )
 
 
 @app.delete("/admin/tasks/{tid}")
@@ -10346,8 +10536,8 @@ async def _trigger_auto_relogin_batch(now_ts: int | None = None) -> dict[str, An
     now_val = int(time.time() if now_ts is None else now_ts)
     expired_creds = [
         c for c in _build_relogin_creds(only_expired=True, now_ts=now_val)
-        if (now_val - _AUTO_RELOGIN_LAST_TRY.get(c.account_id, 0.0)) >= _AUTO_RELOGIN_COOLDOWN_SEC
-    ][:_AUTO_RELOGIN_BATCH_SIZE]
+        if (now_val - _AUTO_RELOGIN_LAST_TRY.get(c.account_id, 0.0)) >= _auto_relogin_cooldown_sec()
+    ][:_auto_relogin_batch_size()]
     if not expired_creds:
         return None
     try:
@@ -10593,7 +10783,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 "skipped": skipped,
             }
             KEEPALIVE_STATE["last_result"] = summary
-            KEEPALIVE_STATE["next_run"] = now + 900
+            KEEPALIVE_STATE["next_run"] = now + _keepalive_interval_sec()
             return summary
         finally:
             KEEPALIVE_STATE["running"] = False
@@ -10637,6 +10827,8 @@ def _prune_media_dir_sync(cutoff: float) -> int:
     if not os.path.isdir(CFG.media_dir):
         return 0
     for name in os.listdir(CFG.media_dir):
+        if name.startswith("."):
+            continue
         p = os.path.join(CFG.media_dir, name)
         try:
             if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
@@ -10723,9 +10915,68 @@ def _cleanup_storage_sync() -> dict:
     return {"removed_temp": removed_temp, "removed_media": removed_media}
 
 
+_PROXY_SWEEP_WAKE: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+
+def _wake_proxy_sweep_loop() -> None:
+    pair = _PROXY_SWEEP_WAKE
+    if pair is None:
+        return
+    loop, ev = pair
+    if not loop.is_closed():
+        loop.call_soon_threadsafe(ev.set)
+
+
+def _sweep_proxies_sync() -> None:
+    if not proxy_pool.entries:
+        return
+    probe_cookies = _pick_access_probe_cookies()
+    proxy_pool.test_all(
+        only_enabled=True,
+        auto_disable_bad=True,
+        access_probe_cookies=probe_cookies,
+    )
+    recovered = proxy_pool.recover_auto_disabled(
+        access_probe_cookies=probe_cookies,
+    )
+    for pe in recovered:
+        _clear_proxy_region_strikes(pe.get("server"))
+    _reconcile_all_disabled_proxies()
+
+
+async def _proxy_sweep_loop():
+    """Periodically check enabled proxies and recover transiently auto-disabled ones."""
+    global _PROXY_SWEEP_WAKE
+    ev = asyncio.Event()
+    _PROXY_SWEEP_WAKE = (asyncio.get_running_loop(), ev)
+    last_run = time.monotonic()
+    log.info("[Proxy Pool] Periodic health & recovery sweep started (interval: %dm)", proxy_pool.sweep_interval_minutes)
+    while True:
+        ev.clear()
+        interval_sec = max(60, proxy_pool.sweep_interval_minutes * 60)
+        wait_sec = max(0.0, (last_run + interval_sec) - time.monotonic())
+        if wait_sec > 0:
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=wait_sec)
+                continue
+            except asyncio.TimeoutError:
+                pass
+        last_run = time.monotonic()
+        try:
+            await asyncio.to_thread(_sweep_proxies_sync)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Periodic proxy IP quality sweep error: %s", e)
+
+
 async def _keepalive_loop():
-    """Background daemon polling account health every 15 minutes (48h VM keep-alive + 30d One-Tap renewal)."""
-    log.info("[Keep-Alive Daemon] Started, interval: 15m (One-Tap 30d/90d silent renewal enabled)")
+    """Background daemon polling account health on the live configured interval (48h VM keep-alive + 30d One-Tap renewal)."""
+    global _KEEPALIVE_WAKE_LOOP, _KEEPALIVE_WAKE_EVENT
+    _KEEPALIVE_WAKE_LOOP = asyncio.get_running_loop()
+    _KEEPALIVE_WAKE_EVENT = asyncio.Event()
+    log.info(
+        "[Keep-Alive Daemon] Started, interval: %dm (One-Tap 30d/90d silent renewal enabled)",
+        int(_keepalive_interval_sec() // 60),
+    )
     await asyncio.sleep(1)
     try:
         await asyncio.to_thread(_cleanup_storage_sync)
@@ -10747,17 +10998,6 @@ async def _keepalive_loop():
                 await asyncio.to_thread(_cleanup_storage_sync)
             except Exception:
                 pass
-            try:
-                def _sweep_proxies():
-                    proxy_pool.test_all(
-                        only_enabled=True,
-                        auto_disable_bad=True,
-                        access_probe_cookies=_pick_access_probe_cookies(),
-                    )
-                    _reconcile_all_disabled_proxies()
-                await asyncio.to_thread(_sweep_proxies)
-            except Exception as e:  # noqa: BLE001
-                log.warning("Periodic proxy IP quality sweep error: %s", e)
         try:
             await asyncio.to_thread(_check_update_sync, True)
         except Exception:
@@ -10766,7 +11006,19 @@ async def _keepalive_loop():
             await run_keepalive_all(force=False)
         except Exception as e:  # noqa: BLE001
             log.error("[Keep-Alive Daemon] Poll error: %s", e)
-        await asyncio.sleep(900)
+        while True:
+            _KEEPALIVE_WAKE_EVENT.clear()
+            interval_sec = _keepalive_interval_sec()
+            last_run = int(KEEPALIVE_STATE.get("last_run") or time.time())
+            target_ts = last_run + interval_sec
+            KEEPALIVE_STATE["next_run"] = target_ts
+            remaining = target_ts - time.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(_KEEPALIVE_WAKE_EVENT.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
 
 
 @app.post("/admin/accounts/keepalive")
@@ -11163,6 +11415,7 @@ async def _startup():
         _persist_env("MUSE2API_KEY", new_key)
         log.info("MUSE2API_KEY not set, auto-generated initial key: %s", new_key)
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_proxy_sweep_loop())
     asyncio.create_task(_media_cleanup_loop())
 
 
