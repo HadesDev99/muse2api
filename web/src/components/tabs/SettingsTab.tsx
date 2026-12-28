@@ -37,6 +37,7 @@ interface SettingsTabProps {
   baseUrl: string
   realApiKey: string
   passwordConfigured: boolean
+  noAuth: boolean
   queueSettings: GenerationQueueSettings | null
   runtimeSettings: RuntimeSettings | null
   statusConfig: StatusConfig | null
@@ -47,6 +48,7 @@ interface SettingsTabProps {
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onKeyRotated: (newKey: string) => void
   onPasswordChanged: () => void
+  onNoAuthChanged: (enabled: boolean, passwordConfigured: boolean) => void
   onRuntimeSaved: (next: RuntimeSettings, nextBaseUrl?: string) => void
   onQueueSaved: () => Promise<void> | void
   onTunnelChange: (next: TunnelStatus) => void
@@ -134,6 +136,7 @@ export function SettingsTab({
   baseUrl,
   realApiKey,
   passwordConfigured,
+  noAuth,
   queueSettings,
   runtimeSettings,
   statusConfig,
@@ -144,6 +147,7 @@ export function SettingsTab({
   tr,
   onKeyRotated,
   onPasswordChanged,
+  onNoAuthChanged,
   onRuntimeSaved,
   onQueueSaved,
   onTunnelChange,
@@ -195,6 +199,7 @@ export function SettingsTab({
   const [newPw, setNewPw] = useState("")
   const [confirmPw, setConfirmPw] = useState("")
   const [savingPw, setSavingPw] = useState(false)
+  const [savingNoAuth, setSavingNoAuth] = useState(false)
 
   useEffect(() => {
     setPublicBaseInput(eff.public_base)
@@ -374,6 +379,51 @@ export function SettingsTab({
     }
   }
 
+  const applyNoAuth = async (enabled: boolean, currentPassword = "", rethrow = false) => {
+    setSavingNoAuth(true)
+    try {
+      const res = await api<{ password_configured?: boolean; no_auth?: boolean }>(
+        "/admin/auth/no-auth",
+        {
+          method: "POST",
+          body: enabled ? { enabled, current_password: currentPassword } : { enabled },
+        }
+      )
+      const nextNoAuth = typeof res.no_auth === "boolean" ? res.no_auth : enabled
+      const nextPwCfg =
+        typeof res.password_configured === "boolean" ? res.password_configured : !nextNoAuth && passwordConfigured
+      setCurrentPw("")
+      setNewPw("")
+      setConfirmPw("")
+      onNoAuthChanged(nextNoAuth, nextPwCfg)
+      toast.success(tr(nextNoAuth ? "auth_no_auth_enabled" : "auth_no_auth_disabled"))
+    } catch (err) {
+      if (rethrow) throw err
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setSavingNoAuth(false)
+    }
+  }
+
+  const handleToggleNoAuth = (checked: boolean) => {
+    if (checked) {
+      onConfirm({
+        title: tr("auth_no_auth_confirm_title"),
+        message: tr("auth_no_auth_confirm_msg"),
+        confirmLabel: tr("auth_no_auth_confirm_btn"),
+        cancelLabel: tr("btn_cancel"),
+        destructive: true,
+        secretLabel: passwordConfigured ? tr("auth_current_pin_label") : undefined,
+        secretPlaceholder: passwordConfigured ? tr("auth_pin_placeholder") : undefined,
+        onConfirm: async (secret) => {
+          await applyNoAuth(true, secret || "", true)
+        },
+      })
+      return
+    }
+    void applyNoAuth(false)
+  }
+
   const publicBaseDirty = publicBaseInput.trim().replace(/\/+$/, "") !== eff.public_base
   const runtimeNumbersDirty =
     Number(queueTimeout) !== eff.queue_timeout ||
@@ -447,7 +497,7 @@ export function SettingsTab({
   const tunnelOpen = isSectionOpen("tunnel", tunnelActiveOrError)
   const chatOpen = isSectionOpen("chat", false)
   const connOpen = isSectionOpen("conn", true)
-  const authOpen = isSectionOpen("auth", !passwordConfigured)
+  const authOpen = isSectionOpen("auth", !passwordConfigured && !noAuth)
   const runtimeOpen = isSectionOpen("runtime", false)
 
   return (
@@ -639,64 +689,86 @@ export function SettingsTab({
         title={tr("auth_change_pw_title")}
         hint={tr("auth_setup_hint")}
         badges={
-          <Badge variant={passwordConfigured ? "success" : "warning"}>
-            {passwordConfigured ? tr("auth_pw_configured") : tr("auth_pw_unset")}
+          <Badge variant={noAuth ? "secondary" : passwordConfigured ? "success" : "warning"}>
+            {noAuth
+              ? tr("auth_pw_disabled")
+              : passwordConfigured
+                ? tr("auth_pw_configured")
+                : tr("auth_pw_unset")}
           </Badge>
         }
       >
-        <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
-          {passwordConfigured && (
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
-              <Input
-                id="settings-cur-pw"
-                type="password"
-                value={currentPw}
-                onChange={(e) => setCurrentPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="current-password"
-              />
+        <div className="flex flex-col gap-4">
+          <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="text-xs font-medium">{tr("auth_no_auth_label")}</div>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                {tr("auth_no_auth_desc")}
+              </p>
             </div>
-          )}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
-              <Input
-                id="settings-new-pw"
-                type="password"
-                value={newPw}
-                onChange={(e) => setNewPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="new-password"
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
-              <Input
-                id="settings-confirm-pw"
-                type="password"
-                value={confirmPw}
-                onChange={(e) => setConfirmPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="new-password"
-              />
-            </div>
+            <Switch
+              checked={noAuth}
+              disabled={savingNoAuth}
+              onCheckedChange={handleToggleNoAuth}
+              aria-label={tr("auth_no_auth_label")}
+              data-testid="switch-admin-no-auth"
+            />
           </div>
-          <div>
-            <Button
-              type="submit"
-              size="sm"
-              disabled={
-                savingPw ||
-                !newPw.trim() ||
-                !confirmPw.trim() ||
-                (passwordConfigured && !currentPw.trim())
-              }
-            >
-              {tr("auth_change_pw_btn")}
-            </Button>
-          </div>
-        </form>
+
+          <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
+            {passwordConfigured && (
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
+                <Input
+                  id="settings-cur-pw"
+                  type="password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="current-password"
+                />
+              </div>
+            )}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
+                <Input
+                  id="settings-new-pw"
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="new-password"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
+                <Input
+                  id="settings-confirm-pw"
+                  type="password"
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+            <div>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={
+                  savingPw ||
+                  !newPw.trim() ||
+                  !confirmPw.trim() ||
+                  (passwordConfigured && !currentPw.trim())
+                }
+              >
+                {passwordConfigured ? tr("auth_change_pw_btn") : tr("auth_set_pw_btn")}
+              </Button>
+            </div>
+          </form>
+        </div>
       </CollapsibleCard>
 
       <CollapsibleCard

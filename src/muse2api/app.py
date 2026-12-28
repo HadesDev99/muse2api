@@ -106,7 +106,7 @@ from muse2api.auto_import import (
     normalize_totp_secret,
     parse_import_lines,
 )
-from muse2api.guided_login import guided_login_manager
+from muse2api.guided_login import guided_login_manager, is_running_in_docker
 from muse2api.store import (
     EPHEMERAL_AUTH_COOKIES,
     Store,
@@ -119,6 +119,26 @@ from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
 from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
                         guess_timezone, is_proxy_quality_eligible)
+from muse2api.vpn_providers import (
+    PROTON_DEFAULT_PLUS_MAX,
+    PROTON_MAX_BATCH,
+    SURFSHARK_MAX_BATCH,
+    SURFSHARK_PER_KEY,
+    VpnAccountManager,
+    VpnProviderError,
+    build_proton_conf,
+    build_proton_logicals_js,
+    build_proton_register_js,
+    build_surfshark_conf,
+    build_surfshark_register_js,
+    extract_surfshark_subscription,
+    fetch_surfshark_clusters,
+    generate_proton_ed25519_keypair,
+    generate_x25519_keypair,
+    normalize_countries,
+    plan_surfshark_endpoints,
+    select_proton_servers,
+)
 from muse2api.thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 from muse2api.tunnel import TunnelManager
@@ -505,6 +525,7 @@ class _TunnelAccessGuardMiddleware:
 store = Store(CFG)
 engine = MuseEngine(CFG)
 proxy_pool = ProxyPoolManager(CFG)
+vpn_accounts = VpnAccountManager(CFG)
 tunnel_mgr = TunnelManager(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
 app.add_middleware(_TunnelAccessGuardMiddleware, manager=tunnel_mgr)
@@ -1303,10 +1324,11 @@ def _save_admin_password(password: str, only_if_unset: bool = False) -> dict[str
     pw_hash, pw_salt = _hash_admin_password(password)
     with _ADMIN_AUTH_LOCK:
         data = _load_admin_auth()
-        if only_if_unset and (data.get("password_hash") or CFG.admin_password):
+        if only_if_unset and (data.get("password_hash") or CFG.admin_password or data.get("no_auth")):
             raise HTTPException(409, "Admin password already configured")
         data["password_hash"] = pw_hash
         data["password_salt"] = pw_salt
+        data["no_auth"] = False
         data["version"] = int(data.get("version") or 1) + 1
         _write_admin_auth_locked(CFG.admin_auth_file, data)
         _ADMIN_AUTH_CACHE.clear()
@@ -1315,8 +1337,34 @@ def _save_admin_password(password: str, only_if_unset: bool = False) -> dict[str
         return dict(data)
 
 
+def _save_admin_no_auth(enabled: bool, only_if_unset: bool = False) -> dict[str, Any]:
+    with _ADMIN_AUTH_LOCK:
+        data = _load_admin_auth()
+        if only_if_unset and (data.get("password_hash") or CFG.admin_password or data.get("no_auth")):
+            raise HTTPException(409, "Admin password already configured")
+        data["no_auth"] = bool(enabled)
+        if enabled:
+            data.pop("password_hash", None)
+            data.pop("password_salt", None)
+        data["version"] = int(data.get("version") or 1) + 1
+        _write_admin_auth_locked(CFG.admin_auth_file, data)
+        _ADMIN_AUTH_CACHE.clear()
+        _ADMIN_AUTH_CACHE.update(data)
+        _ADMIN_AUTH_CACHE["_path"] = CFG.admin_auth_file
+        return dict(data)
+
+
+def _is_admin_no_auth() -> bool:
+    data = _load_admin_auth()
+    if "no_auth" in data:
+        return bool(data["no_auth"])
+    return bool(CFG.admin_no_auth and not data.get("password_hash") and not CFG.admin_password)
+
+
 def _has_admin_password() -> bool:
     data = _load_admin_auth()
+    if data.get("no_auth"):
+        return False
     return bool(data.get("password_hash") or CFG.admin_password)
 
 
@@ -1325,12 +1373,13 @@ def _verify_admin_secret(secret: str) -> bool:
     if not candidate:
         return False
     data = _load_admin_auth()
-    if data.get("password_hash") and data.get("password_salt"):
-        computed, _ = _hash_admin_password(candidate, str(data["password_salt"]))
-        if hmac.compare_digest(computed, str(data["password_hash"])):
+    if not data.get("no_auth"):
+        if data.get("password_hash") and data.get("password_salt"):
+            computed, _ = _hash_admin_password(candidate, str(data["password_salt"]))
+            if hmac.compare_digest(computed, str(data["password_hash"])):
+                return True
+        elif CFG.admin_password and hmac.compare_digest(candidate, CFG.admin_password):
             return True
-    elif CFG.admin_password and hmac.compare_digest(candidate, CFG.admin_password):
-        return True
     if CFG.api_key and hmac.compare_digest(candidate, CFG.api_key):
         return True
     return False
@@ -1370,19 +1419,25 @@ def _verify_admin_session(cookie_val: str | None) -> bool:
     return hmac.compare_digest(sig, expected)
 
 
-def _cookie_csrf_ok(request: Request) -> bool:
-    if request.method in ("GET", "HEAD", "OPTIONS"):
-        return True
+def _no_auth_origin_ok(request: Request) -> bool:
+    """Block cross-origin browser requests (including GET) when local passwordless admin is active."""
     fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if fetch_site == "cross-site":
         return False
     origin = (request.headers.get("origin") or "").strip()
-    if not origin:
+    if origin:
+        from urllib.parse import urlparse
+        parsed = urlparse(origin)
+        host = (request.headers.get("host") or "").strip().lower()
+        if not (parsed.netloc and host and parsed.netloc.lower() == host):
+            return False
+    return True
+
+
+def _cookie_csrf_ok(request: Request) -> bool:
+    if request.method in ("GET", "HEAD", "OPTIONS"):
         return True
-    from urllib.parse import urlparse
-    parsed = urlparse(origin)
-    host = (request.headers.get("host") or "").strip().lower()
-    return bool(parsed.netloc and host and parsed.netloc.lower() == host)
+    return _no_auth_origin_ok(request)
 
 
 def _require_same_origin(request: Request) -> None:
@@ -1390,10 +1445,28 @@ def _require_same_origin(request: Request) -> None:
         raise HTTPException(403, "Cross-origin request blocked")
 
 
-def _is_local_setup_allowed(request: Request) -> bool:
-    if not CFG.api_key:
-        return True
-    if request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip"):
+_LOCAL_ADMIN_NETWORKS = tuple(
+    __import__("ipaddress").ip_network(cidr)
+    for cidr in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
+
+
+def _is_local_client(request: Request) -> bool:
+    if (
+        request.headers.get("x-forwarded-for")
+        or request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("forwarded")
+    ):
         return False
     host = _admin_client_ip(request)
     if host in ("127.0.0.1", "::1", "localhost"):
@@ -1401,9 +1474,25 @@ def _is_local_setup_allowed(request: Request) -> bool:
     try:
         import ipaddress
         ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return any(ip in net for net in _LOCAL_ADMIN_NETWORKS if ip.version == net.version)
     except ValueError:
         return False
+
+
+def _is_local_setup_allowed(request: Request) -> bool:
+    if not CFG.api_key:
+        return True
+    return _is_local_client(request)
+
+
+def _is_admin_no_auth_bypass(request: Request) -> bool:
+    if not _is_admin_no_auth():
+        return False
+    path = request.url.path or ""
+    if not (path == "/admin" or path.startswith("/admin/")):
+        return False
+    return _is_local_client(request) and _no_auth_origin_ok(request)
 
 
 def _set_admin_session_cookie(response: Response, request: Request, data: dict[str, Any] | None = None) -> None:
@@ -1428,6 +1517,8 @@ def _is_authenticated_request(
     x_api_key: str | None = None,
 ) -> bool:
     if not CFG.api_key and not _has_admin_password():
+        return True
+    if _is_admin_no_auth_bypass(request):
         return True
     token = ""
     if x_api_key and x_api_key.strip():
@@ -1458,8 +1549,9 @@ def auth(
 
 
 class AdminSetupRequest(BaseModel):
-    password: str = Field(..., min_length=4, max_length=128)
+    password: str = Field(default="", max_length=128)
     api_key: str = ""
+    no_auth: bool = False
 
 
 class AdminLoginRequest(BaseModel):
@@ -1471,6 +1563,11 @@ class AdminPasswordChangeRequest(BaseModel):
     new_password: str = Field(..., min_length=4, max_length=128)
 
 
+class AdminNoAuthRequest(BaseModel):
+    enabled: bool
+    current_password: str = ""
+
+
 @app.get("/admin/auth/status")
 def admin_auth_status(
     request: Request,
@@ -1478,12 +1575,22 @@ def admin_auth_status(
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
 ):
     pw_configured = _has_admin_password()
-    return {
-        "authenticated": _is_authenticated_request(request, authorization, x_api_key),
+    no_auth = _is_admin_no_auth()
+    local_client = _is_local_client(request)
+    no_auth_bypass = _is_admin_no_auth_bypass(request)
+    authenticated = _is_authenticated_request(request, authorization, x_api_key)
+    payload = {
+        "authenticated": authenticated,
         "password_configured": pw_configured,
-        "auth_required": bool(CFG.api_key or pw_configured),
-        "setup_needs_key": bool(not pw_configured and not _is_local_setup_allowed(request)),
+        "no_auth": no_auth,
+        "auth_required": bool((CFG.api_key or pw_configured) and not no_auth_bypass),
+        "setup_needs_key": bool(not pw_configured and not no_auth and not _is_local_setup_allowed(request)),
+        "local_request": local_client,
     }
+    resp = JSONResponse(payload)
+    if no_auth_bypass and not _verify_admin_session(request.cookies.get(ADMIN_SESSION_COOKIE)):
+        _set_admin_session_cookie(resp, request)
+    return resp
 
 
 @app.post("/admin/auth/setup")
@@ -1491,8 +1598,18 @@ def admin_auth_setup(req: AdminSetupRequest, request: Request):
     _require_same_origin(request)
     ip = _admin_client_ip(request)
     _check_admin_rate_limit(ip)
-    if _has_admin_password():
+    if _has_admin_password() or _is_admin_no_auth():
         raise HTTPException(409, "Admin password already configured")
+    if req.no_auth:
+        if not _is_local_setup_allowed(request):
+            if not req.api_key or not hmac.compare_digest(req.api_key.strip(), CFG.api_key):
+                _record_admin_failure(ip)
+                raise HTTPException(401, "Invalid API key")
+        _clear_admin_failures(ip)
+        data = _save_admin_no_auth(True, only_if_unset=True)
+        resp = JSONResponse({"ok": True, "password_configured": False, "no_auth": True})
+        _set_admin_session_cookie(resp, request, data)
+        return resp
     pw = req.password.strip()
     if len(pw) < 4:
         raise HTTPException(400, "Password must be at least 4 characters")
@@ -1502,7 +1619,7 @@ def admin_auth_setup(req: AdminSetupRequest, request: Request):
             raise HTTPException(401, "Invalid API key")
     _clear_admin_failures(ip)
     data = _save_admin_password(pw, only_if_unset=True)
-    resp = JSONResponse({"ok": True, "password_configured": True})
+    resp = JSONResponse({"ok": True, "password_configured": True, "no_auth": False})
     _set_admin_session_cookie(resp, request, data)
     return resp
 
@@ -1538,7 +1655,39 @@ def admin_auth_change_password(req: AdminPasswordChangeRequest, request: Request
         if not req.current_password or not _verify_admin_secret(req.current_password):
             raise HTTPException(400, "Current password is incorrect")
     data = _save_admin_password(new_pw)
-    resp = JSONResponse({"ok": True, "password_configured": True})
+    resp = JSONResponse({"ok": True, "password_configured": True, "no_auth": False})
+    _set_admin_session_cookie(resp, request, data)
+    return resp
+
+
+@app.post("/admin/auth/no-auth")
+def admin_auth_set_no_auth(
+    req: AdminNoAuthRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+    _=Depends(auth),
+):
+    _require_same_origin(request)
+    if req.enabled:
+        token = ""
+        if x_api_key and x_api_key.strip():
+            token = x_api_key.strip()
+        elif authorization and authorization.lower().startswith("bearer "):
+            parts = authorization.split(None, 1)
+            token = parts[1].strip() if len(parts) > 1 else ""
+        has_api_key_hdr = bool(token and CFG.api_key and hmac.compare_digest(token, CFG.api_key))
+        if not _is_local_client(request) and not has_api_key_hdr:
+            raise HTTPException(403, "Local connection or API key required to enable passwordless mode")
+        if _has_admin_password():
+            if not has_api_key_hdr and (not req.current_password or not _verify_admin_secret(req.current_password)):
+                raise HTTPException(400, "Current password is incorrect")
+    data = _save_admin_no_auth(req.enabled)
+    resp = JSONResponse({
+        "ok": True,
+        "password_configured": _has_admin_password(),
+        "no_auth": _is_admin_no_auth(),
+    })
     _set_admin_session_cookie(resp, request, data)
     return resp
 
@@ -2391,6 +2540,41 @@ class ProxyPoolAutoAssignRequest(BaseModel):
 
 class ProxyPoolSettingsRequest(BaseModel):
     max_accounts_per_proxy: int = Field(ge=1, le=1000)
+
+
+class VpnAccountConnectRequest(BaseModel):
+    provider: Literal["surfshark", "proton"]
+    label: str = ""
+    account_id: str = ""
+    auto_count: int = Field(default=0, ge=0, le=50)
+    countries: list[str] = Field(default_factory=list)
+    keepalive: int | None = None
+    timeout: int = Field(default=300, ge=60, le=900)
+    headless: bool | None = None
+
+
+class VpnAccountGenerateRequest(BaseModel):
+    count: int = Field(default=5, ge=1, le=50)
+    countries: list[str] = Field(default_factory=list)
+    keepalive: int | None = None
+    verify: bool = True
+
+
+class VpnAccountSyncAllRequest(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+class VpnAccountPatchRequest(BaseModel):
+    label: str | None = None
+    subscription_expires_at: int | str | None = None
+    clear_subscription_expires_at: bool = False
+    subscription_note: str | None = None
+
+
+class ProxyPoolBatchRequest(BaseModel):
+    action: Literal["delete", "enable", "disable", "test"]
+    ids: list[str] = Field(default_factory=list)
+    force: bool = True
 
 
 class GuidedLoginStartRequest(BaseModel):
@@ -8359,13 +8543,21 @@ def _record_proxy_region_strike(cur_acc: dict) -> None:
     threading.Thread(target=_check_or_quarantine, daemon=True).start()
 
 
+def _vpn_login_available() -> bool:
+    return (not is_running_in_docker()) or bool(shutil.which("Xvfb"))
+
+
 def _proxies_payload() -> dict:
     items = proxy_pool.list_public(store.accounts)
     healthy = sum(1 for p in items if (p.get("status") or {}).get("ok") is True)
     wg_count = sum(1 for p in items if p.get("kind") == "wireguard")
     bound_accounts = sum(len(p.get("assigned_accounts") or []) for p in items)
+    in_docker = is_running_in_docker()
     return {
         "proxies": items,
+        "vpn_accounts": vpn_accounts.list_public(proxy_pool.entries),
+        "in_docker": in_docker,
+        "vpn_login_available": _vpn_login_available(),
         "wiremux_available": proxy_pool.wiremux_available(),
         "wireproxy_available": proxy_pool.wiremux_available(),
         "port_range": [CFG.wg_port_start, CFG.wg_port_end],
@@ -8383,6 +8575,478 @@ def _proxies_payload() -> dict:
 @app.get("/admin/proxies")
 def list_proxies(_=Depends(auth)):
     return _proxies_payload()
+
+
+@app.get("/admin/vpn-accounts")
+def list_vpn_accounts(_=Depends(auth)):
+    in_docker = is_running_in_docker()
+    return {
+        "ok": True,
+        "in_docker": in_docker,
+        "vpn_login_available": _vpn_login_available(),
+        "vpn_accounts": vpn_accounts.list_public(proxy_pool.entries),
+    }
+
+
+@app.post("/admin/vpn-accounts/connect")
+async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
+    if not _vpn_login_available():
+        raise HTTPException(
+            400,
+            "In-app VPN browser login is disabled inside Docker without Xvfb. Use Desktop App, run outside Docker, or import WireGuard .conf files.",
+        )
+    prov = req.provider
+    if req.account_id and not vpn_accounts.get_account(req.account_id):
+        raise HTTPException(404, "VPN account not found")
+    target_countries = normalize_countries(req.countries)
+
+    async def _on_connected(
+        *,
+        bridge: Any,
+        cookies: dict[str, str],
+        info: dict[str, Any],
+        meta: dict[str, Any],
+        session: dict[str, Any],
+    ) -> dict[str, Any]:
+        if prov == "surfshark":
+            sub_info = extract_surfshark_subscription(info.get("subscription"), info.get("me"))
+            saved = vpn_accounts.upsert_account(
+                provider="surfshark",
+                label=req.label,
+                account_id=req.account_id,
+                account_email=str(info.get("email") or sub_info.get("email") or ""),
+                plan=str(sub_info.get("plan") or "Unlimited"),
+                max_connections=25,
+                max_keys=50,
+                remote_keys_count=int(info.get("count") or 0),
+                subscription_expires_at=sub_info.get("subscription_expires_at"),
+                subscription_renew=sub_info.get("subscription_renew"),
+                cookies=cookies,
+                meta={},
+                status="connected",
+                last_error="",
+            )
+        else:
+            saved = vpn_accounts.upsert_account(
+                provider="proton",
+                label=req.label,
+                account_id=req.account_id,
+                account_email=str(info.get("username") or ""),
+                plan=str(info.get("planTitle") or ""),
+                max_connections=int(info.get("maxConnect") or PROTON_DEFAULT_PLUS_MAX),
+                max_tier=int(info.get("maxTier") or 0),
+                remote_keys_count=int(info.get("certsCount") or 0),
+                subscription_expires_at=info.get("subscriptionExpiresAt"),
+                subscription_renew=info.get("subscriptionRenew"),
+                cookies=cookies,
+                meta=meta,
+                status="connected",
+                last_error="",
+            )
+        vid = str(saved["id"])
+        auto_count = int(req.auto_count or 0)
+        if auto_count <= 0:
+            pub = vpn_accounts.public_account(saved, proxy_pool.entries)
+            return {
+                "ok": True,
+                "vpn_account": pub,
+                "added_count": 0,
+                "ok_count": 0,
+                "auto_disabled_count": 0,
+                "errors": [],
+                "message": f"Đã kết nối {pub['label']}",
+            }
+
+        existing_eps = {
+            str(e.get("endpoint") or "")
+            for e in proxy_pool.entries
+            if e.get("kind") == "wireguard"
+        }
+        added: list[dict] = []
+        errors: list[str] = []
+        try:
+            if prov == "surfshark":
+                n = max(1, min(SURFSHARK_MAX_BATCH, auto_count))
+                ka = 0 if req.keepalive is None else int(req.keepalive)
+                clusters = await asyncio.to_thread(fetch_surfshark_clusters)
+                planned = await asyncio.to_thread(
+                    plan_surfshark_endpoints,
+                    clusters,
+                    n,
+                    target_countries,
+                    existing_eps,
+                )
+                num_keys = (len(planned) + SURFSHARK_PER_KEY - 1) // SURFSHARK_PER_KEY
+                prefix = f"m2a-{vid[-4:]}-{time.strftime('%m%d%H%M')}"
+                keypairs = []
+                pub_payload = []
+                for idx in range(1, num_keys + 1):
+                    priv_b64, pub_b64 = await asyncio.to_thread(generate_x25519_keypair)
+                    kname = f"{prefix}-{idx:02d}"
+                    keypairs.append({"name": kname, "priv": priv_b64, "pub": pub_b64, "id": ""})
+                    pub_payload.append({"name": kname, "pubKey": pub_b64, "manual": True})
+                reg = await bridge.eval_js(
+                    build_surfshark_register_js(pub_payload),
+                    timeout=max(45.0, len(pub_payload) * 5.0 + 20.0),
+                )
+                if not isinstance(reg, dict):
+                    raise VpnProviderError("Invalid response from Surfshark key registration")
+                reg_rows = list(reg.get("registered") or [])
+                reg_by_pub = {str(r.get("pubKey") or ""): r for r in reg_rows}
+                ok_pubs = {
+                    str(r.get("pubKey") or "")
+                    for r in reg_rows
+                    if r.get("status") in (200, 201, "exists")
+                }
+                if not ok_pubs:
+                    raise VpnProviderError(str(reg.get("error") or "Surfshark key registration failed"))
+                for kp in keypairs:
+                    kp["id"] = str((reg_by_pub.get(kp["pub"]) or {}).get("id") or "")
+                for i, item in enumerate(planned):
+                    kp = keypairs[i // SURFSHARK_PER_KEY]
+                    if kp["pub"] not in ok_pubs:
+                        continue
+                    conf = build_surfshark_conf(
+                        kp["priv"],
+                        item["pubKey"],
+                        item["endpoint"],
+                        item["location"],
+                        kp["name"],
+                        keepalive=ka,
+                    )
+                    try:
+                        added.append(
+                            proxy_pool.add_wireguard(
+                                conf,
+                                name=item["name"],
+                                vpn_account_id=vid,
+                                vpn_provider="surfshark",
+                                vpn_key_id=kp["id"],
+                                vpn_key_name=kp["name"],
+                                enabled=True,
+                                sync_wiremux=False,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(str(exc))
+                if reg.get("error"):
+                    errors.append(str(reg["error"]))
+                saved = vpn_accounts.update_account(
+                    vid,
+                    remote_keys_count=int(reg.get("totalKeys") or saved.get("remote_keys_count") or 0),
+                    status="connected",
+                    last_error="",
+                ) or saved
+            else:
+                n = max(1, min(PROTON_MAX_BATCH, auto_count))
+                ka = 25 if req.keepalive is None else int(req.keepalive)
+                uid = str(meta.get("x_pm_uid") or "")
+                app_ver = str(meta.get("x_pm_appversion") or "")
+                log_res = await bridge.eval_js(build_proton_logicals_js(uid, app_ver), timeout=45.0)
+                if not isinstance(log_res, dict) or not log_res.get("ok"):
+                    raise VpnProviderError(str((log_res or {}).get("error") or "Failed to load Proton servers"))
+                peers = select_proton_servers(
+                    list(log_res.get("logicals") or []),
+                    int(saved.get("max_tier") or 0),
+                    n,
+                    target_countries,
+                    exclude_endpoints=existing_eps,
+                )
+                prepared: list[dict[str, Any]] = []
+                js_items: list[dict[str, Any]] = []
+                ts_tag = int(time.time()) % 10000
+                for idx, peer in enumerate(peers, 1):
+                    ed_pub, x_priv = await asyncio.to_thread(generate_proton_ed25519_keypair)
+                    dev_name = f"m2a-{vid[-4:]}-{peer['countryCode'].lower()}-{ts_tag}-{idx}"
+                    features: dict[str, Any] = {
+                        "peerName": peer["name"],
+                        "peerIp": peer["entry_ip"],
+                        "peerPublicKey": peer["pub_key"],
+                        "platform": "Linux",
+                    }
+                    if peer.get("label"):
+                        features["Bouncing"] = peer["label"]
+                    prepared.append({"peer": peer, "x_priv": x_priv, "dev_name": dev_name})
+                    js_items.append({"edPubKey": ed_pub, "deviceName": dev_name, "features": features})
+                reg = await bridge.eval_js(
+                    build_proton_register_js(uid, app_ver, js_items),
+                    timeout=max(45.0, len(js_items) * 5.0 + 20.0),
+                )
+                if not isinstance(reg, dict):
+                    raise VpnProviderError("Invalid response from Proton certificate registration")
+                reg_by_dev = {str(r.get("deviceName") or ""): r for r in reg.get("registered") or []}
+                certs_added = 0
+                for prep in prepared:
+                    r_row = reg_by_dev.get(prep["dev_name"]) or {}
+                    if r_row.get("status") not in (200, 201):
+                        continue
+                    certs_added += 1
+                    conf = build_proton_conf(prep["x_priv"], prep["peer"], prep["dev_name"], keepalive=ka)
+                    key_id = str(r_row.get("serialNumber") or r_row.get("fingerprint") or "")
+                    try:
+                        added.append(
+                            proxy_pool.add_wireguard(
+                                conf,
+                                name=f"pt-{prep['peer']['name']}",
+                                vpn_account_id=vid,
+                                vpn_provider="proton",
+                                vpn_key_id=key_id,
+                                vpn_key_name=prep["dev_name"],
+                                enabled=True,
+                                sync_wiremux=False,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(str(exc))
+                if not certs_added:
+                    raise VpnProviderError(str(reg.get("error") or "Proton certificate registration failed"))
+                if reg.get("error"):
+                    errors.append(str(reg["error"]))
+                saved = vpn_accounts.update_account(
+                    vid,
+                    remote_keys_count=int(saved.get("remote_keys_count") or 0) + certs_added,
+                    status="connected",
+                    last_error="",
+                ) or saved
+        except Exception as exc:  # noqa: BLE001
+            saved = vpn_accounts.update_account(vid, last_error=str(exc)) or saved
+            return {
+                "ok": False,
+                "vpn_account": vpn_accounts.public_account(saved, proxy_pool.entries),
+                "error": f"Đã lưu tài khoản nhưng tạo WireGuard lỗi: {exc}",
+            }
+
+        if added:
+            await asyncio.to_thread(
+                proxy_pool.sync_wireguard_tunnels,
+                [int(e["local_port"]) for e in added if e.get("local_port")],
+            )
+        verify_meta: dict[str, Any] = {}
+        if added:
+            _, verify_meta = await asyncio.to_thread(_verify_added_proxies, added)
+        ok_count = int(verify_meta.get("ok_count") or 0)
+        disabled_count = int(verify_meta.get("auto_disabled_count") or 0)
+        pub = vpn_accounts.public_account(saved, proxy_pool.entries)
+        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP)"
+        return {
+            "ok": True,
+            "vpn_account": pub,
+            "added_count": len(added),
+            "ok_count": ok_count,
+            "auto_disabled_count": disabled_count,
+            "errors": errors,
+            "message": msg,
+        }
+
+    try:
+        return await guided_login_manager.start_vpn_session(
+            provider=prov,
+            label=req.label,
+            vpn_account_id=req.account_id,
+            auto_count=req.auto_count,
+            countries=target_countries,
+            keepalive=req.keepalive,
+            timeout=req.timeout,
+            headless=req.headless,
+            configured_chromium=CFG.chromium,
+            vpn_profiles_dir=CFG.vpn_profiles_dir,
+            on_connected=_on_connected,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/admin/vpn-accounts/connect/status/{session_id}")
+def vpn_connect_status(session_id: str, _=Depends(auth)):
+    session = guided_login_manager.get_status(session_id)
+    if session is None or session.get("mode") != "vpn":
+        raise HTTPException(404, "VPN connect session not found")
+    if session.get("status") in ("succeeded", "failed"):
+        return {**session, **_proxies_payload()}
+    return session
+
+
+@app.post("/admin/vpn-accounts/connect/cancel/{session_id}")
+async def vpn_connect_cancel(session_id: str, _=Depends(auth)):
+    session = guided_login_manager.get_status(session_id)
+    if session is None or session.get("mode") != "vpn":
+        raise HTTPException(404, "VPN connect session not found")
+    await guided_login_manager.cancel_session(session_id)
+    return {"ok": True, "status": "cancelled"}
+
+
+@app.post("/admin/vpn-accounts/{vid}/generate")
+async def generate_vpn_proxies(vid: str, req: VpnAccountGenerateRequest, _=Depends(auth)):
+    if not vpn_accounts.get_account(vid):
+        raise HTTPException(404, "VPN account not found")
+
+    def _run():
+        res = vpn_accounts.generate_from_saved_account(
+            vid,
+            proxy_pool,
+            count=req.count,
+            countries=req.countries,
+            keepalive=req.keepalive,
+            verify_fn=_verify_added_proxies if req.verify else None,
+        )
+        added = res.pop("added", [])
+        return {
+            **res,
+            "added": [proxy_pool.public_entry(e, store.accounts) for e in added],
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/admin/vpn-accounts/sync-all")
+async def sync_all_vpn_accounts(
+    req: VpnAccountSyncAllRequest = Body(default_factory=VpnAccountSyncAllRequest),
+    _=Depends(auth),
+):
+    def _run():
+        all_ids = [str(a.get("id") or "") for a in vpn_accounts.accounts if a.get("id")]
+        wanted = [i for i in dict.fromkeys(req.ids) if i in set(all_ids)] if req.ids else all_ids
+        ok_count = 0
+        reauth_count = 0
+        failed_count = 0
+        for vid in wanted:
+            try:
+                r = vpn_accounts.sync_account(vid)
+                if r.get("ok"):
+                    ok_count += 1
+                elif r.get("needs_reauth"):
+                    reauth_count += 1
+                else:
+                    failed_count += 1
+            except Exception:  # noqa: BLE001
+                failed_count += 1
+        return {
+            "ok": True,
+            "synced_count": len(wanted),
+            "ok_count": ok_count,
+            "reauth_count": reauth_count,
+            "failed_count": failed_count,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/admin/vpn-accounts/{vid}/sync")
+async def sync_vpn_account(vid: str, _=Depends(auth)):
+    if not vpn_accounts.get_account(vid):
+        raise HTTPException(404, "VPN account not found")
+
+    def _run():
+        res = vpn_accounts.sync_account(vid)
+        return {
+            "ok": bool(res.get("ok")),
+            "needs_reauth": bool(res.get("needs_reauth")),
+            "refreshed": bool(res.get("refreshed")),
+            "error": str(res.get("error") or ""),
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.patch("/admin/vpn-accounts/{vid}")
+async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(auth)):
+    if not vpn_accounts.get_account(vid):
+        raise HTTPException(404, "VPN account not found")
+    set_exp = req.clear_subscription_expires_at or (req.subscription_expires_at is not None)
+    exp_val = None if req.clear_subscription_expires_at else req.subscription_expires_at
+    try:
+        updated = vpn_accounts.patch_account(
+            vid,
+            label=req.label,
+            subscription_expires_at=exp_val,
+            set_subscription_expires_at=set_exp,
+            subscription_note=req.subscription_note,
+        )
+    except VpnProviderError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not updated:
+        raise HTTPException(404, "VPN account not found")
+    return {
+        "ok": True,
+        "vpn_account": vpn_accounts.public_account(updated, proxy_pool.entries),
+        **_proxies_payload(),
+    }
+
+
+@app.delete("/admin/vpn-accounts/{vid}")
+async def delete_vpn_account(
+    vid: str,
+    delete_proxies: bool = True,
+    revoke_remote: bool = False,
+    force: bool = True,
+    _=Depends(auth),
+):
+    def _run():
+        acc = vpn_accounts.get_account(vid)
+        if not acc:
+            raise HTTPException(404, "VPN account not found")
+        linked = [e for e in proxy_pool.entries if e.get("vpn_account_id") == vid]
+        unbound_count = 0
+        deleted_count = 0
+        revoked_keys = 0
+        if delete_proxies and linked:
+            servers = {e.get("server") for e in linked if e.get("server")}
+            with ACCOUNT_POOL.cond:
+                bound = [
+                    a for a in store.accounts
+                    if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in servers
+                ]
+                if bound and not force:
+                    raise HTTPException(
+                        409,
+                        f"{len(bound)} accounts are still bound to this VPN account's proxies, confirm force delete",
+                    )
+                for a in bound:
+                    if a["id"] in ACCOUNT_POOL.busy_accounts:
+                        raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
+                for a in bound:
+                    store.update_account(
+                        a["id"],
+                        proxy={},
+                        synced_at=0,
+                        last_keepalive=0,
+                        checked_at=0,
+                        proxy_status={},
+                        ok=None,
+                        note="Proxy removed with VPN account",
+                    )
+                    engine._last_http_renew.pop(a["id"], None)
+                    invalidate_token_cache(a["id"])
+                unbound_count = len(bound)
+            if revoke_remote:
+                revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
+                    acc,
+                    [str(e.get("vpn_key_id") or "") for e in linked if e.get("vpn_key_id")],
+                )
+            for e in linked:
+                proxy_pool.delete_entry(e["id"], sync_wiremux=False)
+                _clear_proxy_region_strikes(e.get("server"))
+                deleted_count += 1
+            if deleted_count > 0:
+                proxy_pool.sync_wireguard_tunnels(start_if_stopped=False)
+        elif revoke_remote and linked:
+            revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
+                acc,
+                [str(e.get("vpn_key_id") or "") for e in linked if e.get("vpn_key_id")],
+            )
+        vpn_accounts.delete_account(vid)
+        return {
+            "ok": True,
+            "deleted_proxies": deleted_count,
+            "unbound_count": unbound_count,
+            "revoked_keys": revoked_keys,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
@@ -8516,6 +9180,117 @@ async def test_all_pool_proxies(auto_disable: bool = True, _=Depends(auth)):
         return {
             "ok": True,
             **summary,
+            **_proxies_payload(),
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/admin/proxies/batch")
+async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
+    uniq_ids = [pid for pid in dict.fromkeys(req.ids) if pid]
+    if not uniq_ids:
+        raise HTTPException(400, "Select at least one proxy")
+
+    def _run():
+        targets = [e for pid in uniq_ids if (e := proxy_pool.get_entry(pid)) is not None]
+        if not targets:
+            raise HTTPException(404, "No matching proxies found")
+
+        if req.action == "test":
+            tested = proxy_pool.test_entries(
+                [e["id"] for e in targets],
+                auto_disable_bad=True,
+                access_probe_cookies=_pick_access_probe_cookies(),
+            )
+            summary = _summarize_proxy_tests(tested, reconcile=True)
+            return {"ok": True, "action": "test", **summary, **_proxies_payload()}
+
+        if req.action in ("enable", "disable"):
+            want_enabled = req.action == "enable"
+            changed_ids: list[str] = []
+            wg_ports: list[int] = []
+            wg_changed = False
+            for e in targets:
+                was_enabled = bool(e.get("enabled", True))
+                if was_enabled == want_enabled:
+                    continue
+                proxy_pool.update_entry(e["id"], enabled=want_enabled, sync_wiremux=False)
+                changed_ids.append(e["id"])
+                if e.get("kind") == "wireguard":
+                    wg_changed = True
+                    if want_enabled and e.get("local_port"):
+                        wg_ports.append(int(e["local_port"]))
+            if wg_changed:
+                proxy_pool.sync_wireguard_tunnels(
+                    wait_ports=wg_ports if want_enabled else None,
+                    start_if_stopped=want_enabled,
+                )
+            extra: dict = {}
+            if want_enabled and changed_ids:
+                tested = proxy_pool.test_entries(
+                    changed_ids,
+                    auto_disable_bad=True,
+                    access_probe_cookies=_pick_access_probe_cookies(),
+                )
+                for te in tested:
+                    if (te.get("status") or {}).get("ok") is True:
+                        _clear_proxy_region_strikes(te.get("server"))
+                extra = _summarize_proxy_tests(tested, reconcile=True)
+            elif not want_enabled and changed_ids:
+                extra = _reconcile_disabled_proxies(changed_ids)
+            return {
+                "ok": True,
+                "action": req.action,
+                "updated_count": len(changed_ids),
+                **extra,
+                **_proxies_payload(),
+            }
+
+        # delete
+        deleted_count = 0
+        unbound_count = 0
+        skipped_busy: list[str] = []
+        wg_deleted = False
+        for e in targets:
+            with ACCOUNT_POOL.cond:
+                bound = [
+                    a for a in store.accounts
+                    if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == e.get("server")
+                ]
+                if bound and not req.force:
+                    skipped_busy.append(str(e.get("name") or e["id"]))
+                    continue
+                if any(a["id"] in ACCOUNT_POOL.busy_accounts for a in bound):
+                    skipped_busy.append(str(e.get("name") or e["id"]))
+                    continue
+                for a in bound:
+                    store.update_account(
+                        a["id"],
+                        proxy={},
+                        synced_at=0,
+                        last_keepalive=0,
+                        checked_at=0,
+                        proxy_status={},
+                        ok=None,
+                        note="Proxy removed from pool",
+                    )
+                    engine._last_http_renew.pop(a["id"], None)
+                    invalidate_token_cache(a["id"])
+                unbound_count += len(bound)
+            if e.get("kind") == "wireguard":
+                wg_deleted = True
+            proxy_pool.delete_entry(e["id"], sync_wiremux=False)
+            _clear_proxy_region_strikes(e.get("server"))
+            deleted_count += 1
+        if wg_deleted:
+            proxy_pool.sync_wireguard_tunnels(start_if_stopped=False)
+        return {
+            "ok": True,
+            "action": "delete",
+            "deleted_count": deleted_count,
+            "unbound_count": unbound_count,
+            "skipped_busy": skipped_busy,
             **_proxies_payload(),
         }
 
@@ -9505,6 +10280,70 @@ async def auto_import_cancel(job_id: str, _=Depends(auth)):
 KEEPALIVE_LOCK = asyncio.Lock()
 _AUTO_RELOGIN_LAST_TRY: dict[str, float] = {}
 _AUTO_RELOGIN_COOLDOWN_SEC = 6 * 3600
+_AUTO_RELOGIN_BATCH_SIZE = 5
+_AUTO_RELOGIN_BATCH_DELAY_SEC = 2.0
+_AUTO_RELOGIN_CHAIN_TASK: asyncio.Task | None = None
+
+
+async def _trigger_auto_relogin_batch(now_ts: int | None = None) -> dict[str, Any] | None:
+    if auto_import_manager._active_job() is not None:
+        return None
+    now_val = int(time.time() if now_ts is None else now_ts)
+    expired_creds = [
+        c for c in _build_relogin_creds(only_expired=True, now_ts=now_val)
+        if (now_val - _AUTO_RELOGIN_LAST_TRY.get(c.account_id, 0.0)) >= _AUTO_RELOGIN_COOLDOWN_SEC
+    ][:_AUTO_RELOGIN_BATCH_SIZE]
+    if not expired_creds:
+        return None
+    try:
+        job = await auto_import_manager.start_job(
+            creds=expired_creds,
+            store=store,
+            proxy_pool=proxy_pool,
+            guided_manager=guided_login_manager,
+            http_test_fn=_auto_import_http_test,
+            browser_test_fn=_auto_import_browser_test,
+            configured_chromium=CFG.chromium,
+            upsert_by_label=True,
+            save_credentials=True,
+            proxy_mode=_relogin_proxy_mode(),
+            allow_proxy_sharing=True,
+            run_http_test=True,
+            run_browser_test=False,
+            timeout=180,
+        )
+        for c in expired_creds:
+            _AUTO_RELOGIN_LAST_TRY[c.account_id] = float(now_val)
+        log.info("[Auto Re-login] Triggered background re-login for %d expired account(s)", len(expired_creds))
+        return job
+    except Exception as relogin_exc:  # noqa: BLE001
+        for c in expired_creds:
+            c.wipe()
+        log.warning("[Auto Re-login] Skipped background re-login: %s", relogin_exc)
+        return None
+
+
+async def _chain_auto_relogin_batches(first_job_id: str) -> None:
+    global _AUTO_RELOGIN_CHAIN_TASK
+    job_id = first_job_id
+    try:
+        while job_id:
+            final = await auto_import_manager.wait_job(job_id)
+            if not isinstance(final, dict) or final.get("status") != "finished":
+                break
+            if _AUTO_RELOGIN_BATCH_DELAY_SEC > 0:
+                await asyncio.sleep(_AUTO_RELOGIN_BATCH_DELAY_SEC)
+            next_job = await _trigger_auto_relogin_batch()
+            if not isinstance(next_job, dict) or not next_job.get("job_id"):
+                break
+            job_id = str(next_job["job_id"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[Auto Re-login] Batch chain stopped: %s", exc)
+    finally:
+        if _AUTO_RELOGIN_CHAIN_TASK is asyncio.current_task():
+            _AUTO_RELOGIN_CHAIN_TASK = None
 KEEPALIVE_STATE = {
     "running": False,
     "last_run": None,
@@ -9682,37 +10521,14 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 for _, aid in quota_probe_candidates:
                     _schedule_quota_refresh(aid, min_interval=3600.0)
 
-            # Auto re-login expired accounts that have locally saved credentials (max 5 per sweep, 6h cooldown per account).
-            if not force and auto_import_manager._active_job() is None:
-                expired_creds = [
-                    c for c in _build_relogin_creds(only_expired=True, now_ts=now)
-                    if (now - _AUTO_RELOGIN_LAST_TRY.get(c.account_id, 0.0)) >= _AUTO_RELOGIN_COOLDOWN_SEC
-                ][:5]
-                if expired_creds:
-                    try:
-                        await auto_import_manager.start_job(
-                            creds=expired_creds,
-                            store=store,
-                            proxy_pool=proxy_pool,
-                            guided_manager=guided_login_manager,
-                            http_test_fn=_auto_import_http_test,
-                            browser_test_fn=_auto_import_browser_test,
-                            configured_chromium=CFG.chromium,
-                            upsert_by_label=True,
-                            save_credentials=True,
-                            proxy_mode=_relogin_proxy_mode(),
-                            allow_proxy_sharing=True,
-                            run_http_test=True,
-                            run_browser_test=False,
-                            timeout=180,
-                        )
-                        for c in expired_creds:
-                            _AUTO_RELOGIN_LAST_TRY[c.account_id] = float(now)
-                        log.info("[Auto Re-login] Triggered background re-login for %d expired account(s)", len(expired_creds))
-                    except Exception as relogin_exc:  # noqa: BLE001
-                        for c in expired_creds:
-                            c.wipe()
-                        log.warning("[Auto Re-login] Skipped background re-login: %s", relogin_exc)
+            # Auto re-login expired accounts in sequential batches of 5 (next batch starts once the current 5 finish, 6h cooldown per account).
+            global _AUTO_RELOGIN_CHAIN_TASK
+            if not force and (_AUTO_RELOGIN_CHAIN_TASK is None or _AUTO_RELOGIN_CHAIN_TASK.done()):
+                first_job = await _trigger_auto_relogin_batch(now_ts=now)
+                if isinstance(first_job, dict) and first_job.get("job_id"):
+                    _AUTO_RELOGIN_CHAIN_TASK = asyncio.create_task(
+                        _chain_auto_relogin_batches(str(first_job["job_id"]))
+                    )
 
             summary = {
                 "checked_at": now,
@@ -10036,12 +10852,42 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     return data
 
 
+def _upgrade_preflight_status() -> dict[str, Any]:
+    """Check whether any background generation, auto-import, or browser/VPN session is active."""
+    active_tasks = store.active_task_count()
+    gen_locked = bool(GEN_LOCK.locked())
+    auto_import_active = auto_import_manager._active_job() is not None
+    browser_sessions = guided_login_manager.active_session_count()
+    reasons: list[str] = []
+    if gen_locked or active_tasks > 0:
+        reasons.append(f"{max(active_tasks, 1)} generation task(s)")
+    if auto_import_active:
+        reasons.append("auto-import / re-login job")
+    if browser_sessions > 0:
+        reasons.append(f"{browser_sessions} browser/VPN session(s)")
+    busy_reason = (
+        f"Tasks are still running ({', '.join(reasons)}), wait before updating"
+        if reasons
+        else ""
+    )
+    return {
+        "ok": True,
+        "can_upgrade": len(reasons) == 0,
+        "busy_reason": busy_reason,
+        "active_tasks": active_tasks,
+        "gen_locked": gen_locked,
+        "auto_import_running": auto_import_active,
+        "browser_sessions": browser_sessions,
+    }
+
+
 def _upgrade_from_github_sync() -> dict:
     """Explicit upgrades pin one verified remote commit and preserve deployment data."""
     if MANAGED_DEPLOYMENT:
         raise HTTPException(409, "Managed image deployment, rebuild container to update")
-    if GEN_LOCK.locked() or store.active_task_count() > 0:
-        raise HTTPException(409, "Tasks are still running, wait before updating")
+    preflight = _upgrade_preflight_status()
+    if not preflight["can_upgrade"]:
+        raise HTTPException(409, preflight["busy_reason"])
     import requests
     import tarfile
     target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
@@ -10097,6 +10943,12 @@ async def admin_check_update(force: bool = False, _=Depends(auth)):
     return await asyncio.to_thread(_check_update_sync, force)
 
 
+@app.get("/admin/update/preflight")
+def admin_upgrade_preflight(_=Depends(auth)):
+    """Report active tasks or background browser/import sessions that should finish before upgrading."""
+    return _upgrade_preflight_status()
+
+
 @app.post("/admin/update/upgrade")
 @app.post("/admin/repo/pull")
 async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
@@ -10107,11 +10959,19 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
         def _delayed_restart():
             time.sleep(0.5)
             try:
+                guided_login_manager.shutdown_all_sync()
+            except Exception:
+                pass
+            try:
                 tunnel_mgr.stop_all()
             except Exception:
                 pass
             try:
                 rust_bridge.stop()
+            except Exception:
+                pass
+            try:
+                store.flush(checkpoint=True)
             except Exception:
                 pass
             try:
@@ -10216,6 +11076,7 @@ async def _startup():
 
 @app.on_event("shutdown")
 async def _shutdown():
+    guided_login_manager.shutdown_all_sync()
     tunnel_mgr.stop_all()
     rust_bridge.close_async_pool()
     await close_async_http_sessions()

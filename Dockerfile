@@ -33,6 +33,7 @@ WORKDIR /app
 # Cài đặt Chromium, phông chữ và các gói phụ thuộc cốt lõi
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
+    xvfb \
     ffmpeg \
     fonts-wqy-zenhei \
     fonts-freefont-ttf \

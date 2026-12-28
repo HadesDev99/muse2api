@@ -1,42 +1,55 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   CheckCircle2,
   Copy,
   Globe,
   Link2,
+  Loader2,
   Pencil,
   Play,
   Plus,
+  Power,
+  PowerOff,
   RefreshCw,
+  Search,
   Shield,
+  ShieldCheck,
   Trash2,
   Zap,
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState, TextPromptState } from "@/components/ConfirmDialog"
+import { PaginationBar } from "@/components/PaginationBar"
 import { StatCard } from "@/components/StatCard"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
 import { formatProxyErrorReport } from "@/lib/diagnostics"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
-import type { Lang, ProxyPoolEntry, ProxyPoolResponse } from "@/lib/types"
+import { usePersistedState } from "@/lib/storage"
+import type { Lang, ProxyPoolEntry, ProxyPoolResponse, VpnAccountEntry } from "@/lib/types"
 import { copyToClipboard } from "@/lib/utils"
 
 interface ProxiesTabProps {
   proxies: ProxyPoolEntry[]
+  vpnAccounts: VpnAccountEntry[]
   stats: NonNullable<ProxyPoolResponse["stats"]>
   wireproxyAvailable: boolean
   portRange: [number, number]
   maxAccountsPerProxy: number
+  sourceFilter: string
+  onSourceFilterChange: (val: string) => void
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onOpenAddProxy: () => void
+  onOpenVpnTab: () => void
   onApplied: (payload: ProxyPoolResponse) => void
   onRefresh: () => Promise<void> | void
   onRefreshPool: () => Promise<void> | void
@@ -44,15 +57,21 @@ interface ProxiesTabProps {
   onPrompt: (cfg: TextPromptState) => void
 }
 
+const PAGE_SIZES = [20, 50, 100]
+
 export function ProxiesTab({
   proxies,
+  vpnAccounts,
   stats,
   wireproxyAvailable,
   maxAccountsPerProxy,
+  sourceFilter,
+  onSourceFilterChange,
   lang,
   api,
   tr,
   onOpenAddProxy,
+  onOpenVpnTab,
   onApplied,
   onRefresh,
   onRefreshPool,
@@ -65,9 +84,135 @@ export function ProxiesTab({
   const [maxLimitInput, setMaxLimitInput] = useState(String(maxAccountsPerProxy))
   const [savingLimit, setSavingLimit] = useState(false)
 
+  const [search, setSearch] = useState("")
+  const [kindFilter, setKindFilter] = useState<"all" | "wireguard" | "http" | "socks5">("all")
+  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "bad" | "disabled" | "untested">("all")
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = usePersistedState<number>(
+    "muse2api_proxies_page_size",
+    20,
+    (v): v is number => typeof v === "number" && PAGE_SIZES.includes(v)
+  )
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
+
   useEffect(() => {
     setMaxLimitInput(String(maxAccountsPerProxy))
   }, [maxAccountsPerProxy])
+
+  useEffect(() => {
+    if (sourceFilter === "all" || sourceFilter === "vpn" || sourceFilter === "manual") return
+    if (!vpnAccounts.some((a) => a.id === sourceFilter)) {
+      onSourceFilterChange("all")
+    }
+  }, [vpnAccounts, sourceFilter, onSourceFilterChange])
+
+  useEffect(() => {
+    setPage(1)
+  }, [search, sourceFilter, kindFilter, statusFilter, pageSize])
+
+  useEffect(() => {
+    const valid = new Set(proxies.map((p) => p.id))
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id)
+      }
+      return next.size === prev.size ? prev : next
+    })
+  }, [proxies])
+
+  const vpnAccountById = useMemo(() => {
+    const map = new Map<string, VpnAccountEntry>()
+    for (const acc of vpnAccounts) map.set(acc.id, acc)
+    return map
+  }, [vpnAccounts])
+
+  const providerCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const acc of vpnAccounts) {
+      counts[acc.provider] = (counts[acc.provider] || 0) + 1
+    }
+    return counts
+  }, [vpnAccounts])
+
+  const vpnLinkedCount = useMemo(
+    () => proxies.filter((p) => Boolean(p.vpn_account_id)).length,
+    [proxies]
+  )
+  const manualCount = proxies.length - vpnLinkedCount
+
+  const filteredProxies = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return proxies.filter((p) => {
+      if (sourceFilter === "vpn" && !p.vpn_account_id) return false
+      if (sourceFilter === "manual" && p.vpn_account_id) return false
+      if (sourceFilter !== "all" && sourceFilter !== "vpn" && sourceFilter !== "manual") {
+        if (p.vpn_account_id !== sourceFilter) return false
+      }
+      if (kindFilter !== "all" && String(p.kind || "http").toLowerCase() !== kindFilter) return false
+      const st = p.status || {}
+      if (statusFilter === "ok" && !(p.enabled !== false && st.ok === true)) return false
+      if (statusFilter === "bad" && !(st.ok === false || st.auto_disabled === true)) return false
+      if (statusFilter === "disabled" && p.enabled !== false) return false
+      if (statusFilter === "untested" && st.ok !== undefined && st.ok !== null) return false
+      if (q) {
+        const linked = p.vpn_account_id ? vpnAccountById.get(p.vpn_account_id) : undefined
+        const boundNames = (p.assigned_accounts || []).map((b) => b.label).join(" ")
+        const hay = [
+          p.name,
+          p.server,
+          p.endpoint,
+          p.vpn_provider,
+          linked?.label,
+          st.exit_ip,
+          st.city,
+          st.country,
+          st.error,
+          boundNames,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [proxies, search, sourceFilter, kindFilter, statusFilter, vpnAccountById])
+
+  const hasFilter = Boolean(
+    search.trim() || sourceFilter !== "all" || kindFilter !== "all" || statusFilter !== "all"
+  )
+  const totalPages = Math.max(1, Math.ceil(filteredProxies.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pagedProxies = useMemo(
+    () => filteredProxies.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredProxies, safePage, pageSize]
+  )
+
+  const allPageSelected =
+    pagedProxies.length > 0 && pagedProxies.every((p) => selectedIds.has(p.id))
+
+  const toggleSelectPage = (checked: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      for (const p of pagedProxies) {
+        if (checked) next.add(p.id)
+        else next.delete(p.id)
+      }
+      return next
+    })
+  }
+
+  const toggleSelectOne = (id: string, checked: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
 
   const trimmedLimit = maxLimitInput.trim()
   const parsedLimit = /^\d+$/.test(trimmedLimit) ? Number(trimmedLimit) : NaN
@@ -144,6 +289,67 @@ export function ProxiesTab({
     }
   }
 
+  const runBatchAction = async (action: "test" | "enable" | "disable" | "delete") => {
+    const ids = Array.from(selectedIds)
+    if (!ids.length || bulkBusy) return
+    setBulkBusy(true)
+    try {
+      const r = await api<
+        ProxyPoolResponse & {
+          deleted_count?: number
+          unbound_count?: number
+          updated_count?: number
+          skipped_busy?: string[]
+        }
+      >("/admin/proxies/batch", {
+        method: "POST",
+        body: { action, ids, force: true },
+      })
+      onApplied(r)
+      setSelectedIds(new Set())
+      if (
+        (r.unbound_count || 0) > 0 ||
+        (r.migrated_accounts?.length || 0) > 0 ||
+        (r.disabled_accounts?.length || 0) > 0 ||
+        (r.auto_disabled_count || 0) > 0
+      ) {
+        await onRefreshPool()
+      }
+      if (action === "delete") {
+        const skip = r.skipped_busy?.length || 0
+        if (skip > 0) {
+          toast.warning(tr("toast_bulk_proxies_deleted_skip", { deleted: r.deleted_count || 0, skip }))
+        } else {
+          toast.success(
+            tr("toast_bulk_proxies_deleted", {
+              deleted: r.deleted_count || 0,
+              unbound: r.unbound_count || 0,
+            })
+          )
+        }
+      } else if (action === "test") {
+        const autoBad = r.auto_disabled_count || 0
+        if (autoBad > 0) {
+          toast.warning(
+            tr("toast_proxy_test_done_quarantine", {
+              ok: r.ok_count || 0,
+              total: r.tested_count || 0,
+              bad: autoBad,
+            })
+          )
+        } else {
+          toast.success(tr("toast_proxy_test_done", { ok: r.ok_count || 0, total: r.tested_count || 0 }))
+        }
+      } else {
+        toast.success(tr("toast_bulk_proxies_updated", { n: r.updated_count || 0 }))
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
   const handleToggle = async (p: ProxyPoolEntry, enabled: boolean) => {
     setTestingId(p.id)
     try {
@@ -211,6 +417,10 @@ export function ProxiesTab({
                 {tr("wg_missing")}
               </Badge>
             )}
+            <Button type="button" variant="outline" size="sm" onClick={onOpenVpnTab}>
+              <ShieldCheck className="size-3.5 text-primary" />
+              {`${tr("tab_vpn_accounts")} (${vpnAccounts.length})`}
+            </Button>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -269,9 +479,174 @@ export function ProxiesTab({
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2.5" data-testid="proxy-filter-bar">
+          <div className="relative flex-1 min-w-[200px] max-w-sm">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={tr("proxy_search_placeholder")}
+              className="h-8 pl-8 text-xs"
+              data-testid="proxy-search-input"
+            />
+          </div>
+
+          <Select value={sourceFilter} onValueChange={onSourceFilterChange}>
+            <SelectTrigger size="sm" className="h-8 w-[180px] text-xs" data-testid="proxy-source-filter">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{tr("proxy_filter_source_all")}</SelectItem>
+              {vpnLinkedCount > 0 && (
+                <SelectItem value="vpn">{tr("proxy_filter_source_vpn", { n: vpnLinkedCount })}</SelectItem>
+              )}
+              {vpnAccounts.map((acc) => {
+                const cnt = proxies.filter((p) => p.vpn_account_id === acc.id).length
+                return (
+                  <SelectItem key={acc.id} value={acc.id}>
+                    {`${acc.label} (${cnt})`}
+                  </SelectItem>
+                )
+              })}
+              {manualCount > 0 && (
+                <SelectItem value="manual">{tr("vpn_filter_manual", { n: manualCount })}</SelectItem>
+              )}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={kindFilter}
+            onValueChange={(v) => setKindFilter(v as "all" | "wireguard" | "http" | "socks5")}
+          >
+            <SelectTrigger size="sm" className="h-8 w-[132px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{tr("proxy_filter_kind_all")}</SelectItem>
+              <SelectItem value="wireguard">WireGuard</SelectItem>
+              <SelectItem value="http">HTTP</SelectItem>
+              <SelectItem value="socks5">SOCKS5</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={statusFilter}
+            onValueChange={(v) => setStatusFilter(v as "all" | "ok" | "bad" | "disabled" | "untested")}
+          >
+            <SelectTrigger size="sm" className="h-8 w-[158px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{tr("proxy_filter_status_all")}</SelectItem>
+              <SelectItem value="ok">{tr("proxy_filter_status_ok")}</SelectItem>
+              <SelectItem value="bad">{tr("proxy_filter_status_bad")}</SelectItem>
+              <SelectItem value="disabled">{tr("proxy_filter_status_disabled")}</SelectItem>
+              <SelectItem value="untested">{tr("proxy_filter_status_untested")}</SelectItem>
+            </SelectContent>
+          </Select>
+
+          {hasFilter && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setSearch("")
+                onSourceFilterChange("all")
+                setKindFilter("all")
+                setStatusFilter("all")
+              }}
+            >
+              {tr("btn_reset_filters")}
+            </Button>
+          )}
+        </div>
+
+        {selectedIds.size > 0 && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b bg-primary/5 px-4 py-2 text-xs"
+            data-testid="proxy-bulk-bar"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">{tr("bulk_selected", { n: selectedIds.size })}</span>
+              {filteredProxies.length > pagedProxies.length && selectedIds.size < filteredProxies.length && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setSelectedIds(new Set(filteredProxies.map((p) => p.id)))}
+                >
+                  {tr("btn_select_all_filtered", { n: filteredProxies.length })}
+                </Button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBatchAction("test")}
+              >
+                {bulkBusy ? <Loader2 className="size-3 animate-spin" /> : <Play className="size-3" />}
+                {tr("btn_bulk_test")}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBatchAction("enable")}
+              >
+                <Power className="size-3" />
+                {tr("btn_bulk_enable")}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBatchAction("disable")}
+              >
+                <PowerOff className="size-3" />
+                {tr("btn_bulk_disable")}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                disabled={bulkBusy}
+                onClick={() =>
+                  onConfirm({
+                    title: tr("confirm_title"),
+                    message: tr("confirm_bulk_delete_proxies", { n: selectedIds.size }),
+                    confirmLabel: tr("btn_delete"),
+                    cancelLabel: tr("btn_cancel"),
+                    destructive: true,
+                    onConfirm: () => runBatchAction("delete"),
+                  })
+                }
+              >
+                <Trash2 className="size-3" />
+                {tr("btn_bulk_delete")}
+              </Button>
+              <Button type="button" size="xs" variant="ghost" onClick={() => setSelectedIds(new Set())}>
+                {tr("btn_clear_selection")}
+              </Button>
+            </div>
+          </div>
+        )}
+
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead className="w-10">
+                <Checkbox
+                  checked={allPageSelected}
+                  onCheckedChange={(v) => toggleSelectPage(v === true)}
+                  aria-label="Select page"
+                />
+              </TableHead>
               <TableHead>{tr("col_name")}</TableHead>
               <TableHead>{tr("col_type")}</TableHead>
               <TableHead>{tr("col_address")}</TableHead>
@@ -283,14 +658,24 @@ export function ProxiesTab({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {!proxies.length ? (
+            {!pagedProxies.length ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
-                  {tr("empty_proxies")}
+                <TableCell colSpan={9} className="py-12 text-center text-muted-foreground">
+                  {proxies.length === 0 ? (
+                    <div className="flex flex-col items-center gap-2.5">
+                      <span>{tr("empty_proxies")}</span>
+                      <Button type="button" size="xs" variant="secondary" onClick={onOpenVpnTab}>
+                        <ShieldCheck className="size-3.5 text-primary" />
+                        {tr("proxy_empty_vpn_cta")}
+                      </Button>
+                    </div>
+                  ) : (
+                    tr("empty_proxies_filtered")
+                  )}
                 </TableCell>
               </TableRow>
             ) : (
-              proxies.map((p) => {
+              pagedProxies.map((p) => {
                 const st = p.status || {}
                 const bound = p.assigned_accounts || []
                 const loc = [st.city, st.country].filter(Boolean).join(", ")
@@ -298,6 +683,14 @@ export function ProxiesTab({
                 const metaLine = [loc, lat].filter(Boolean).join(", ")
                 const kindVariant =
                   p.kind === "wireguard" ? "purple" : p.kind === "socks5" ? "info" : "secondary"
+                const linkedVpn = p.vpn_account_id ? vpnAccountById.get(p.vpn_account_id) : undefined
+                const showMultiAccountHint =
+                  Boolean(p.vpn_provider && linkedVpn && (providerCounts[p.vpn_provider] || 0) > 1)
+                const vpnTip = linkedVpn
+                  ? p.vpn_key_name
+                    ? tr("vpn_proxy_source_tip", { account: linkedVpn.label, key: p.vpn_key_name })
+                    : tr("vpn_proxy_source_tip_nokey", { account: linkedVpn.label })
+                  : ""
 
                 let statusBadge = <Badge variant="secondary">{tr("status_untested")}</Badge>
                 if (p.kind === "wireguard" && p.enabled && !p.running) {
@@ -313,12 +706,49 @@ export function ProxiesTab({
                 return (
                   <TableRow key={p.id}>
                     <TableCell>
-                      <div className="font-medium" title={`ID: ${p.id}`}>{p.name}</div>
+                      <Checkbox
+                        checked={selectedIds.has(p.id)}
+                        onCheckedChange={(v) => toggleSelectOne(p.id, v === true)}
+                        aria-label={p.name}
+                      />
                     </TableCell>
                     <TableCell>
-                      <Badge variant={kindVariant}>
-                        {p.kind === "wireguard" ? "WireGuard" : String(p.kind || "http").toUpperCase()}
-                      </Badge>
+                      <div
+                        className="font-medium whitespace-nowrap max-w-[160px] truncate"
+                        title={`${p.name} (ID: ${p.id})`}
+                      >
+                        {p.name}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {p.kind === "wireguard" && p.vpn_provider ? (
+                        <div className="flex flex-col gap-0.5">
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge
+                                variant={p.vpn_provider === "surfshark" ? "info" : "purple"}
+                                className="cursor-default"
+                              >
+                                {p.vpn_provider === "surfshark"
+                                  ? "Surfshark"
+                                  : p.vpn_provider === "proton"
+                                    ? "Proton"
+                                    : p.vpn_provider}
+                              </Badge>
+                            </TooltipTrigger>
+                            <TooltipContent>{vpnTip || "WireGuard"}</TooltipContent>
+                          </Tooltip>
+                          {showMultiAccountHint && linkedVpn && (
+                            <span className="text-[10px] text-muted-foreground max-w-[120px] truncate">
+                              {linkedVpn.label}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <Badge variant={kindVariant}>
+                          {p.kind === "wireguard" ? "WireGuard" : String(p.kind || "http").toUpperCase()}
+                        </Badge>
+                      )}
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">
@@ -497,6 +927,25 @@ export function ProxiesTab({
             )}
           </TableBody>
         </Table>
+
+        {filteredProxies.length > 0 && (
+          <div className="border-t px-4 py-2.5">
+            <PaginationBar
+              total={filteredProxies.length}
+              allTotal={proxies.length}
+              hasFilter={hasFilter}
+              page={safePage}
+              pageSize={pageSize}
+              pageSizes={PAGE_SIZES}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+              formatTotal={(shown, total, isFiltered) =>
+                isFiltered ? tr("pager_filtered", { shown, total }) : tr("pager_total", { total })
+              }
+              formatPerPage={(n) => tr("per_page", { n })}
+            />
+          </div>
+        )}
       </div>
     </div>
   )

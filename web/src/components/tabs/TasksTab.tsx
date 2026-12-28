@@ -306,6 +306,16 @@ export function TasksTab({
                 {tr("btn_reset")}
               </Button>
             )}
+
+            <Badge
+              variant="secondary"
+              data-testid="tasks-filter-count"
+              className="tabular-nums"
+            >
+              {hasFilter
+                ? tr("pager_filtered", { shown: filtered.length, total: tasks.length })
+                : tr("pager_total", { total: tasks.length })}
+            </Badge>
           </div>
 
           <div className="flex items-center gap-1.5">

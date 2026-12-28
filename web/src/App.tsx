@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   Globe,
   Image as ImageIcon,
@@ -13,6 +15,7 @@ import {
   Play,
   Radio,
   Settings,
+  ShieldCheck,
   Sun,
   Users,
   X,
@@ -29,6 +32,7 @@ import { ImportCookieDialog } from "@/components/dialogs/ImportCookieDialog"
 import { InviteDialog } from "@/components/dialogs/InviteDialog"
 import { MediaPreviewDialog, type MediaPreviewItem } from "@/components/dialogs/MediaPreviewDialog"
 import { UpdateDialog, getRepoStateInfo } from "@/components/dialogs/UpdateDialog"
+import { VpnAccountDialog } from "@/components/dialogs/VpnAccountDialog"
 import { DocsTab } from "@/components/tabs/DocsTab"
 import { MediaTab } from "@/components/tabs/MediaTab"
 import { PlaygroundTab } from "@/components/tabs/PlaygroundTab"
@@ -36,6 +40,7 @@ import { PoolTab } from "@/components/tabs/PoolTab"
 import { ProxiesTab } from "@/components/tabs/ProxiesTab"
 import { SettingsTab } from "@/components/tabs/SettingsTab"
 import { TasksTab } from "@/components/tabs/TasksTab"
+import { VpnAccountsTab } from "@/components/tabs/VpnAccountsTab"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -69,6 +74,7 @@ import type {
   StatusConfig,
   TaskItem,
   TunnelStatus,
+  VpnAccountEntry,
 } from "@/lib/types"
 import { copyToClipboard } from "@/lib/utils"
 
@@ -78,6 +84,7 @@ const DISMISSED_SHA_STORE = "muse2api_dismissed_sha"
 const ALL_ADMIN_TABS: readonly AdminTab[] = [
   "pool",
   "proxies",
+  "vpn",
   "tasks",
   "media",
   "play",
@@ -106,6 +113,9 @@ export function App() {
   const [authOK, setAuthOK] = useState<boolean | null>(null)
   const [bootError, setBootError] = useState(false)
   const [passwordConfigured, setPasswordConfigured] = useState(true)
+  const [noAuth, setNoAuth] = useState(false)
+  const [authRequired, setAuthRequired] = useState(true)
+  const [localRequest, setLocalRequest] = useState(true)
   const [setupNeedsKey, setSetupNeedsKey] = useState(false)
   const [activeTab, setActiveTab] = usePersistedState<AdminTab>(
     "muse2api_active_tab",
@@ -141,9 +151,13 @@ export function App() {
   }>({})
 
   const [proxies, setProxies] = useState<ProxyPoolEntry[]>([])
+  const [vpnAccounts, setVpnAccounts] = useState<VpnAccountEntry[]>([])
+  const [vpnLoginAvailable, setVpnLoginAvailable] = useState(true)
+  const [proxySourceFilter, setProxySourceFilter] = useState<string>("all")
+  const [proxyMenuOpen, setProxyMenuOpen] = useState(true)
   const [proxyStats, setProxyStats] = useState<NonNullable<ProxyPoolResponse["stats"]>>({})
   const [wireproxyAvailable, setWireproxyAvailable] = useState(true)
-  const [portRange, setPortRange] = useState<[number, number]>([18801, 18820])
+  const [portRange, setPortRange] = useState<[number, number]>([18801, 18900])
   const [maxAccountsPerProxy, setMaxAccountsPerProxy] = useState(5)
 
   const [tasks, setTasks] = useState<TaskItem[]>([])
@@ -166,6 +180,21 @@ export function App() {
   const [invitesOpen, setInvitesOpen] = useState(false)
   const [proxyEditAccount, setProxyEditAccount] = useState<Account | null>(null)
   const [addProxyOpen, setAddProxyOpen] = useState(false)
+  const [vpnDialog, setVpnDialog] = useState<{
+    open: boolean
+    mode: "connect" | "generate"
+    provider: "surfshark" | "proton"
+    account: VpnAccountEntry | null
+    initialCount?: number
+    initialCountries?: string[]
+    lockProvider?: boolean
+  }>({
+    open: false,
+    mode: "connect",
+    provider: "surfshark",
+    account: null,
+    lockProvider: false,
+  })
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
   const [previewItem, setPreviewItem] = useState<MediaPreviewItem | null>(null)
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
@@ -219,6 +248,12 @@ export function App() {
   const applyProxyPayload = useCallback((d: ProxyPoolResponse) => {
     if (!d || !Array.isArray(d.proxies)) return
     setProxies(d.proxies)
+    if (Array.isArray(d.vpn_accounts)) setVpnAccounts(d.vpn_accounts)
+    if (typeof d.vpn_login_available === "boolean") {
+      setVpnLoginAvailable(d.vpn_login_available)
+    } else if (typeof d.in_docker === "boolean") {
+      setVpnLoginAvailable(!d.in_docker)
+    }
     if (d.stats) setProxyStats(d.stats)
     if (typeof d.wireproxy_available === "boolean") setWireproxyAvailable(d.wireproxy_available)
     if (Array.isArray(d.port_range) && d.port_range.length === 2) {
@@ -418,10 +453,16 @@ export function App() {
         const st = (await r.json()) as {
           authenticated?: boolean
           password_configured?: boolean
+          no_auth?: boolean
+          auth_required?: boolean
           setup_needs_key?: boolean
+          local_request?: boolean
         }
         if (typeof st.password_configured === "boolean") setPasswordConfigured(st.password_configured)
+        if (typeof st.no_auth === "boolean") setNoAuth(st.no_auth)
+        if (typeof st.auth_required === "boolean") setAuthRequired(st.auth_required)
         if (typeof st.setup_needs_key === "boolean") setSetupNeedsKey(st.setup_needs_key)
+        if (typeof st.local_request === "boolean") setLocalRequest(st.local_request)
         if (st.authenticated) {
           authOkRef.current = true
           setAuthOK(true)
@@ -449,9 +490,25 @@ export function App() {
       body: { password, api_key: setupApiKey },
     })
     setPasswordConfigured(true)
+    setNoAuth(false)
+    setAuthRequired(true)
     setSetupNeedsKey(false)
     setAuthOK(true)
     toast.success(tr("auth_saved"))
+    await refreshAll()
+  }
+
+  const handleSkipPasswordSetup = async (setupApiKey: string) => {
+    await api("/admin/auth/setup", {
+      method: "POST",
+      body: { no_auth: true, api_key: setupApiKey },
+    })
+    setPasswordConfigured(false)
+    setNoAuth(true)
+    setAuthRequired(!localRequest)
+    setSetupNeedsKey(false)
+    setAuthOK(true)
+    toast.success(tr("auth_no_auth_enabled"))
     await refreshAll()
   }
 
@@ -495,11 +552,30 @@ export function App() {
     setUpdateDialogOpen(true)
     if (desktopMode) {
       setDesktopUpdateError("")
+      try {
+        const pre = await api<{ can_upgrade?: boolean; busy_reason?: string }>(
+          "/admin/update/preflight"
+        )
+        if (pre && pre.can_upgrade === false) {
+          const msg = translateServerMessage(
+            pre.busy_reason || "Tasks are still running, wait before updating",
+            langRef.current
+          )
+          setDesktopUpdateError(msg)
+          toast.warning(msg)
+          upgradingRef.current = false
+          setUpgrading(false)
+          return
+        }
+      } catch {
+        // Backend may be offline or on an older version; Desktop native preflight still guards.
+      }
       setDesktopProgress({ phase: "downloading", downloaded: 0, total: null })
       try {
         await installDesktopUpdate((p) => setDesktopProgress(p))
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Error"
+        const rawMsg = err instanceof Error ? err.message : "Error"
+        const msg = translateServerMessage(rawMsg, langRef.current)
         setDesktopUpdateError(msg)
         toast.error(msg)
         upgradingRef.current = false
@@ -607,7 +683,7 @@ export function App() {
         if (!merged) void loadPool()
       })
       if (activeTabRef.current === "tasks") void loadTasks()
-      if (activeTabRef.current === "proxies") void loadProxies()
+      if (activeTabRef.current === "proxies" || activeTabRef.current === "vpn") void loadProxies()
     }, 8000)
 
     const repoTimer = window.setInterval(() => {
@@ -631,7 +707,10 @@ export function App() {
     })
     setActiveTab(tab)
     setMobileNavOpen(false)
-    if (tab === "proxies") void loadProxies()
+    if (tab === "proxies" || tab === "vpn") {
+      setProxyMenuOpen(true)
+      void loadProxies()
+    }
     if (tab === "tasks") void loadTasks()
     if (tab === "media" || tab === "play") void loadMedia()
     if (tab === "settings") void loadTunnel()
@@ -656,14 +735,16 @@ export function App() {
       <TooltipProvider>
         <Toaster position="bottom-right" theme={theme} richColors closeButton />
         <AdminAuthScreen
-          mode={passwordConfigured ? "login" : "setup"}
+          mode={passwordConfigured || noAuth ? "login" : "setup"}
           setupNeedsKey={setupNeedsKey}
+          noAuth={noAuth}
           lang={lang}
           theme={theme}
           tr={tr}
           onLangChange={setLangState}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onSetup={handleSetupPassword}
+          onSkipSetup={handleSkipPasswordSetup}
           onLogin={handleLoginSecret}
         />
       </TooltipProvider>
@@ -674,15 +755,44 @@ export function App() {
   const updateId = desktopMode ? desktopUpdate?.version || "" : repoStatus?.remote_sha || ""
   const showUpdateBar = repoInfo.notify && Boolean(updateId) && updateId !== dismissedSha
 
+  const vpnReauthCount = vpnAccounts.filter((a) => a.status === "needs_reauth").length
+
   const navGroups: Array<{
     label: string
-    items: Array<{ id: AdminTab; label: string; icon: typeof Users; count?: number }>
+    items: Array<{
+      id: AdminTab
+      label: string
+      icon: typeof Users
+      count?: number
+      children?: Array<{
+        id: AdminTab
+        label: string
+        icon: typeof Users
+        count?: number
+        alert?: boolean
+      }>
+    }>
   }> = [
     {
       label: tr("nav_group_core"),
       items: [
         { id: "pool", label: tr("tab_pool"), icon: Users, count: accounts.length },
-        { id: "proxies", label: tr("tab_proxies"), icon: Globe, count: proxies.length },
+        {
+          id: "proxies",
+          label: tr("tab_proxies"),
+          icon: Globe,
+          count: proxies.length,
+          children: [
+            { id: "proxies", label: tr("tab_proxies_list"), icon: Globe, count: proxies.length },
+            {
+              id: "vpn",
+              label: tr("tab_vpn_accounts"),
+              icon: ShieldCheck,
+              count: vpnAccounts.length,
+              alert: vpnReauthCount > 0,
+            },
+          ],
+        },
       ],
     },
     {
@@ -703,7 +813,11 @@ export function App() {
   ]
 
   const currentTabTitle =
-    navGroups.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || tr("tab_pool")
+    activeTab === "vpn"
+      ? tr("tab_vpn_accounts")
+      : activeTab === "proxies"
+        ? tr("tab_proxies")
+        : navGroups.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || tr("tab_pool")
 
   const serverStatusText =
     serviceOk === false
@@ -744,6 +858,71 @@ export function App() {
             </div>
             {group.items.map((item) => {
               const Icon = item.icon
+              if (item.children && item.children.length > 0) {
+                const groupActive = item.children.some((c) => c.id === activeTab)
+                return (
+                  <div key={item.id} className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setProxyMenuOpen((open) => !open)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                        groupActive && !proxyMenuOpen
+                          ? "bg-accent text-accent-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon className="size-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        {vpnReauthCount > 0 && !proxyMenuOpen && (
+                          <span className="size-1.5 rounded-full bg-amber-500" />
+                        )}
+                        {proxyMenuOpen ? (
+                          <ChevronDown className="size-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="size-3.5 text-muted-foreground" />
+                        )}
+                      </span>
+                    </button>
+                    {proxyMenuOpen && (
+                      <div className="ml-4 space-y-0.5 border-l border-border/70 pl-2.5">
+                        {item.children.map((sub) => {
+                          const SubIcon = sub.icon
+                          const subActive = activeTab === sub.id
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              data-nav={sub.id}
+                              onClick={() => switchTab(sub.id)}
+                              className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                subActive
+                                  ? "bg-accent text-accent-foreground"
+                                  : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 truncate">
+                                <SubIcon className="size-3.5 shrink-0" />
+                                <span className="truncate">{sub.label}</span>
+                              </span>
+                              <span className="flex items-center gap-1.5">
+                                {sub.alert && <span className="size-1.5 rounded-full bg-amber-500" />}
+                                {typeof sub.count === "number" && sub.count > 0 && (
+                                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                    {sub.count}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
               const active = activeTab === item.id
               return (
                 <button
@@ -893,17 +1072,19 @@ export function App() {
                 {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
               </Button>
 
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="gap-1.5 text-xs text-muted-foreground"
-                onClick={() => void handleLogout()}
-                data-testid="logout-btn"
-              >
-                <LogOut className="size-3.5" />
-                <span className="hidden sm:inline">{tr("auth_logout_btn")}</span>
-              </Button>
+              {authRequired && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="gap-1.5 text-xs text-muted-foreground"
+                  onClick={() => void handleLogout()}
+                  data-testid="logout-btn"
+                >
+                  <LogOut className="size-3.5" />
+                  <span className="hidden sm:inline">{tr("auth_logout_btn")}</span>
+                </Button>
+              )}
             </div>
           </header>
 
@@ -989,19 +1170,61 @@ export function App() {
               <div className={activeTab === "proxies" ? "" : "hidden"} data-tab-panel="proxies">
                 <ProxiesTab
                   proxies={proxies}
+                  vpnAccounts={vpnAccounts}
                   stats={proxyStats}
                   wireproxyAvailable={wireproxyAvailable}
                   portRange={portRange}
                   maxAccountsPerProxy={maxAccountsPerProxy}
+                  sourceFilter={proxySourceFilter}
+                  onSourceFilterChange={setProxySourceFilter}
                   lang={lang}
                   api={api}
                   tr={tr}
                   onOpenAddProxy={() => setAddProxyOpen(true)}
+                  onOpenVpnTab={() => switchTab("vpn")}
                   onApplied={applyProxyPayload}
                   onRefresh={loadProxies}
                   onRefreshPool={loadPool}
                   onConfirm={setConfirmState}
                   onPrompt={setPromptState}
+                />
+              </div>
+            )}
+
+            {visitedTabs.has("vpn") && (
+              <div className={activeTab === "vpn" ? "" : "hidden"} data-tab-panel="vpn">
+                <VpnAccountsTab
+                  vpnAccounts={vpnAccounts}
+                  vpnLoginAvailable={vpnLoginAvailable}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onOpenAddProxy={() => setAddProxyOpen(true)}
+                  onOpenConnectVpn={(prov = "surfshark", acc) =>
+                    setVpnDialog({
+                      open: true,
+                      mode: "connect",
+                      provider: acc?.provider || prov,
+                      account: acc || null,
+                      lockProvider: true,
+                    })
+                  }
+                  onOpenGenerateVpn={(acc) =>
+                    setVpnDialog({
+                      open: true,
+                      mode: "generate",
+                      provider: acc.provider,
+                      account: acc,
+                      lockProvider: true,
+                    })
+                  }
+                  onViewAccountProxies={(accId) => {
+                    setProxySourceFilter(accId)
+                    switchTab("proxies")
+                  }}
+                  onApplied={applyProxyPayload}
+                  onRefresh={loadProxies}
+                  onRefreshPool={loadPool}
                 />
               </div>
             )}
@@ -1074,6 +1297,7 @@ export function App() {
                   baseUrl={baseUrl}
                   realApiKey={realApiKey}
                   passwordConfigured={passwordConfigured}
+                  noAuth={noAuth}
                   queueSettings={queueSettings}
                   runtimeSettings={runtimeSettings}
                   statusConfig={statusConfig}
@@ -1094,7 +1318,16 @@ export function App() {
                       }
                     }
                   }}
-                  onPasswordChanged={() => setPasswordConfigured(true)}
+                  onPasswordChanged={() => {
+                    setPasswordConfigured(true)
+                    setNoAuth(false)
+                    setAuthRequired(true)
+                  }}
+                  onNoAuthChanged={(enabled, nextPwConfigured) => {
+                    setNoAuth(enabled)
+                    setPasswordConfigured(nextPwConfigured)
+                    setAuthRequired(!(enabled && localRequest))
+                  }}
                   onRuntimeSaved={(next, nextBaseUrl) => {
                     setRuntimeSettings(next)
                     setQueueSettings({ queue_timeout: next.queue_timeout })
@@ -1217,6 +1450,45 @@ export function App() {
           tr={tr}
           onOpenChange={setAddProxyOpen}
           onApplied={applyProxyPayload}
+          onOpenVpnConnect={
+            vpnLoginAvailable
+              ? (prov = "surfshark") =>
+                  setVpnDialog({
+                    open: true,
+                    mode: "connect",
+                    provider: prov,
+                    account: null,
+                    lockProvider: false,
+                  })
+              : undefined
+          }
+        />
+
+        <VpnAccountDialog
+          open={vpnDialog.open}
+          mode={vpnDialog.mode}
+          account={vpnDialog.account}
+          initialProvider={vpnDialog.provider}
+          initialCount={vpnDialog.initialCount}
+          initialCountries={vpnDialog.initialCountries}
+          lockProvider={vpnDialog.lockProvider}
+          vpnLoginAvailable={vpnLoginAvailable}
+          lang={lang}
+          api={api}
+          tr={tr}
+          onOpenChange={(open) => setVpnDialog((cur) => ({ ...cur, open }))}
+          onApplied={applyProxyPayload}
+          onSwitchToConnect={(prov, acc, cnt, ccs) =>
+            setVpnDialog({
+              open: true,
+              mode: "connect",
+              provider: prov,
+              account: acc,
+              initialCount: cnt,
+              initialCountries: ccs,
+              lockProvider: true,
+            })
+          }
         />
 
         <MediaPreviewDialog

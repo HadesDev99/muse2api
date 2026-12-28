@@ -221,6 +221,7 @@ export function PoolTab({
   const [resetVmBusyId, setResetVmBusyId] = useState<string | null>(null)
 
   const hasFilter = Boolean(search.trim() || statusFilter !== "all" || sortBy !== "default")
+  const isNarrowFiltered = Boolean(search.trim() || statusFilter !== "all")
   const nowSec = useMemo(() => Math.floor(Date.now() / 1000), [accounts])
 
   const proxyByServer = useMemo(() => {
@@ -1128,6 +1129,16 @@ export function PoolTab({
               {tr("btn_reset")}
             </Button>
           )}
+
+          <Badge
+            variant="secondary"
+            data-testid="pool-filter-count"
+            className="ml-auto tabular-nums"
+          >
+            {isNarrowFiltered
+              ? tr("pager_filtered", { shown: filtered.length, total: accounts.length })
+              : tr("pager_total", { total: accounts.length })}
+          </Badge>
         </div>
 
         {validSelected.size > 0 && (

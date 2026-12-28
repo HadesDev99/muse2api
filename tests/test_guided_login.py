@@ -283,7 +283,7 @@ class GuidedLoginTests(unittest.TestCase):
                     account_id="",
                     timeout=30,
                     headless=True,
-                    proxy={"server": "http://127.0.0.1:8888", "username": "u", "password": "pw"},
+                    proxy={"server": "http://127.0.0.1:8888", "username": "u", "password": "proxy-secret-pw"},
                     save_proxy=True,
                 )
 
@@ -294,7 +294,7 @@ class GuidedLoginTests(unittest.TestCase):
         cmd = launched_cmds[0]
         self.assertIn(f"--proxy-server={created_relays[0].url}", cmd)
         self.assertIn("--proxy-bypass-list=<-loopback>", cmd)
-        self.assertNotIn("pw", " ".join(cmd))
+        self.assertNotIn("proxy-secret-pw", " ".join(cmd))
 
     def test_build_seed_cookies_handles_host_prefix_and_ephemeral(self):
         seeded = guided_login.build_seed_cookies(
@@ -389,6 +389,68 @@ class GuidedLoginTests(unittest.TestCase):
         finally:
             app.store.accounts = saved_accounts
             store_mod._write(app.store.cfg.accounts_file, saved_accounts)
+
+    def test_run_session_uses_temp_xvfb_in_docker_and_cleans_up(self):
+        mgr = GuidedLoginManager()
+        sid = "sidxvfb1"
+        mgr._sessions[sid] = {
+            "session_id": sid,
+            "status": "starting",
+            "cancelled": False,
+            "url": guided_login.MUSE_LOGIN_URL,
+        }
+        launched = []
+        terminated = []
+
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        fake_xvfb = FakeProc(888881)
+
+        def fake_popen(cmd, **kwargs):
+            launched.append((list(cmd), dict(kwargs)))
+            return FakeProc(888882)
+
+        def fake_term(proc):
+            terminated.append(proc.pid)
+
+        async def run():
+            with (
+                patch.object(guided_login, "is_running_in_docker", return_value=True),
+                patch.object(guided_login, "_start_temp_xvfb", return_value=(fake_xvfb, ":67")),
+                patch.object(guided_login.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(guided_login, "_terminate_process", side_effect=fake_term),
+            ):
+                await mgr._run_session(
+                    session_id=sid,
+                    chrome_path="/usr/bin/chromium",
+                    store=app.store,
+                    label="xvfb-test",
+                    account_id="",
+                    timeout=30,
+                    headless=True,
+                )
+
+        asyncio.run(run())
+        self.assertEqual(len(launched), 1)
+        cmd, kwargs = launched[0]
+        self.assertNotIn("--headless=new", cmd)
+        self.assertIn("--no-sandbox", cmd)
+        self.assertEqual((kwargs.get("env") or {}).get("DISPLAY"), ":67")
+        self.assertIn(888881, terminated)
 
 
 if __name__ == "__main__":

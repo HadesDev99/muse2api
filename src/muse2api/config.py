@@ -104,6 +104,8 @@ class Config:
     # Auth
     api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", ""))
     admin_password: str = field(default_factory=lambda: _env("MUSE2API_ADMIN_PASSWORD", ""))
+    admin_no_auth: bool = field(
+        default_factory=lambda: _env("MUSE2API_ADMIN_NO_AUTH", "0").strip().lower() in ("1", "true", "yes"))
 
     # Public base URL (displayed in Admin UI connection info; empty falls back to current origin)
     public_base: str = field(
@@ -180,7 +182,7 @@ class Config:
 
     # Concurrency and proxy pool port range
     wg_port_start: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_START", "18801")))
-    wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18820")))
+    wg_port_end: int = field(default_factory=lambda: int(_env("MUSE2API_WG_PORT_END", "18900")))
     wiremux_bin: str = field(
         default_factory=lambda: _env("MUSE2API_WIREMUX_BIN", "")
         or _env("MUSE2API_WIREPROXY_BIN", "")
@@ -235,6 +237,10 @@ class Config:
         return os.path.join(self.data_dir, "proxies.json")
 
     @property
+    def vpn_accounts_file(self) -> str:
+        return os.path.join(self.data_dir, "vpn-accounts.json")
+
+    @property
     def admin_auth_file(self) -> str:
         return os.path.join(self.data_dir, "admin_auth.json")
 
@@ -242,14 +248,19 @@ class Config:
     def wireguard_dir(self) -> str:
         return os.path.join(self.data_dir, "wireguard")
 
+    @property
+    def vpn_profiles_dir(self) -> str:
+        return os.path.join(self.data_dir, "vpn-profiles")
+
     def ensure_dirs(self):
         for d in (self.base_dir, self.data_dir, self.media_dir, self.download_dir,
-                  self.profile_dir, self.wireguard_dir):
+                  self.profile_dir, self.wireguard_dir, self.vpn_profiles_dir):
             os.makedirs(d, exist_ok=True)
-        try:
-            os.chmod(self.wireguard_dir, 0o700)
-        except OSError:
-            pass
+        for private_dir in (self.wireguard_dir, self.vpn_profiles_dir):
+            try:
+                os.chmod(private_dir, 0o700)
+            except OSError:
+                pass
 
 
 CFG = Config()

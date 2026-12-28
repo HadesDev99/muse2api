@@ -117,13 +117,19 @@ class ProxyPoolManagerTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(wg_path))
             self.assertEqual(os.stat(wg_path).st_mode & 0o777, 0o600)
 
-            # Duplicate PrivateKey must be rejected
+            # Duplicate (PrivateKey, Endpoint) must be rejected
             with self.assertRaises(ProxyPoolError):
-                self.mgr.add_wireguard(_sample_wg_conf(priv1, endpoint="2.2.2.2:51820"), name="dup")
+                self.mgr.add_wireguard(_sample_wg_conf(priv1, endpoint="1.1.1.1:51820"), name="dup")
 
-            # Add ports 18802 and 18803, then verify 18804 overflows
-            e2 = self.mgr.add_wireguard(_sample_wg_conf(_make_key(11), endpoint="2.2.2.2:51820"), name="us-2")
-            e3 = self.mgr.add_wireguard(_sample_wg_conf(_make_key(12), endpoint="3.3.3.3:51820"), name="us-3")
+            # Shared PrivateKey with a distinct Endpoint is allowed (e.g. Surfshark multi-city)
+            e2 = self.mgr.add_wireguard(_sample_wg_conf(priv1, endpoint="2.2.2.2:51820"), name="us-2")
+            # Keepalive 0 must be preserved cleanly
+            ka0_conf = _sample_wg_conf(_make_key(12), endpoint="3.3.3.3:51820").replace(
+                "PersistentKeepalive = 25", "PersistentKeepalive = 0"
+            )
+            e3 = self.mgr.add_wireguard(ka0_conf, name="us-3", vpn_provider="surfshark", vpn_account_id="vpn_1")
+            e3_txt = Path(self.cfg.wireguard_dir, f"{e3['id']}.wg.conf").read_text(encoding="utf-8")
+            self.assertIn("PersistentKeepalive = 0", e3_txt)
             self.assertEqual([e2["local_port"], e3["local_port"]], [18802, 18803])
             with self.assertRaises(ProxyPoolError):
                 self.mgr.add_wireguard(_sample_wg_conf(_make_key(13), endpoint="4.4.4.4:51820"), name="us-4")

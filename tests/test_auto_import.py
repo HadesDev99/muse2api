@@ -1280,6 +1280,91 @@ class LocalMockChromiumTests(unittest.TestCase):
             app._AUTO_RELOGIN_LAST_TRY.clear()
             app._AUTO_RELOGIN_LAST_TRY.update(saved_last_try)
 
+    def test_background_auto_relogin_chains_batches_of_five(self):
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        saved_last_try = dict(app._AUTO_RELOGIN_LAST_TRY)
+        saved_chain_task = app._AUTO_RELOGIN_CHAIN_TASK
+        try:
+            secret_pw = "UltraSecretPass999!"
+            secret_2fa = "JBSWY3DPEHPK3PXP"
+
+            def _seed_expired(count: int) -> list[str]:
+                app.store.accounts = []
+                app._AUTO_RELOGIN_LAST_TRY.clear()
+                app._AUTO_RELOGIN_CHAIN_TASK = None
+                ids = []
+                for idx in range(count):
+                    acc = app.store.add_account({"hatch_sess": f"old-{idx}"}, label=f"exp-{idx}@example.com")
+                    app.store.update_account(
+                        acc["id"],
+                        ok=False,
+                        block_reason="session_expired",
+                        credentials={
+                            "email": f"exp-{idx}@example.com",
+                            "password": secret_pw,
+                            "totp_secret": secret_2fa,
+                        },
+                    )
+                    ids.append(acc["id"])
+                return ids
+
+            async def _run_case_a():
+                all_ids = _seed_expired(12)
+                batches = []
+
+                async def fake_start(**kw):
+                    batches.append([c.account_id for c in kw["creds"]])
+                    return {"job_id": f"chain-{len(batches)}", "status": "running"}
+
+                async def fake_wait(jid):
+                    return {"job_id": jid, "status": "finished"}
+
+                with patch.object(app, "_probe_account_sync", return_value={"ok": False}), \
+                     patch.object(app, "_AUTO_RELOGIN_BATCH_DELAY_SEC", 0.0), \
+                     patch.object(app.auto_import_manager, "_active_job", return_value=None), \
+                     patch.object(app.auto_import_manager, "start_job", side_effect=fake_start), \
+                     patch.object(app.auto_import_manager, "wait_job", side_effect=fake_wait):
+                    await app.run_keepalive_all(force=False)
+                    self.assertIsNotNone(app._AUTO_RELOGIN_CHAIN_TASK)
+                    await app._AUTO_RELOGIN_CHAIN_TASK
+
+                self.assertEqual([len(b) for b in batches], [5, 5, 2])
+                flat = [aid for b in batches for aid in b]
+                self.assertEqual(len(flat), 12)
+                self.assertEqual(set(flat), set(all_ids))
+                self.assertIsNone(app._AUTO_RELOGIN_CHAIN_TASK)
+
+            async def _run_case_b():
+                _seed_expired(7)
+                batches = []
+
+                async def fake_start(**kw):
+                    batches.append([c.account_id for c in kw["creds"]])
+                    return {"job_id": f"cancel-{len(batches)}", "status": "running"}
+
+                async def fake_wait(jid):
+                    return {"job_id": jid, "status": "cancelled"}
+
+                with patch.object(app, "_probe_account_sync", return_value={"ok": False}), \
+                     patch.object(app, "_AUTO_RELOGIN_BATCH_DELAY_SEC", 0.0), \
+                     patch.object(app.auto_import_manager, "_active_job", return_value=None), \
+                     patch.object(app.auto_import_manager, "start_job", side_effect=fake_start), \
+                     patch.object(app.auto_import_manager, "wait_job", side_effect=fake_wait):
+                    await app.run_keepalive_all(force=False)
+                    self.assertIsNotNone(app._AUTO_RELOGIN_CHAIN_TASK)
+                    await app._AUTO_RELOGIN_CHAIN_TASK
+
+                self.assertEqual([len(b) for b in batches], [5])
+                self.assertIsNone(app._AUTO_RELOGIN_CHAIN_TASK)
+
+            asyncio.run(_run_case_a())
+            asyncio.run(_run_case_b())
+        finally:
+            app.store.accounts = saved_accounts
+            app._AUTO_RELOGIN_LAST_TRY.clear()
+            app._AUTO_RELOGIN_LAST_TRY.update(saved_last_try)
+            app._AUTO_RELOGIN_CHAIN_TASK = saved_chain_task
+
 
 if __name__ == "__main__":
     unittest.main()

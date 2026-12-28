@@ -20,7 +20,9 @@ export interface ConfirmState {
   confirmLabel: string
   cancelLabel: string
   destructive?: boolean
-  onConfirm: () => Promise<void> | void
+  secretLabel?: string
+  secretPlaceholder?: string
+  onConfirm: (secret?: string) => Promise<void> | void
 }
 
 export function ConfirmDialog({
@@ -31,12 +33,20 @@ export function ConfirmDialog({
   onClose: () => void
 }) {
   const [busy, setBusy] = useState(false)
+  const [secret, setSecret] = useState("")
+
+  useEffect(() => {
+    if (state) setSecret("")
+  }, [state])
+
+  const needsSecret = Boolean(state?.secretLabel)
 
   const handleConfirm = async () => {
     if (!state) return
+    if (needsSecret && !secret.trim()) return
     setBusy(true)
     try {
-      await state.onConfirm()
+      await state.onConfirm(needsSecret ? secret.trim() : undefined)
       onClose()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -54,6 +64,27 @@ export function ConfirmDialog({
             {state?.message}
           </DialogDescription>
         </DialogHeader>
+        {needsSecret && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="confirm-secret-input">{state?.secretLabel}</Label>
+            <Input
+              id="confirm-secret-input"
+              type="password"
+              value={secret}
+              disabled={busy}
+              onChange={(e) => setSecret(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && secret.trim()) {
+                  e.preventDefault()
+                  void handleConfirm()
+                }
+              }}
+              placeholder={state?.secretPlaceholder}
+              autoComplete="current-password"
+              autoFocus
+            />
+          </div>
+        )}
         <DialogFooter>
           <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
             {state?.cancelLabel}
@@ -62,7 +93,7 @@ export function ConfirmDialog({
             type="button"
             variant={state?.destructive ? "destructive" : "default"}
             size="sm"
-            disabled={busy}
+            disabled={busy || (needsSecret && !secret.trim())}
             onClick={() => void handleConfirm()}
             data-testid="confirm-dialog-submit"
           >

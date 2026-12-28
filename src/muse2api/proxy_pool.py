@@ -181,7 +181,7 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
         raise ProxyPoolError("WireGuard [Peer] is missing Endpoint")
 
     priv_bytes = _validate_wg_key(priv_raw, "PrivateKey")
-    _validate_wg_key(pub_raw, "PublicKey")
+    pub_bytes = _validate_wg_key(pub_raw, "PublicKey")
     psk_raw = peer.get("presharedkey", "").strip()
     if psk_raw:
         _validate_wg_key(psk_raw, "PresharedKey")
@@ -191,7 +191,8 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
     raw_ka = peer.get("persistentkeepalive", "").strip()
     if raw_ka:
         try:
-            keepalive = max(1, min(300, int(raw_ka)))
+            parsed_ka = int(raw_ka)
+            keepalive = 0 if parsed_ka <= 0 else max(10, min(300, parsed_ka))
         except ValueError:
             keepalive = 25
 
@@ -230,7 +231,22 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
             host = endpoint.rsplit(":", 1)[0].strip("[]")
             auto_name = f"wg-{host}"[:40]
 
-    key_fingerprint = hashlib.sha256(priv_bytes).hexdigest()[:16]
+    # Match wiremux/src/config.rs: hash PrivateKey + Peer PublicKey + Endpoint host
+    # so providers sharing one key pair across endpoints (Surfshark) get distinct slots.
+    if endpoint.startswith("[") and "]:" in endpoint:
+        endpoint_host = endpoint[1:].split("]:", 1)[0]
+    elif ":" in endpoint:
+        endpoint_host = endpoint.rsplit(":", 1)[0]
+    else:
+        endpoint_host = endpoint
+    fp_input = (
+        priv_bytes
+        + b"\0"
+        + pub_bytes
+        + b"\0"
+        + endpoint_host.strip().lower().encode("utf-8")
+    )
+    key_fingerprint = hashlib.sha256(fp_input).hexdigest()[:16]
     return {
         "name": auto_name,
         "endpoint": endpoint,
@@ -348,7 +364,7 @@ class ProxyPoolManager:
 
     def _allocate_port(self) -> int:
         start = int(getattr(self.cfg, "wg_port_start", 18801))
-        end = int(getattr(self.cfg, "wg_port_end", 18820))
+        end = int(getattr(self.cfg, "wg_port_end", 18900))
         used = {int(e["local_port"]) for e in self.entries if e.get("local_port")}
         for port in range(start, end + 1):
             if port not in used:
@@ -612,7 +628,27 @@ class ProxyPoolManager:
                 return e
         return None
 
-    def add_wireguard(self, raw_config: str, name: str = "") -> dict:
+    def sync_wireguard_tunnels(
+        self,
+        wait_ports: list[int] | None = None,
+        *,
+        start_if_stopped: bool = True,
+    ) -> None:
+        """Write updated WireGuard configs and sync wiremux once for batch imports."""
+        self._sync_wiremux(wait_ports=wait_ports, start_if_stopped=start_if_stopped)
+
+    def add_wireguard(
+        self,
+        raw_config: str,
+        name: str = "",
+        *,
+        vpn_account_id: str = "",
+        vpn_provider: str = "",
+        vpn_key_id: str = "",
+        vpn_key_name: str = "",
+        enabled: bool = True,
+        sync_wiremux: bool = True,
+    ) -> dict:
         parsed = parse_and_normalize_wg_conf(raw_config, name=name)
         os.makedirs(self.cfg.wireguard_dir, exist_ok=True)
         try:
@@ -624,7 +660,7 @@ class ProxyPoolManager:
             for existing in self.entries:
                 if existing.get("key_fingerprint") == parsed["key_fingerprint"]:
                     raise ProxyPoolError(
-                        f"Duplicate WireGuard PrivateKey (already used by {existing.get('name')})"
+                        f"Duplicate WireGuard config (same key and endpoint already used by {existing.get('name')})"
                     )
             port = self._allocate_port()
             pid = "wg_" + uuid.uuid4().hex[:10]
@@ -645,18 +681,27 @@ class ProxyPoolManager:
                 "key_fingerprint": parsed["key_fingerprint"],
                 "username": "",
                 "password": "",
-                "enabled": True,
+                "enabled": bool(enabled),
                 "created_at": int(time.time()),
                 "status": {},
             }
+            if vpn_account_id:
+                entry["vpn_account_id"] = str(vpn_account_id)
+            if vpn_provider:
+                entry["vpn_provider"] = str(vpn_provider)
+            if vpn_key_id:
+                entry["vpn_key_id"] = str(vpn_key_id)
+            if vpn_key_name:
+                entry["vpn_key_name"] = str(vpn_key_name)
             self.entries.append(entry)
             self._save()
 
-        try:
-            self.start_entry(pid)
-        except Exception:
-            self.delete_entry(pid)
-            raise
+        if enabled and sync_wiremux:
+            try:
+                self.start_entry(pid)
+            except Exception:
+                self.delete_entry(pid)
+                raise
         return entry
 
     def add_http_or_socks(self, server: str, name: str = "",
@@ -719,8 +764,14 @@ class ProxyPoolManager:
                 errors.append(f"Line {idx}: {exc}")
         return {"added": added, "skipped": skipped, "errors": errors}
 
-    def update_entry(self, pid: str, name: str | None = None,
-                     enabled: bool | None = None) -> dict | None:
+    def update_entry(
+        self,
+        pid: str,
+        name: str | None = None,
+        enabled: bool | None = None,
+        *,
+        sync_wiremux: bool = True,
+    ) -> dict | None:
         with self._lock:
             entry = self.get_entry(pid)
             if not entry:
@@ -735,14 +786,14 @@ class ProxyPoolManager:
                 entry["enabled"] = bool(enabled)
             self._save()
 
-        if entry.get("kind") == "wireguard" and enabled is not None and bool(enabled) != bool(prev_enabled):
+        if sync_wiremux and entry.get("kind") == "wireguard" and enabled is not None and bool(enabled) != bool(prev_enabled):
             if enabled:
                 self.start_entry(pid)
             else:
                 self._sync_wiremux(start_if_stopped=False)
         return entry
 
-    def delete_entry(self, pid: str) -> dict | None:
+    def delete_entry(self, pid: str, *, sync_wiremux: bool = True) -> dict | None:
         with self._lock:
             entry = self.get_entry(pid)
             if not entry:
@@ -750,7 +801,7 @@ class ProxyPoolManager:
             self.entries = [e for e in self.entries if e.get("id") != pid]
             self._save()
 
-        if entry.get("kind") == "wireguard":
+        if sync_wiremux and entry.get("kind") == "wireguard":
             self._sync_wiremux(start_if_stopped=False)
         for path in (
             self._wg_file(pid),
@@ -796,6 +847,9 @@ class ProxyPoolManager:
             "created_at": entry.get("created_at"),
             "status": dict(entry.get("status") or {}),
             "assigned_accounts": bound,
+            "vpn_account_id": entry.get("vpn_account_id") or "",
+            "vpn_provider": entry.get("vpn_provider") or "",
+            "vpn_key_name": entry.get("vpn_key_name") or "",
         }
 
     def list_public(self, accounts: list[dict] | None = None) -> list[dict]:

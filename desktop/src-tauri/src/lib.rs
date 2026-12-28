@@ -292,6 +292,50 @@ fn http_readyz_ok(port: u16) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+fn http_upgrade_busy_reason(port: u16, api_key: &str) -> Option<String> {
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &addr.parse().unwrap(),
+        Duration::from_millis(500),
+    ) else {
+        // Backend is not reachable (stopped or failed boot), allow update to proceed.
+        return None;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let auth_line = if api_key.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {api_key}\r\n")
+    };
+    let req = format!(
+        "GET /admin/update/preflight HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return None;
+    };
+    if !(head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return None;
+    };
+    if val.get("can_upgrade").and_then(|v| v.as_bool()) == Some(false) {
+        let reason = val
+            .get("busy_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tasks are still running, wait before updating");
+        return Some(reason.to_string());
+    }
+    None
+}
+
 fn read_log_tail(path: &Path, max_lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
         return String::new();
@@ -308,7 +352,7 @@ fn stop_backend(state: &AppState) {
     };
     // Closing stdin triggers uvicorn's graceful shutdown via backend_entry.py.
     drop(bp.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         match bp.child.try_wait() {
             Ok(Some(_)) => return,
@@ -744,6 +788,15 @@ async fn desktop_install_update(
     }
     let _update_guard = ResetBool(&state.updating);
 
+    let pre_port = state.current_port();
+    let pre_key = state.current_api_key();
+    if let Ok(Some(reason)) =
+        tauri::async_runtime::spawn_blocking(move || http_upgrade_busy_reason(pre_port, &pre_key))
+            .await
+    {
+        return Err(reason);
+    }
+
     let _ = app.emit(
         "desktop-update-progress",
         DesktopUpdateProgress {
@@ -834,6 +887,11 @@ async fn desktop_install_update(
     // Stop child sidecars and unpack the update off Tokio async workers.
     let install_state = state.inner().clone();
     let install_result: Result<(), String> = match tauri::async_runtime::spawn_blocking(move || {
+        let port = install_state.current_port();
+        let api_key = install_state.current_api_key();
+        if let Some(reason) = http_upgrade_busy_reason(port, &api_key) {
+            return Err(reason);
+        }
         stop_backend(&install_state);
         update
             .install(&bytes)
@@ -846,7 +904,9 @@ async fn desktop_install_update(
     };
 
     if let Err(err) = install_result {
-        start_backend_async(app.clone(), state.inner().clone());
+        if state.process.lock().map(|g| g.is_none()).unwrap_or(true) {
+            start_backend_async(app.clone(), state.inner().clone());
+        }
         return Err(err);
     }
 

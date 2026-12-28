@@ -604,6 +604,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             # Tasks tab: prompt-first layout, clean duration, hidden raw ID
             page.js("document.querySelector('[data-nav=\"tasks\"]').click()")
             wait("document.querySelector('[data-testid=\"tasks-tbody\"]').textContent.includes('fixture task')")
+            check(bool(page.js("!!document.querySelector('[data-testid=\"tasks-filter-count\"]')")), f"{lang}: tasks filter count badge missing")
             tasks_text = page.js("document.querySelector('[data-testid=\"tasks-tbody\"]').innerText")
             check("Fixture-0" in tasks_text, f"{lang}: task account label missing")
             check("fixture-task" not in tasks_text, f"{lang}: raw task ID leaked into table text")
@@ -993,6 +994,10 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 # Near-limit filter + cap adjustment behind toggle
                 page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===3")
+                check(
+                    page.js("document.querySelector('[data-testid=\"pool-filter-count\"]')?.innerText") == "3 / 8",
+                    "Pool filter bar count should show 3 / 8 when filtered",
+                )
                 page.js("document.querySelector('[data-testid=\"pool-cap-adjust-btn\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"pool-video-limit-input\"]')")
                 page.js("(() => { const el = document.querySelector('[data-testid=\"pool-video-limit-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '180'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
@@ -1010,6 +1015,10 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===3")
                 page.js("document.querySelector('[data-testid=\"pool-near-video-pill\"]').click()")
                 wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
+                check(
+                    "8" in (page.js("document.querySelector('[data-testid=\"pool-filter-count\"]')?.innerText") or ""),
+                    "Pool filter bar count should show total 8 after clearing filter",
+                )
 
             for width in ([1440] if args.probe_only else [1920, 1440, 1280, 768, 390]):
                 page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False})

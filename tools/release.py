@@ -80,18 +80,22 @@ RELEASE_PYTHON_TESTS = (
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",
+    "test_vpn_providers.py",
+    "test_guided_login.py",
     "test_proxy_resilience.py",
     "test_high_concurrency_scaling.py",
     "test_10k_concurrency.py",
     "test_tunnel.py",
     "test_reset_vm.py",
     "test_admin_password_auth.py",
+    "test_recover_admin_script.py",
     "test_auto_import.py",
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
     "test_agent_compat.py",
     "test_runtime_settings.py",
+    "test_release_integration.py",
     "test_release_tooling.py",
 )
 
@@ -415,8 +419,8 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
     bad = [
         p for p in tracked
         if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
-        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
-        or p.startswith(("data/tunnel-cf/", "data/bin/"))
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "vpn-accounts.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
+        or p.startswith(("data/tunnel-cf/", "data/bin/", "data/vpn-profiles/", "data/ref_spool/"))
     ]
     if bad:
         raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")

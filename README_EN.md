@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.2.1-brightgreen" alt="Version 2.2.1" />
+  <img src="https://img.shields.io/badge/Version-2.3.0-brightgreen" alt="Version 2.3.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,8 +22,10 @@ Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects 
 
 ---
 
-## Key Features (v2.2.1)
+## Key Features (v2.3.0)
 
+- **In-App Surfshark / Proton VPN Management & Auto Session Refresh (`v2.3.0`)**: 1-click browser login (real Chrome on host/Desktop or virtual Xvfb display inside Docker) to auto-provision and IP-check WireGuard tunnels; persists an isolated Chromium profile per VPN account to silently refresh expired cookies or Cloudflare blocks, auto-fetches subscription expiry and auto-renew status with 7-day warnings and manual notes, and upgrades the Proxy Pool tab with search, filters, pagination, batch actions, and port range `18801 to 18900`.
+- **Passwordless Local Admin, 1-Command Recovery & Safe Upgrades (`v2.3.0`)**: Lets local deployments skip the admin password while keeping `/v1/*` and remote Tunnel access protected by `MUSE2API_KEY`, ships 100% local emergency recovery scripts for macOS/Linux/Windows, chains expired Muse account auto re-login in batches of 5, and guards upgrades across Web and Desktop App with `/admin/update/preflight`, browser process cleanup, and SQLite checkpointing.
 - **10,000-Concurrency Async Architecture & 64-Shard Rust Noise Worker (`v2.2.0`)**: Image generation, video generation, and all 4 SSE chat endpoints stream directly through a non-blocking HTTP keep-alive bridge on `uvloop` (zero Python threads held while waiting), backed by a 64-shard `NoisePool` (16,384 warm connections), disk-spooled reference media (`ref_spool`) to keep RAM flat, coalesced background SQLite batching, and `O(1)` account pool waiters supporting live `max_concurrency` tuning from `1 to 10000`.
 - **Account Block Detection, Auto Re-Login & Pool Bulk Actions (`v2.2.0`)**: Detects `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist`, and `reactivation` states during guided login, auto-import, and live execution; stores credentials locally for automatic re-login on session expiry (including automatic 6-digit OTP polling for `tempmail.plus` and OTP URLs); adds multi-select bulk actions in the Pool tab (enable, disable, refresh quota, clear cooldown, auto re-login, and delete).
 - **Hardened `wiremux v2.0.2` Proxy Engine & Transport Failover (`v2.2.0`)**: Upgrades the bundled `wiremux` sidecar to `v2.0.2` (guards TCP socket handles against ABA reuse, fixes `SocketSet` leaks under churn, raises TCP buffers to 256 KiB and 1,024 sockets per tunnel, adds 30-minute stale DNS fallback, and proactively re-handshakes WireGuard on timer errors); separates proxy/network faults from account errors for clean proxy and account failover.
@@ -91,7 +93,7 @@ Check worker readiness (`rust_worker: true`):
 curl -s http://127.0.0.1:18610/readyz
 ```
 
-Open the admin dashboard at `http://127.0.0.1:18610/admin` (or via SSH tunnel on a VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`). On first visit, the dashboard guides you to set an **admin password/PIN** (or sign in directly with `MUSE2API_KEY`).
+Open the admin dashboard at `http://127.0.0.1:18610/admin` (or via SSH tunnel on a VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`). On first local visit, you can either set an **admin password/PIN** or choose **Skip, no admin password** (applies to local access only; API `/v1/*` and remote Tunnel admin access stay protected by `MUSE2API_KEY`). You can toggle this mode anytime under **Settings > Admin Password** (or set `MUSE2API_ADMIN_NO_AUTH=1` in `.env`).
 
 > **Default network note**: `docker-compose.yml` binds only to `127.0.0.1:18610:18610` to avoid exposing the admin UI to the Internet. Use the built-in Cloudflare Tunnel (API-only mode) or a Caddy/Nginx reverse proxy with TLS when exposing the API publicly.
 
@@ -326,7 +328,24 @@ Most operational parameters below can also be updated live and persisted inside 
 
 ### Backup & Restore
 
-All persistent state lives in `.env` and `data/` (including `muse2api.db`, the atomic mirror `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `runtime-settings.json`, and `admin_auth.json`). On Desktop, the data folder is `~/Library/Application Support/com.muse2api.desktop` (macOS) or `%APPDATA%\com.muse2api.desktop` (Windows). To restore, stop the service, copy `.env` and `data/` back, and restart.
+All persistent state lives in `.env` and `data/` (including `muse2api.db`, the atomic mirror `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, and `admin_auth.json`). On Desktop, the data folder is `~/Library/Application Support/com.muse2api.desktop` (macOS) or `%APPDATA%\com.muse2api.desktop` (Windows). To restore, stop the service, copy `.env` and `data/` back, and restart.
+
+### Emergency Admin Password Recovery (1-Command, Local Only)
+
+The admin password is stored as a one-way PBKDF2-SHA256 hash in `data/admin_auth.json` and cannot be decrypted. If you are locked out, run one command on the machine hosting Muse2API to print your local `MUSE2API_KEY` (paste it directly into the **Password** field at `/admin` to sign in immediately with no restart, and auto-copied to your clipboard on desktop OSes). Both scripts are open-source, **run 100% locally on your machine, and make zero network calls** ([scripts/recover-admin.sh](scripts/recover-admin.sh), [scripts/recover-admin.ps1](scripts/recover-admin.ps1)):
+
+- **macOS / Linux / WSL / Termux / Alpine (POSIX `sh`)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.sh | sh
+  ```
+- **Windows (PowerShell 5.1 / PowerShell 7+)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.ps1 | iex
+  ```
+- **Wipe `data/admin_auth.json` to return to initial setup**:
+  - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.sh | sh -s -- --reset`
+  - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.ps1))) -Reset`
+  - For a custom install directory, pass `--dir /path/to/muse2api` (macOS/Linux) or `-Dir C:\path\to\muse2api` (Windows).
 
 ### Common Troubleshooting
 

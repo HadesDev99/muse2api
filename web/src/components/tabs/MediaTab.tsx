@@ -117,8 +117,10 @@ export function MediaTab({ media, api, tr, onRefresh, onPreview, onConfirm }: Me
               <TabsTrigger value="image">{tr("kind_image")}</TabsTrigger>
             </TabsList>
           </Tabs>
-          <Badge variant="secondary" className="tabular-nums">
-            {filtered.length}
+          <Badge variant="secondary" className="tabular-nums" data-testid="media-filter-count">
+            {kind !== "all" || search.trim()
+              ? tr("pager_filtered", { shown: filtered.length, total: media.length })
+              : tr("pager_total", { total: media.length })}
           </Badge>
           {totalBytes > 0 && (
             <Badge
