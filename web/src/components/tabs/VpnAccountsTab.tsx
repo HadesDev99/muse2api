@@ -312,6 +312,7 @@ export function VpnAccountsTab({
       let deletedAccounts = 0
       let deletedProxies = 0
       let migratedCount = 0
+      let disabledCount = 0
       let unboundCount = 0
       let skippedCount = 0
 
@@ -321,6 +322,7 @@ export function VpnAccountsTab({
           ProxyPoolResponse & {
             deleted_proxies?: number
             migrated_count?: number
+            disabled_count?: number
             unbound_count?: number
           }
         >(
@@ -331,6 +333,7 @@ export function VpnAccountsTab({
         deletedAccounts = 1
         deletedProxies = Number(r.deleted_proxies || 0)
         migratedCount = Number(r.migrated_count || 0)
+        disabledCount = Number(r.disabled_count || 0)
         unboundCount = Number(r.unbound_count || 0)
       } else {
         const r = await api<
@@ -338,6 +341,7 @@ export function VpnAccountsTab({
             deleted_accounts?: number
             deleted_proxies?: number
             migrated_count?: number
+            disabled_count?: number
             unbound_count?: number
             skipped_busy?: string[]
           }
@@ -354,47 +358,59 @@ export function VpnAccountsTab({
         deletedAccounts = Number(r.deleted_accounts || 0)
         deletedProxies = Number(r.deleted_proxies || 0)
         migratedCount = Number(r.migrated_count || 0)
+        disabledCount = Number(r.disabled_count || 0)
         unboundCount = Number(r.unbound_count || 0)
         skippedCount = Array.isArray(r.skipped_busy) ? r.skipped_busy.length : 0
       }
 
-      if (totalLinked > 0 || migratedCount > 0 || unboundCount > 0) {
+      if (totalLinked > 0 || migratedCount > 0 || disabledCount > 0 || unboundCount > 0) {
         await onRefreshPool()
       }
-      if (skippedCount > 0) {
-        toast.warning(tr("toast_vpn_deleted_skipped", { accounts: deletedAccounts, skip: skippedCount }))
-      } else if (migratedCount > 0 && unboundCount > 0) {
-        toast.success(
+      if (disabledCount > 0 && migratedCount > 0) {
+        toast.warning(
           tr("toast_vpn_deleted_mixed", {
             accounts: deletedAccounts,
             proxies: deletedProxies,
             migrated: migratedCount,
-            unbound: unboundCount,
+            disabled: disabledCount,
           })
         )
-      } else if (migratedCount > 0) {
-        toast.success(
-          tr("toast_vpn_deleted_migrated", {
+      } else if (disabledCount > 0) {
+        toast.warning(
+          tr("toast_vpn_deleted_disabled", {
             accounts: deletedAccounts,
             proxies: deletedProxies,
-            migrated: migratedCount,
+            disabled: disabledCount,
           })
         )
-      } else if (unboundCount > 0) {
-        toast.success(
-          tr("toast_vpn_deleted_unbound", {
-            accounts: deletedAccounts,
-            proxies: deletedProxies,
-            unbound: unboundCount,
-          })
-        )
-      } else {
-        toast.success(
-          tr("toast_vpn_deleted_summary", {
-            accounts: deletedAccounts,
-            proxies: deletedProxies,
-          })
-        )
+      } else if (skippedCount === 0) {
+        if (migratedCount > 0) {
+          toast.success(
+            tr("toast_vpn_deleted_migrated", {
+              accounts: deletedAccounts,
+              proxies: deletedProxies,
+              migrated: migratedCount,
+            })
+          )
+        } else if (unboundCount > 0) {
+          toast.success(
+            tr("toast_vpn_deleted_unbound", {
+              accounts: deletedAccounts,
+              proxies: deletedProxies,
+              unbound: unboundCount,
+            })
+          )
+        } else {
+          toast.success(
+            tr("toast_vpn_deleted_summary", {
+              accounts: deletedAccounts,
+              proxies: deletedProxies,
+            })
+          )
+        }
+      }
+      if (skippedCount > 0) {
+        toast.warning(tr("toast_vpn_deleted_skipped", { accounts: deletedAccounts, skip: skippedCount }))
       }
       setSelectedIds((prev) => {
         if (prev.size === 0) return prev

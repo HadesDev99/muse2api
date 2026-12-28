@@ -594,10 +594,32 @@ class ProxyPoolRouteTests(unittest.TestCase):
             r_del_409 = await self.client.delete(f"/admin/proxies/{wg_px['id']}")
             self.assertEqual(r_del_409.status_code, 409)
 
+            # With jp-http still available in pool, force-delete migrates acc_1 onto jp-http instead of leaking direct IP.
             r_del_force = await self.client.delete(f"/admin/proxies/{wg_px['id']}?force=true")
             self.assertEqual(r_del_force.status_code, 200)
-            self.assertEqual(r_del_force.json()["unbound_count"], 1)
+            self.assertEqual(r_del_force.json()["migrated_count"], 1)
+            self.assertEqual(r_del_force.json()["disabled_count"], 0)
+            self.assertEqual(r_del_force.json()["unbound_count"], 0)
+            self.assertEqual(app.store.accounts[0]["proxy"]["server"], px["server"])
+            self.assertTrue(app.store.accounts[0]["enabled"])
+
+            # Deleting with migrate_accounts=false (or no fallback left) unbinds AND disables the active account.
+            r_del_last = await self.client.delete(f"/admin/proxies/{px['id']}?force=true")
+            self.assertEqual(r_del_last.status_code, 200)
+            self.assertEqual(r_del_last.json()["migrated_count"], 0)
+            self.assertEqual(r_del_last.json()["disabled_count"], 1)
+            self.assertEqual(r_del_last.json()["unbound_count"], 1)
             self.assertEqual(app.store.accounts[0]["proxy"], {})
+            self.assertFalse(app.store.accounts[0]["enabled"])
+
+            # Re-add jp-http and re-enable acc_1 for remaining assertions below.
+            r_readd = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "jp-http", "server": "http://u1:p1@198.51.100.10:3128", "verify": False},
+            )
+            self.assertEqual(r_readd.status_code, 200)
+            px = r_readd.json()["proxy"]
+            app.store.update_account("acc_1", enabled=True)
 
             # Test single & test-all & auto-assign
             mock_resp = MagicMock(status_code=200, content=b'{"ip":"203.0.113.5","country":"JP","city":"Tokyo"}')

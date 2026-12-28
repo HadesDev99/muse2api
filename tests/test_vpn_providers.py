@@ -1294,14 +1294,17 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
                 self.assertEqual(body["deleted_accounts"], 2)
                 self.assertEqual(body["deleted_proxies"], 2)
                 self.assertEqual(body["migrated_count"], 2)
+                self.assertEqual(body["disabled_count"], 0)
                 self.assertEqual(body["unbound_count"], 0)
                 self.assertEqual(body["skipped_busy"], ["Busy 3"])
                 self.assertEqual(sync_mock.call_count, 1)
                 self.assertEqual(app.store.get_account(m1["id"])["proxy"]["server"], clean_px["server"])
+                self.assertTrue(app.store.get_account(m1["id"])["enabled"])
                 self.assertEqual(app.store.get_account(m2["id"])["proxy"]["server"], clean_px["server"])
+                self.assertTrue(app.store.get_account(m2["id"])["enabled"])
                 self.assertEqual(app.store.get_account(m3["id"])["proxy"]["server"], p3["server"])
 
-                # Release busy on m3, remove clean_px so no fallback exists -> single delete unbinds m3 cleanly.
+                # Release busy on m3, remove clean_px so no fallback exists -> single delete unbinds AND disables m3 to prevent direct IP leak.
                 app.ACCOUNT_POOL.busy_accounts.discard(m3["id"])
                 app.proxy_pool.delete_entry(clean_px["id"], sync_wiremux=False)
                 with patch.object(app.proxy_pool, "sync_wireguard_tunnels") as sync_mock2:
@@ -1310,10 +1313,31 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
                 b2 = r2.json()
                 self.assertEqual(b2["deleted_proxies"], 1)
                 self.assertEqual(b2["migrated_count"], 0)
+                self.assertEqual(b2["disabled_count"], 1)
                 self.assertEqual(b2["unbound_count"], 1)
                 self.assertEqual(sync_mock2.call_count, 1)
-                self.assertEqual(app.store.get_account(m3["id"]).get("proxy"), {})
+                m3_after = app.store.get_account(m3["id"])
+                self.assertEqual(m3_after.get("proxy"), {})
+                self.assertFalse(m3_after.get("enabled"))
+                self.assertIn("no healthy fallback proxy", m3_after.get("note", ""))
                 self.assertEqual(b2["vpn_accounts"], [])
+
+                # Batch-deleting all remaining pool proxies never migrates onto a doomed peer and disables active accounts.
+                hp1 = app.proxy_pool.add_http_or_socks("http://198.51.100.81:8080", name="hp-1")
+                hp2 = app.proxy_pool.add_http_or_socks("http://198.51.100.82:8080", name="hp-2")
+                app.store.update_account(m1["id"], enabled=True, proxy={"server": hp1["server"]})
+                r_bdel = await client.post(
+                    "/admin/proxies/batch",
+                    json_data={"action": "delete", "ids": [hp1["id"], hp2["id"]], "force": True},
+                )
+                self.assertEqual(r_bdel.status_code, 200)
+                bd = r_bdel.json()
+                self.assertEqual(bd["deleted_count"], 2)
+                self.assertEqual(bd["migrated_count"], 0)
+                self.assertEqual(bd["disabled_count"], 1)
+                self.assertEqual(bd["unbound_count"], 1)
+                self.assertEqual(app.store.get_account(m1["id"]).get("proxy"), {})
+                self.assertFalse(app.store.get_account(m1["id"]).get("enabled"))
 
             asyncio.run(_run())
         finally:

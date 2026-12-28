@@ -9082,6 +9082,67 @@ async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(aut
     }
 
 
+def _migrate_or_disable_bound_accounts(
+    bound: list[dict],
+    *,
+    excluded_servers: set[str],
+    migrate_accounts: bool,
+    switched_note: str,
+    disabled_note: str,
+    unbound_note: str,
+) -> tuple[int, int, int]:
+    """Must be called while holding ACCOUNT_POOL.cond.
+    Migrates bound accounts onto healthy fallback proxies; if none exist, unbinds and
+    disables active accounts so they never fall back to the host's direct IP.
+    Returns (migrated_count, disabled_count, unbound_count).
+    """
+    migrated_count = 0
+    disabled_count = 0
+    unbound_count = 0
+    for a in bound:
+        aid = a["id"]
+        picked = (
+            proxy_pool.pick_proxy(
+                list(store.accounts),
+                allow_sharing=True,
+                exclude_account_id=aid,
+                exclude_servers=excluded_servers,
+            )
+            if migrate_accounts
+            else None
+        )
+        if picked:
+            store.update_account(
+                aid,
+                proxy=picked["config"],
+                synced_at=0,
+                last_keepalive=0,
+                checked_at=0,
+                proxy_status={},
+                note=switched_note,
+            )
+            migrated_count += 1
+        else:
+            was_enabled = bool(a.get("enabled", True))
+            store.update_account(
+                aid,
+                proxy={},
+                enabled=False,
+                synced_at=0,
+                last_keepalive=0,
+                checked_at=0,
+                proxy_status={},
+                ok=None,
+                note=disabled_note if was_enabled else unbound_note,
+            )
+            unbound_count += 1
+            if was_enabled:
+                disabled_count += 1
+        engine._last_http_renew.pop(aid, None)
+        invalidate_token_cache(aid)
+    return migrated_count, disabled_count, unbound_count
+
+
 def _delete_vpn_account_sync(
     vid: str,
     *,
@@ -9098,6 +9159,7 @@ def _delete_vpn_account_sync(
     acc_label = str(acc.get("label") or vid)
     linked = [e for e in proxy_pool.entries if e.get("vpn_account_id") == vid]
     migrated_count = 0
+    disabled_count = 0
     unbound_count = 0
     deleted_count = 0
     revoked_keys = 0
@@ -9117,43 +9179,14 @@ def _delete_vpn_account_sync(
             for a in bound:
                 if a["id"] in ACCOUNT_POOL.busy_accounts:
                     raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
-            for a in bound:
-                aid = a["id"]
-                picked = (
-                    proxy_pool.pick_proxy(
-                        list(store.accounts),
-                        allow_sharing=True,
-                        exclude_account_id=aid,
-                        exclude_servers=excluded,
-                    )
-                    if migrate_accounts
-                    else None
-                )
-                if picked:
-                    store.update_account(
-                        aid,
-                        proxy=picked["config"],
-                        synced_at=0,
-                        last_keepalive=0,
-                        checked_at=0,
-                        proxy_status={},
-                        note=f"Auto-switched from removed VPN account {acc_label}",
-                    )
-                    migrated_count += 1
-                else:
-                    store.update_account(
-                        aid,
-                        proxy={},
-                        synced_at=0,
-                        last_keepalive=0,
-                        checked_at=0,
-                        proxy_status={},
-                        ok=None,
-                        note="Proxy removed with VPN account",
-                    )
-                    unbound_count += 1
-                engine._last_http_renew.pop(aid, None)
-                invalidate_token_cache(aid)
+            migrated_count, disabled_count, unbound_count = _migrate_or_disable_bound_accounts(
+                bound,
+                excluded_servers=excluded,
+                migrate_accounts=migrate_accounts,
+                switched_note=f"Auto-switched from removed VPN account {acc_label}",
+                disabled_note=f"Disabled: VPN account {acc_label} removed, no healthy fallback proxy",
+                unbound_note="Proxy removed with VPN account",
+            )
         if revoke_remote:
             revoked_keys = vpn_accounts.revoke_remote_keys_best_effort(
                 acc,
@@ -9174,6 +9207,7 @@ def _delete_vpn_account_sync(
     return {
         "deleted_proxies": deleted_count,
         "migrated_count": migrated_count,
+        "disabled_count": disabled_count,
         "unbound_count": unbound_count,
         "revoked_keys": revoked_keys,
     }
@@ -9199,6 +9233,7 @@ async def batch_delete_vpn_accounts(req: VpnAccountBatchDeleteRequest, _=Depends
         deleted_accounts = 0
         deleted_proxies = 0
         migrated_count = 0
+        disabled_count = 0
         unbound_count = 0
         revoked_keys = 0
         skipped_busy: list[str] = []
@@ -9219,6 +9254,7 @@ async def batch_delete_vpn_accounts(req: VpnAccountBatchDeleteRequest, _=Depends
                 deleted_accounts += 1
                 deleted_proxies += int(res["deleted_proxies"])
                 migrated_count += int(res["migrated_count"])
+                disabled_count += int(res["disabled_count"])
                 unbound_count += int(res["unbound_count"])
                 revoked_keys += int(res["revoked_keys"])
             except HTTPException as exc:
@@ -9233,6 +9269,7 @@ async def batch_delete_vpn_accounts(req: VpnAccountBatchDeleteRequest, _=Depends
             "deleted_accounts": deleted_accounts,
             "deleted_proxies": deleted_proxies,
             "migrated_count": migrated_count,
+            "disabled_count": disabled_count,
             "unbound_count": unbound_count,
             "revoked_keys": revoked_keys,
             "skipped_busy": skipped_busy,
@@ -9468,36 +9505,41 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
             }
 
         # delete
+        batch_servers = {
+            str(e.get("server") or "")
+            for e in targets
+            if e.get("server")
+        }
         deleted_count = 0
+        migrated_count = 0
+        disabled_count = 0
         unbound_count = 0
         skipped_busy: list[str] = []
         wg_deleted = False
         for e in targets:
+            px_name = str(e.get("name") or e["id"])
             with ACCOUNT_POOL.cond:
                 bound = [
                     a for a in store.accounts
                     if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == e.get("server")
                 ]
                 if bound and not req.force:
-                    skipped_busy.append(str(e.get("name") or e["id"]))
+                    skipped_busy.append(px_name)
                     continue
                 if any(a["id"] in ACCOUNT_POOL.busy_accounts for a in bound):
-                    skipped_busy.append(str(e.get("name") or e["id"]))
+                    skipped_busy.append(px_name)
                     continue
-                for a in bound:
-                    store.update_account(
-                        a["id"],
-                        proxy={},
-                        synced_at=0,
-                        last_keepalive=0,
-                        checked_at=0,
-                        proxy_status={},
-                        ok=None,
-                        note="Proxy removed from pool",
-                    )
-                    engine._last_http_renew.pop(a["id"], None)
-                    invalidate_token_cache(a["id"])
-                unbound_count += len(bound)
+                mig, dis, unb = _migrate_or_disable_bound_accounts(
+                    bound,
+                    excluded_servers=batch_servers,
+                    migrate_accounts=True,
+                    switched_note=f"Auto-switched from removed proxy {px_name}",
+                    disabled_note=f"Disabled: proxy {px_name} removed, no healthy fallback proxy",
+                    unbound_note="Proxy removed from pool",
+                )
+                migrated_count += mig
+                disabled_count += dis
+                unbound_count += unb
             if e.get("kind") == "wireguard":
                 wg_deleted = True
             proxy_pool.delete_entry(e["id"], sync_wiremux=False)
@@ -9509,6 +9551,8 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
             "ok": True,
             "action": "delete",
             "deleted_count": deleted_count,
+            "migrated_count": migrated_count,
+            "disabled_count": disabled_count,
             "unbound_count": unbound_count,
             "skipped_busy": skipped_busy,
             **_proxies_payload(),
@@ -9579,37 +9623,40 @@ async def patch_pool_proxy(pid: str, req: ProxyPoolPatchRequest, _=Depends(auth)
 
 
 @app.delete("/admin/proxies/{pid}")
-async def delete_pool_proxy(pid: str, force: bool = False, _=Depends(auth)):
+async def delete_pool_proxy(pid: str, force: bool = False, migrate_accounts: bool = True, _=Depends(auth)):
     def _run():
         entry = proxy_pool.get_entry(pid)
         if not entry:
             raise HTTPException(404, "Proxy not found")
+        px_name = str(entry.get("name") or pid)
+        srv = str(entry.get("server") or "")
         with ACCOUNT_POOL.cond:
             bound = [
                 a for a in store.accounts
-                if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == entry.get("server")
+                if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") == srv
             ]
             if bound and not force:
                 raise HTTPException(409, f"{len(bound)} accounts are still bound to this proxy, unbind first or confirm force delete")
             for a in bound:
                 if a["id"] in ACCOUNT_POOL.busy_accounts:
                     raise HTTPException(409, f"Account {a.get('label') or a['id']} is busy, cannot unbind proxy")
-            for a in bound:
-                store.update_account(
-                    a["id"],
-                    proxy={},
-                    synced_at=0,
-                    last_keepalive=0,
-                    checked_at=0,
-                    proxy_status={},
-                    ok=None,
-                    note="Proxy removed from pool",
-                )
-                engine._last_http_renew.pop(a["id"], None)
-                invalidate_token_cache(a["id"])
+            migrated_count, disabled_count, unbound_count = _migrate_or_disable_bound_accounts(
+                bound,
+                excluded_servers={srv} if srv else set(),
+                migrate_accounts=migrate_accounts,
+                switched_note=f"Auto-switched from removed proxy {px_name}",
+                disabled_note=f"Disabled: proxy {px_name} removed, no healthy fallback proxy",
+                unbound_note="Proxy removed from pool",
+            )
         proxy_pool.delete_entry(pid)
-        _clear_proxy_region_strikes(entry.get("server"))
-        return {"ok": True, "unbound_count": len(bound), **_proxies_payload()}
+        _clear_proxy_region_strikes(srv)
+        return {
+            "ok": True,
+            "migrated_count": migrated_count,
+            "disabled_count": disabled_count,
+            "unbound_count": unbound_count,
+            **_proxies_payload(),
+        }
 
     return await asyncio.to_thread(_run)
 

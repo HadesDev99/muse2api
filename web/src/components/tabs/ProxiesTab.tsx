@@ -329,6 +329,8 @@ export function ProxiesTab({
       const r = await api<
         ProxyPoolResponse & {
           deleted_count?: number
+          migrated_count?: number
+          disabled_count?: number
           unbound_count?: number
           updated_count?: number
           skipped_busy?: string[]
@@ -340,6 +342,8 @@ export function ProxiesTab({
       onApplied(r)
       setSelectedIds(new Set())
       if (
+        (r.migrated_count || 0) > 0 ||
+        (r.disabled_count || 0) > 0 ||
         (r.unbound_count || 0) > 0 ||
         (r.migrated_accounts?.length || 0) > 0 ||
         (r.disabled_accounts?.length || 0) > 0 ||
@@ -348,16 +352,28 @@ export function ProxiesTab({
         await onRefreshPool()
       }
       if (action === "delete") {
+        const deleted = r.deleted_count || 0
+        const migrated = r.migrated_count || 0
+        const disabled = r.disabled_count || 0
         const skip = r.skipped_busy?.length || 0
+        if (disabled > 0 && migrated > 0) {
+          toast.warning(tr("toast_proxies_deleted_mixed", { deleted, migrated, disabled }))
+        } else if (disabled > 0) {
+          toast.warning(tr("toast_proxies_deleted_disabled", { deleted, disabled }))
+        } else if (skip === 0) {
+          if (migrated > 0) {
+            toast.success(tr("toast_proxies_deleted_migrated", { deleted, migrated }))
+          } else {
+            toast.success(
+              tr("toast_bulk_proxies_deleted", {
+                deleted,
+                unbound: r.unbound_count || 0,
+              })
+            )
+          }
+        }
         if (skip > 0) {
-          toast.warning(tr("toast_bulk_proxies_deleted_skip", { deleted: r.deleted_count || 0, skip }))
-        } else {
-          toast.success(
-            tr("toast_bulk_proxies_deleted", {
-              deleted: r.deleted_count || 0,
-              unbound: r.unbound_count || 0,
-            })
-          )
+          toast.warning(tr("toast_bulk_proxies_deleted_skip", { deleted, skip }))
         }
       } else if (action === "test") {
         const autoBad = r.auto_disabled_count || 0
@@ -967,13 +983,31 @@ export function ProxiesTab({
                               cancelLabel: tr("btn_cancel"),
                               destructive: true,
                               onConfirm: async () => {
-                                const r = await api<ProxyPoolResponse>(
+                                const r = await api<
+                                  ProxyPoolResponse & {
+                                    migrated_count?: number
+                                    disabled_count?: number
+                                    unbound_count?: number
+                                  }
+                                >(
                                   `/admin/proxies/${encodeURIComponent(p.id)}?force=true`,
                                   { method: "DELETE" }
                                 )
                                 onApplied(r)
-                                if (bound.length > 0) await onRefreshPool()
-                                toast.success(tr("toast_deleted"))
+                                const migrated = Number(r.migrated_count || 0)
+                                const disabled = Number(r.disabled_count || 0)
+                                if (bound.length > 0 || migrated > 0 || disabled > 0 || (r.unbound_count || 0) > 0) {
+                                  await onRefreshPool()
+                                }
+                                if (disabled > 0 && migrated > 0) {
+                                  toast.warning(tr("toast_proxies_deleted_mixed", { deleted: 1, migrated, disabled }))
+                                } else if (disabled > 0) {
+                                  toast.warning(tr("toast_proxies_deleted_disabled", { deleted: 1, disabled }))
+                                } else if (migrated > 0) {
+                                  toast.success(tr("toast_proxies_deleted_migrated", { deleted: 1, migrated }))
+                                } else {
+                                  toast.success(tr("toast_deleted"))
+                                }
                               },
                             })
                           }
