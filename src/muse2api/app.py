@@ -3709,6 +3709,31 @@ def _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image, 
     raise _hedge_error(errors)
 
 
+def _attempt_timeout(
+    remaining: float,
+    kind: str,
+    attempt: int,
+    attempt_limit: int,
+    account_id: str | None,
+    cur_acc_id: str,
+    tried_ids: set[str] | None = None,
+) -> float:
+    """Cap non-final attempts so a stuck Muse turn cancels early and retries on another account."""
+    if account_id or attempt + 1 >= attempt_limit:
+        return remaining
+    exclude = (tried_ids | {cur_acc_id}) if tried_ids else {cur_acc_id}
+    has_alt = (
+        store.has_non_cooling_video_account(exclude_ids=exclude)
+        if kind == "video"
+        else store.has_live_account(exclude_ids=exclude)
+    )
+    if not has_alt:
+        return remaining
+    if kind == "video":
+        return min(remaining * 0.5, 300.0) if remaining >= 350.0 else remaining
+    return min(remaining * 0.5, 120.0) if remaining >= 140.0 else remaining
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
@@ -3887,6 +3912,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 elif proxy_hit:
                     log.info("[Proxy Failover] Account %s (%s) failed, switched to account %s (%s)",
                              old_id, old_srv or "direct", cur_acc["id"], _proxy_server_of(cur_acc) or "direct")
+                elif _is_timeout_error(last_exc):
+                    log.info("[Timeout Failover] Account %s timed out, switched to account %s", old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
@@ -3898,6 +3925,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
+                attempt_budget = _attempt_timeout(
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                )
                 refs = list(reference_images or [])
                 engine_kwargs = {}
                 if len(refs) == 1 and not reference_image:
@@ -3907,7 +3937,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
-                                      timeout=remaining, expires=cur_acc.get("cookies_exp"),
+                                      timeout=attempt_budget, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
@@ -4245,6 +4275,8 @@ async def _arun_generation_locked(
                         "[Proxy Failover] Account %s (%s) failed, switched to account %s (%s)",
                         old_id, old_srv or "direct", cur_acc["id"], _proxy_server_of(cur_acc) or "direct",
                     )
+                elif _is_timeout_error(last_exc):
+                    log.info("[Timeout Failover] Account %s timed out, switched to account %s", old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             acc_proxy = copy.deepcopy(cur_acc.get("proxy")) or None
             try:
@@ -4254,18 +4286,22 @@ async def _arun_generation_locked(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
+                attempt_budget = _attempt_timeout(
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                )
+                attempt_deadline = time.monotonic() + attempt_budget
                 refs = list(reference_images or ([] if not reference_image else [reference_image]))
                 try:
                     res = await engine.agenerate(
                         cur_acc["cookies"], prompt, expect=kind,
-                        timeout=remaining, expires=cur_acc.get("cookies_exp"),
+                        timeout=attempt_budget, expires=cur_acc.get("cookies_exp"),
                         account_id=cur_acc["id"], on_progress=on_progress,
                         reference_images=refs, proxy=acc_proxy,
                     )
                 except (NoiseFallbackError, MuseSessionUnavailable) as fb_exc:
                     if isinstance(fb_exc, MuseSessionUnavailable) and fb_exc.cookies:
                         _persist_session_cookies(cur_acc["id"], fb_exc.cookies, fb_exc.cookies_exp)
-                    rem_fb = deadline - time.monotonic()
+                    rem_fb = min(attempt_deadline, deadline) - time.monotonic()
                     if getattr(CFG, "transport", "auto") == "noise" or rem_fb <= 15.0:
                         raise MuseGenerationError(str(fb_exc)) from None
                     # Rare browser fallback runs on worker thread so event loop never blocks.
@@ -4317,6 +4353,14 @@ def _is_region_error(exc: Exception | None) -> bool:
 
 def _is_policy_error(exc: Exception | None) -> bool:
     return isinstance(exc, MuseModelRefusalError) and "content policy" in str(exc).lower()
+
+
+def _is_timeout_error(exc: Exception | None) -> bool:
+    if not isinstance(exc, MuseGenerationError):
+        return False
+    txt = str(exc)
+    low = txt.lower()
+    return "timed out" in low or "no output media" in low or "等待生成超时" in txt
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:

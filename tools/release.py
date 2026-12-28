@@ -77,6 +77,7 @@ RELEASE_PYTHON_TESTS = (
     "test_onetap_renewal.py",
     "test_keepalive_scheduling.py",
     "test_video_rolling_cooldown.py",
+    "test_timeout_failover.py",
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",

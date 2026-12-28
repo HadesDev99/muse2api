@@ -2120,6 +2120,8 @@ class NoiseClient:
                         timeout=min(20.0, max(5.0, rem)),
                     )
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
+                    if time.monotonic() >= deadline and isinstance(exc, (TimeoutError, websocket.WebSocketTimeoutException)):
+                        break
                     reconnects += 1
                     if reconnects > 3 or time.monotonic() >= deadline:
                         raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
@@ -2220,6 +2222,17 @@ class NoiseClient:
                     if txt_stable >= 6 and elapsed > 8.0 and self._is_daemon_turn_idle():
                         _raise_classified_failure(self.engine, cur_txt, events, expect)
 
+            if sub_sid is not None:
+                try:
+                    self._send_reset(sub_sid)
+                except Exception:
+                    pass
+                sub_sid = None
+            # Actively abort the timed-out Muse turn so the VM stops retrying in the background.
+            try:
+                self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
+            except Exception:
+                pass
             raise MuseGenerationError("Generation timed out with no output media")
         finally:
             if sub_sid is not None:
@@ -2636,6 +2649,8 @@ class NoiseClient:
                         timeout=min(15.0, max(5.0, rem)),
                     )
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
+                    if time.monotonic() >= deadline and isinstance(exc, (TimeoutError, websocket.WebSocketTimeoutException)):
+                        break
                     reconnects += 1
                     if reconnects > 2 or time.monotonic() >= deadline:
                         raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None

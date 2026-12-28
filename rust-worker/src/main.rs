@@ -156,6 +156,10 @@ fn default_timeout() -> f64 {
     240.0
 }
 
+fn is_request_timeout_err(msg: &str) -> bool {
+    msg == "timeout" || msg.starts_with("timeout waiting for ")
+}
+
 fn is_transient_proxy_connect_err(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     if low.contains("407") || low.contains("auth") {
@@ -965,6 +969,9 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     const RECONNECT_DELAYS_MS: [u64; 5] = [2000, 4000, 6000, 8000, 10000];
                     let attempt_idx = reconnects as usize;
                     reconnects += 1;
+                    if Instant::now() >= deadline && is_request_timeout_err(&e) {
+                        break;
+                    }
                     if attempt_idx >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
                         result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
                         break;
@@ -973,6 +980,9 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     let rem_wait = deadline.saturating_duration_since(Instant::now());
                     tokio::time::sleep(rem_wait.min(Duration::from_millis(wait_ms))).await;
                     if Instant::now() >= deadline {
+                        if is_request_timeout_err(&e) {
+                            break;
+                        }
                         result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
                         break;
                     }
@@ -1128,7 +1138,36 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         conn.send_reset(s).await;
         can_reuse = false;
     }
-    cleanup_uploads(&mut conn, &uploaded_paths).await;
+    let mut conn_alive = true;
+    if result.is_none() {
+        // Actively abort the timed-out Muse turn so the VM stops retrying in the background.
+        let cancel_body = json!({"session_id": session_id}).to_string();
+        match conn
+            .request("POST", "/chat/cancel", cancel_body.as_bytes(), Duration::from_secs(5))
+            .await
+        {
+            Ok((code, _, _)) => {
+                eprintln!(
+                    "[rust-worker] timeout cancel account={} session={} http={}",
+                    req.account_id,
+                    &session_id[..session_id.len().min(8)],
+                    code
+                );
+            }
+            Err(ce) => {
+                conn_alive = false;
+                eprintln!(
+                    "[rust-worker] timeout cancel failed account={} session={} err={}",
+                    req.account_id,
+                    &session_id[..session_id.len().min(8)],
+                    ce
+                );
+            }
+        }
+    }
+    if conn_alive {
+        cleanup_uploads(&mut conn, &uploaded_paths).await;
+    }
     if can_reuse {
         st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
     } else {
@@ -1787,6 +1826,14 @@ mod tests {
         assert!(is_transient_proxy_connect_err("proxy_err: HTTP proxy closed connection"));
         assert!(!is_transient_proxy_connect_err("proxy_err: HTTP CONNECT rejected (HTTP/1.1 407 Proxy Authentication Required)"));
         assert!(!is_transient_proxy_connect_err("proxy_err: invalid proxy url: bad"));
+    }
+
+    #[test]
+    fn test_request_timeout_err_classification() {
+        assert!(is_request_timeout_err("timeout"));
+        assert!(is_request_timeout_err("timeout waiting for GET /chat/history?limit=25&session_id=abc"));
+        assert!(!is_request_timeout_err("ws_closed: Noise WebSocket closed"));
+        assert!(!is_request_timeout_err("ws send timed out"));
     }
 
     #[tokio::test]
