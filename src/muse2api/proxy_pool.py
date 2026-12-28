@@ -31,6 +31,9 @@ from muse2api.proxy import (
 
 MIN_ACCOUNTS_PER_PROXY = 1
 MAX_ACCOUNTS_PER_PROXY_LIMIT = 1000
+DEFAULT_SWEEP_INTERVAL_MINUTES = 5
+MIN_SWEEP_INTERVAL_MINUTES = 1
+MAX_SWEEP_INTERVAL_MINUTES = 1440
 
 log = logging.getLogger("muse2api.proxy_pool")
 
@@ -181,7 +184,7 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
         raise ProxyPoolError("WireGuard [Peer] is missing Endpoint")
 
     priv_bytes = _validate_wg_key(priv_raw, "PrivateKey")
-    _validate_wg_key(pub_raw, "PublicKey")
+    pub_bytes = _validate_wg_key(pub_raw, "PublicKey")
     psk_raw = peer.get("presharedkey", "").strip()
     if psk_raw:
         _validate_wg_key(psk_raw, "PresharedKey")
@@ -191,7 +194,8 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
     raw_ka = peer.get("persistentkeepalive", "").strip()
     if raw_ka:
         try:
-            keepalive = max(1, min(300, int(raw_ka)))
+            parsed_ka = int(raw_ka)
+            keepalive = 0 if parsed_ka <= 0 else max(10, min(300, parsed_ka))
         except ValueError:
             keepalive = 25
 
@@ -230,7 +234,22 @@ def parse_and_normalize_wg_conf(raw_text: str, name: str = "") -> dict:
             host = endpoint.rsplit(":", 1)[0].strip("[]")
             auto_name = f"wg-{host}"[:40]
 
-    key_fingerprint = hashlib.sha256(priv_bytes).hexdigest()[:16]
+    # Match wiremux/src/config.rs: hash PrivateKey + Peer PublicKey + Endpoint host
+    # so providers sharing one key pair across endpoints (Surfshark) get distinct slots.
+    if endpoint.startswith("[") and "]:" in endpoint:
+        endpoint_host = endpoint[1:].split("]:", 1)[0]
+    elif ":" in endpoint:
+        endpoint_host = endpoint.rsplit(":", 1)[0]
+    else:
+        endpoint_host = endpoint
+    fp_input = (
+        priv_bytes
+        + b"\0"
+        + pub_bytes
+        + b"\0"
+        + endpoint_host.strip().lower().encode("utf-8")
+    )
+    key_fingerprint = hashlib.sha256(fp_input).hexdigest()[:16]
     return {
         "name": auto_name,
         "endpoint": endpoint,
@@ -271,25 +290,45 @@ def _write_json(path: str, obj) -> None:
 class ProxyPoolManager:
     """Thread-safe manager for built-in WireGuard tunnels and HTTP/SOCKS5 proxies."""
 
+    _WG_HANDSHAKE_WAIT_SEC = 2.0
+    _RECOVERY_BACKOFF_MULTIPLIERS = (1, 2, 6, 12, 48)
+
     def __init__(self, cfg):
         self.cfg = cfg
         self._lock = threading.RLock()
         self.entries: list[dict] = _read_json(cfg.proxies_file, [])
         self._settings_file = os.path.join(cfg.data_dir, "proxy-settings.json")
-        self._max_accounts_per_proxy: int = self._load_max_accounts_per_proxy()
+        self._max_accounts_per_proxy: int
+        self._sweep_interval_minutes: int
+        self._max_accounts_per_proxy, self._sweep_interval_minutes = self._load_settings()
         self._wiremux_proc: subprocess.Popen | None = None
         self._wiremux_log_fh: object | None = None
         self._active_wg_ids: set[str] = set()
+        self._probing_wg_ids: set[str] = set()
         suffix = hashlib.md5(cfg.data_dir.encode("utf-8")).hexdigest()[:8]
         self._runtime_dir = os.path.join(tempfile.gettempdir(), f"muse2api-wg-{suffix}")
 
-    def _load_max_accounts_per_proxy(self) -> int:
+    def _load_settings(self) -> tuple[int, int]:
+        max_acc = MAX_ACCOUNTS_PER_PROXY
+        sweep_min = DEFAULT_SWEEP_INTERVAL_MINUTES
         raw = _read_json(self._settings_file, {})
         if isinstance(raw, dict):
             val = raw.get("max_accounts_per_proxy")
             if isinstance(val, int) and not isinstance(val, bool) and MIN_ACCOUNTS_PER_PROXY <= val <= MAX_ACCOUNTS_PER_PROXY_LIMIT:
-                return val
-        return MAX_ACCOUNTS_PER_PROXY
+                max_acc = val
+            sw = raw.get("sweep_interval_minutes")
+            if isinstance(sw, int) and not isinstance(sw, bool) and MIN_SWEEP_INTERVAL_MINUTES <= sw <= MAX_SWEEP_INTERVAL_MINUTES:
+                sweep_min = sw
+        return max_acc, sweep_min
+
+    def _save_settings(self) -> None:
+        _write_json(
+            self._settings_file,
+            {
+                "max_accounts_per_proxy": self._max_accounts_per_proxy,
+                "sweep_interval_minutes": self._sweep_interval_minutes,
+            },
+        )
 
     @property
     def max_accounts_per_proxy(self) -> int:
@@ -311,8 +350,39 @@ class ProxyPoolManager:
             )
         with self._lock:
             self._max_accounts_per_proxy = n
-            _write_json(self._settings_file, {"max_accounts_per_proxy": n})
+            self._save_settings()
             return n
+
+    @property
+    def sweep_interval_minutes(self) -> int:
+        with self._lock:
+            return self._sweep_interval_minutes
+
+    def set_sweep_interval_minutes(self, value: int) -> int:
+        if isinstance(value, bool):
+            raise ProxyPoolError(
+                f"sweep_interval_minutes must be between {MIN_SWEEP_INTERVAL_MINUTES} and {MAX_SWEEP_INTERVAL_MINUTES}"
+            )
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise ProxyPoolError("sweep_interval_minutes must be an integer") from None
+        if not (MIN_SWEEP_INTERVAL_MINUTES <= n <= MAX_SWEEP_INTERVAL_MINUTES):
+            raise ProxyPoolError(
+                f"sweep_interval_minutes must be between {MIN_SWEEP_INTERVAL_MINUTES} and {MAX_SWEEP_INTERVAL_MINUTES}"
+            )
+        with self._lock:
+            self._sweep_interval_minutes = n
+            self._save_settings()
+            return n
+
+    def _recovery_backoff_sec(self, attempts: int) -> int:
+        interval = max(60, self.sweep_interval_minutes * 60)
+        idx = min(max(0, attempts), len(self._RECOVERY_BACKOFF_MULTIPLIERS) - 1)
+        if idx == 0:
+            return max(30, int(interval * 0.8))
+        cap = min(86400, max(14400, interval * 12))
+        return min(cap, interval * self._RECOVERY_BACKOFF_MULTIPLIERS[idx])
 
     def _resolve_wiremux_bin(self) -> str:
         default_bin = "wiremux.exe" if os.name == "nt" else "/usr/local/bin/wiremux"
@@ -348,7 +418,7 @@ class ProxyPoolManager:
 
     def _allocate_port(self) -> int:
         start = int(getattr(self.cfg, "wg_port_start", 18801))
-        end = int(getattr(self.cfg, "wg_port_end", 18820))
+        end = int(getattr(self.cfg, "wg_port_end", 18900))
         used = {int(e["local_port"]) for e in self.entries if e.get("local_port")}
         for port in range(start, end + 1):
             if port not in used:
@@ -469,7 +539,7 @@ class ProxyPoolManager:
             enabled_entries = [
                 e for e in self.entries
                 if e.get("kind") == "wireguard"
-                and e.get("enabled", True)
+                and (e.get("enabled", True) or e["id"] in self._probing_wg_ids)
                 and e.get("local_port")
                 and os.path.isfile(self._wg_file(e["id"]))
             ]
@@ -612,7 +682,27 @@ class ProxyPoolManager:
                 return e
         return None
 
-    def add_wireguard(self, raw_config: str, name: str = "") -> dict:
+    def sync_wireguard_tunnels(
+        self,
+        wait_ports: list[int] | None = None,
+        *,
+        start_if_stopped: bool = True,
+    ) -> None:
+        """Write updated WireGuard configs and sync wiremux once for batch imports."""
+        self._sync_wiremux(wait_ports=wait_ports, start_if_stopped=start_if_stopped)
+
+    def add_wireguard(
+        self,
+        raw_config: str,
+        name: str = "",
+        *,
+        vpn_account_id: str = "",
+        vpn_provider: str = "",
+        vpn_key_id: str = "",
+        vpn_key_name: str = "",
+        enabled: bool = True,
+        sync_wiremux: bool = True,
+    ) -> dict:
         parsed = parse_and_normalize_wg_conf(raw_config, name=name)
         os.makedirs(self.cfg.wireguard_dir, exist_ok=True)
         try:
@@ -624,7 +714,7 @@ class ProxyPoolManager:
             for existing in self.entries:
                 if existing.get("key_fingerprint") == parsed["key_fingerprint"]:
                     raise ProxyPoolError(
-                        f"Duplicate WireGuard PrivateKey (already used by {existing.get('name')})"
+                        f"Duplicate WireGuard config (same key and endpoint already used by {existing.get('name')})"
                     )
             port = self._allocate_port()
             pid = "wg_" + uuid.uuid4().hex[:10]
@@ -645,18 +735,27 @@ class ProxyPoolManager:
                 "key_fingerprint": parsed["key_fingerprint"],
                 "username": "",
                 "password": "",
-                "enabled": True,
+                "enabled": bool(enabled),
                 "created_at": int(time.time()),
                 "status": {},
             }
+            if vpn_account_id:
+                entry["vpn_account_id"] = str(vpn_account_id)
+            if vpn_provider:
+                entry["vpn_provider"] = str(vpn_provider)
+            if vpn_key_id:
+                entry["vpn_key_id"] = str(vpn_key_id)
+            if vpn_key_name:
+                entry["vpn_key_name"] = str(vpn_key_name)
             self.entries.append(entry)
             self._save()
 
-        try:
-            self.start_entry(pid)
-        except Exception:
-            self.delete_entry(pid)
-            raise
+        if enabled and sync_wiremux:
+            try:
+                self.start_entry(pid)
+            except Exception:
+                self.delete_entry(pid)
+                raise
         return entry
 
     def add_http_or_socks(self, server: str, name: str = "",
@@ -719,8 +818,14 @@ class ProxyPoolManager:
                 errors.append(f"Line {idx}: {exc}")
         return {"added": added, "skipped": skipped, "errors": errors}
 
-    def update_entry(self, pid: str, name: str | None = None,
-                     enabled: bool | None = None) -> dict | None:
+    def update_entry(
+        self,
+        pid: str,
+        name: str | None = None,
+        enabled: bool | None = None,
+        *,
+        sync_wiremux: bool = True,
+    ) -> dict | None:
         with self._lock:
             entry = self.get_entry(pid)
             if not entry:
@@ -735,14 +840,14 @@ class ProxyPoolManager:
                 entry["enabled"] = bool(enabled)
             self._save()
 
-        if entry.get("kind") == "wireguard" and enabled is not None and bool(enabled) != bool(prev_enabled):
+        if sync_wiremux and entry.get("kind") == "wireguard" and enabled is not None and bool(enabled) != bool(prev_enabled):
             if enabled:
                 self.start_entry(pid)
             else:
                 self._sync_wiremux(start_if_stopped=False)
         return entry
 
-    def delete_entry(self, pid: str) -> dict | None:
+    def delete_entry(self, pid: str, *, sync_wiremux: bool = True) -> dict | None:
         with self._lock:
             entry = self.get_entry(pid)
             if not entry:
@@ -750,7 +855,7 @@ class ProxyPoolManager:
             self.entries = [e for e in self.entries if e.get("id") != pid]
             self._save()
 
-        if entry.get("kind") == "wireguard":
+        if sync_wiremux and entry.get("kind") == "wireguard":
             self._sync_wiremux(start_if_stopped=False)
         for path in (
             self._wg_file(pid),
@@ -796,6 +901,9 @@ class ProxyPoolManager:
             "created_at": entry.get("created_at"),
             "status": dict(entry.get("status") or {}),
             "assigned_accounts": bound,
+            "vpn_account_id": entry.get("vpn_account_id") or "",
+            "vpn_provider": entry.get("vpn_provider") or "",
+            "vpn_key_name": entry.get("vpn_key_name") or "",
         }
 
     def list_public(self, accounts: list[dict] | None = None) -> list[dict]:
@@ -1031,6 +1139,18 @@ class ProxyPoolManager:
             return True
         return status.get("quality_code") == "muse_blocked" and err == "muse.ai unreachable through proxy"
 
+    @classmethod
+    def _is_recoverable_auto_disabled(cls, entry: dict) -> bool:
+        """True only for proxies auto-disabled by transient network errors, never manual or geo/auth blocks."""
+        if entry.get("enabled", True):
+            return False
+        st = entry.get("status") or {}
+        if st.get("auto_disabled") is not True:
+            return False
+        if st.get("quality_code") not in ("unreachable", "muse_blocked"):
+            return False
+        return cls._is_transient_probe_failure(st)
+
     def test_entry(
         self,
         pid: str,
@@ -1056,7 +1176,7 @@ class ProxyPoolManager:
                     log.warning("WireGuard tunnel %s probe failed (%s), restarting and retrying", entry.get("name"), status.get("error"))
                     try:
                         self.restart_entry(pid)
-                        time.sleep(0.4)
+                        time.sleep(self._WG_HANDSHAKE_WAIT_SEC)
                         status = self._probe_proxy(proxy_cfg, access_probe_cookies=access_probe_cookies)
                     except Exception as exc:  # noqa: BLE001
                         log.warning("WireGuard tunnel %s auto-restart failed: %s", entry.get("name"), exc)
@@ -1143,6 +1263,110 @@ class ProxyPoolManager:
             auto_disable_bad=auto_disable_bad,
             access_probe_cookies=access_probe_cookies,
         )
+
+    def recover_auto_disabled(
+        self,
+        *,
+        access_probe_cookies: dict | None = None,
+    ) -> list[dict]:
+        """Re-probe proxies auto-disabled by transient errors with exponential backoff and re-enable healthy ones."""
+        now = time.time()
+        candidates: list[tuple[str, str, dict, int]] = []
+        wg_ids: set[str] = set()
+        wg_ports: list[int] = []
+        with self._lock:
+            for e in self.entries:
+                if not self._is_recoverable_auto_disabled(e):
+                    continue
+                st = e.get("status") or {}
+                attempts = int(st.get("recovery_attempts") or 0)
+                backoff = self._recovery_backoff_sec(attempts)
+                checked_at = float(st.get("checked_at") or 0)
+                if checked_at and (now - checked_at) < backoff:
+                    continue
+                pid = e["id"]
+                kind = e.get("kind") or "http"
+                if kind == "wireguard":
+                    if not e.get("local_port") or not os.path.isfile(self._wg_file(pid)):
+                        continue
+                    wg_ids.add(pid)
+                    wg_ports.append(int(e["local_port"]))
+                cfg = self.resolve_proxy_config(pid)
+                if cfg:
+                    candidates.append((pid, kind, cfg, attempts))
+            if not candidates:
+                return []
+            if wg_ids:
+                self._probing_wg_ids.update(wg_ids)
+
+        wg_ready = False
+        recovered: list[dict] = []
+        try:
+            if wg_ids:
+                try:
+                    self._sync_wiremux(wait_ports=wg_ports, start_if_stopped=True)
+                    time.sleep(self._WG_HANDSHAKE_WAIT_SEC)
+                    wg_ready = True
+                except ProxyPoolError as exc:
+                    log.warning("[Proxy Pool] Could not start WireGuard tunnels for recovery probe: %s", exc)
+
+            active_candidates = [
+                item for item in candidates
+                if item[1] != "wireguard" or wg_ready
+            ]
+            if not active_candidates:
+                return []
+
+            def _probe_one(item: tuple[str, str, dict, int]) -> tuple[str, int, dict]:
+                pid, _, cfg, attempts = item
+                return pid, attempts, self._probe_proxy(cfg, access_probe_cookies=access_probe_cookies)
+
+            if len(active_candidates) == 1:
+                probe_results = [_probe_one(active_candidates[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=min(10, len(active_candidates))) as ex:
+                    probe_results = list(ex.map(_probe_one, active_candidates))
+
+            with self._lock:
+                changed = False
+                for pid, prev_attempts, status in probe_results:
+                    target = self.get_entry(pid)
+                    if not target or not self._is_recoverable_auto_disabled(target):
+                        continue
+                    changed = True
+                    if status.get("ok") is True:
+                        target["enabled"] = True
+                        target["status"] = status
+                        recovered.append(target)
+                        log.info(
+                            "Proxy %s (%s) auto-recovered (exit=%s %s, %sms)",
+                            target.get("name"),
+                            target.get("server"),
+                            status.get("exit_ip") or "?",
+                            status.get("country") or "?",
+                            status.get("latency_ms"),
+                        )
+                    else:
+                        status["auto_disabled"] = True
+                        if (
+                            status.get("quality_code") in ("unreachable", "muse_blocked")
+                            and self._is_transient_probe_failure(status)
+                        ):
+                            status["recovery_attempts"] = prev_attempts + 1
+                        target["status"] = status
+                if changed:
+                    self._save()
+            return recovered
+        finally:
+            if wg_ids:
+                with self._lock:
+                    self._probing_wg_ids.difference_update(wg_ids)
+                recovered_wg_ids = {e["id"] for e in recovered if e.get("kind") == "wireguard"}
+                if not wg_ready or recovered_wg_ids != wg_ids:
+                    try:
+                        self._sync_wiremux(start_if_stopped=False)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("[Proxy Pool] WireGuard recovery cleanup sync failed: %s", exc)
 
     def pick_proxy(self, accounts: list[dict], *, allow_sharing: bool = False,
                    max_per_proxy: int | None = None,

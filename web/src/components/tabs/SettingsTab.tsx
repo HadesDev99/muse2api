@@ -37,6 +37,7 @@ interface SettingsTabProps {
   baseUrl: string
   realApiKey: string
   passwordConfigured: boolean
+  noAuth: boolean
   queueSettings: GenerationQueueSettings | null
   runtimeSettings: RuntimeSettings | null
   statusConfig: StatusConfig | null
@@ -47,6 +48,7 @@ interface SettingsTabProps {
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onKeyRotated: (newKey: string) => void
   onPasswordChanged: () => void
+  onNoAuthChanged: (enabled: boolean, passwordConfigured: boolean) => void
   onRuntimeSaved: (next: RuntimeSettings, nextBaseUrl?: string) => void
   onQueueSaved: () => Promise<void> | void
   onTunnelChange: (next: TunnelStatus) => void
@@ -134,6 +136,7 @@ export function SettingsTab({
   baseUrl,
   realApiKey,
   passwordConfigured,
+  noAuth,
   queueSettings,
   runtimeSettings,
   statusConfig,
@@ -144,6 +147,7 @@ export function SettingsTab({
   tr,
   onKeyRotated,
   onPasswordChanged,
+  onNoAuthChanged,
   onRuntimeSaved,
   onQueueSaved,
   onTunnelChange,
@@ -160,7 +164,7 @@ export function SettingsTab({
   const [savingRuntimeForm, setSavingRuntimeForm] = useState(false)
   const [savingPublicBase, setSavingPublicBase] = useState(false)
 
-  const eff: RuntimeSettings & { max_concurrency: number } = {
+  const eff: RuntimeSettings & { max_concurrency: number; save_media: boolean } = {
     tool_protocol: runtimeSettings?.tool_protocol ?? false,
     stream_reasoning: runtimeSettings?.stream_reasoning ?? true,
     thread_cache_enabled: runtimeSettings?.thread_cache_enabled ?? true,
@@ -176,6 +180,10 @@ export function SettingsTab({
     video_hedge: runtimeSettings?.video_hedge ?? false,
     busy_retries: runtimeSettings?.busy_retries ?? 3,
     keepalive_disabled_accounts: runtimeSettings?.keepalive_disabled_accounts ?? false,
+    keepalive_interval_min: runtimeSettings?.keepalive_interval_min ?? 15,
+    auto_relogin_batch_size: runtimeSettings?.auto_relogin_batch_size ?? 5,
+    auto_relogin_cooldown_hours: runtimeSettings?.auto_relogin_cooldown_hours ?? 6,
+    save_media: runtimeSettings?.save_media ?? true,
     media_retention_days: runtimeSettings?.media_retention_days ?? 0,
     max_tasks: runtimeSettings?.max_tasks ?? 500,
     public_base: runtimeSettings?.public_base ?? "",
@@ -190,11 +198,21 @@ export function SettingsTab({
   const [mediaRetention, setMediaRetention] = useState(String(eff.media_retention_days))
   const [maxTasksInput, setMaxTasksInput] = useState(String(eff.max_tasks))
   const [busyRetriesInput, setBusyRetriesInput] = useState(String(eff.busy_retries))
+  const [keepaliveIntervalInput, setKeepaliveIntervalInput] = useState(
+    String(eff.keepalive_interval_min ?? 15)
+  )
+  const [reloginBatchInput, setReloginBatchInput] = useState(
+    String(eff.auto_relogin_batch_size ?? 5)
+  )
+  const [reloginCooldownInput, setReloginCooldownInput] = useState(
+    String(eff.auto_relogin_cooldown_hours ?? 6)
+  )
 
   const [currentPw, setCurrentPw] = useState("")
   const [newPw, setNewPw] = useState("")
   const [confirmPw, setConfirmPw] = useState("")
   const [savingPw, setSavingPw] = useState(false)
+  const [savingNoAuth, setSavingNoAuth] = useState(false)
 
   useEffect(() => {
     setPublicBaseInput(eff.public_base)
@@ -212,6 +230,9 @@ export function SettingsTab({
     setMediaRetention(String(eff.media_retention_days))
     setMaxTasksInput(String(eff.max_tasks))
     setBusyRetriesInput(String(eff.busy_retries))
+    setKeepaliveIntervalInput(String(eff.keepalive_interval_min ?? 15))
+    setReloginBatchInput(String(eff.auto_relogin_batch_size ?? 5))
+    setReloginCooldownInput(String(eff.auto_relogin_cooldown_hours ?? 6))
   }, [
     eff.max_concurrency,
     eff.image_timeout,
@@ -220,6 +241,9 @@ export function SettingsTab({
     eff.media_retention_days,
     eff.max_tasks,
     eff.busy_retries,
+    eff.keepalive_interval_min,
+    eff.auto_relogin_batch_size,
+    eff.auto_relogin_cooldown_hours,
   ])
 
   const tunnelActiveOrError = Boolean(
@@ -317,6 +341,15 @@ export function SettingsTab({
         if (Number(busyRetriesInput) !== eff.busy_retries) {
           body.busy_retries = Number(busyRetriesInput)
         }
+        if (Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15)) {
+          body.keepalive_interval_min = Number(keepaliveIntervalInput)
+        }
+        if (Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5)) {
+          body.auto_relogin_batch_size = Number(reloginBatchInput)
+        }
+        if (Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)) {
+          body.auto_relogin_cooldown_hours = Number(reloginCooldownInput)
+        }
         if (Object.keys(body).length === 0) return
         const r = await api<{ settings?: RuntimeSettings; base_url?: string }>(
           "/admin/runtime-settings",
@@ -374,6 +407,82 @@ export function SettingsTab({
     }
   }
 
+  const applyNoAuth = async (enabled: boolean, currentPassword = "", rethrow = false) => {
+    setSavingNoAuth(true)
+    try {
+      const res = await api<{ password_configured?: boolean; no_auth?: boolean }>(
+        "/admin/auth/no-auth",
+        {
+          method: "POST",
+          body: enabled ? { enabled, current_password: currentPassword } : { enabled },
+        }
+      )
+      const nextNoAuth = typeof res.no_auth === "boolean" ? res.no_auth : enabled
+      const nextPwCfg =
+        typeof res.password_configured === "boolean" ? res.password_configured : !nextNoAuth && passwordConfigured
+      setCurrentPw("")
+      setNewPw("")
+      setConfirmPw("")
+      onNoAuthChanged(nextNoAuth, nextPwCfg)
+      toast.success(tr(nextNoAuth ? "auth_no_auth_enabled" : "auth_no_auth_disabled"))
+    } catch (err) {
+      if (rethrow) throw err
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setSavingNoAuth(false)
+    }
+  }
+
+  const handleToggleNoAuth = (checked: boolean) => {
+    if (checked) {
+      onConfirm({
+        title: tr("auth_no_auth_confirm_title"),
+        message: tr("auth_no_auth_confirm_msg"),
+        confirmLabel: tr("auth_no_auth_confirm_btn"),
+        cancelLabel: tr("btn_cancel"),
+        destructive: true,
+        secretLabel: passwordConfigured ? tr("auth_current_pin_label") : undefined,
+        secretPlaceholder: passwordConfigured ? tr("auth_pin_placeholder") : undefined,
+        onConfirm: async (secret) => {
+          await applyNoAuth(true, secret || "", true)
+        },
+      })
+      return
+    }
+    if (!passwordConfigured) {
+      onConfirm({
+        title: tr("auth_setup_title"),
+        message: tr("auth_no_auth_disabled"),
+        confirmLabel: tr("auth_setup_btn"),
+        cancelLabel: tr("btn_cancel"),
+        secretLabel: tr("auth_new_pin_label"),
+        secretPlaceholder: tr("auth_pin_placeholder"),
+        onConfirm: async (secret) => {
+          const cleanNew = (secret || "").trim()
+          if (cleanNew.length < 4) {
+            throw new Error(tr("auth_pw_too_short"))
+          }
+          setSavingNoAuth(true)
+          try {
+            await api("/admin/auth/password", {
+              method: "POST",
+              body: { current_password: "", new_password: cleanNew },
+            })
+            setCurrentPw("")
+            setNewPw("")
+            setConfirmPw("")
+            onNoAuthChanged(false, true)
+            toast.success(tr("auth_pw_saved"))
+          } finally {
+            setSavingNoAuth(false)
+          }
+        },
+      })
+      return
+    }
+    void applyNoAuth(false)
+  }
+
   const publicBaseDirty = publicBaseInput.trim().replace(/\/+$/, "") !== eff.public_base
   const runtimeNumbersDirty =
     Number(queueTimeout) !== eff.queue_timeout ||
@@ -383,7 +492,10 @@ export function SettingsTab({
     Number(chatTimeout) !== eff.chat_timeout ||
     Number(mediaRetention) !== eff.media_retention_days ||
     Number(maxTasksInput) !== eff.max_tasks ||
-    Number(busyRetriesInput) !== eff.busy_retries
+    Number(busyRetriesInput) !== eff.busy_retries ||
+    Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15) ||
+    Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5) ||
+    Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)
 
   const chatSwitches: Array<{
     field: keyof Pick<
@@ -447,7 +559,7 @@ export function SettingsTab({
   const tunnelOpen = isSectionOpen("tunnel", tunnelActiveOrError)
   const chatOpen = isSectionOpen("chat", false)
   const connOpen = isSectionOpen("conn", true)
-  const authOpen = isSectionOpen("auth", !passwordConfigured)
+  const authOpen = isSectionOpen("auth", !passwordConfigured && !noAuth)
   const runtimeOpen = isSectionOpen("runtime", false)
 
   return (
@@ -639,64 +751,86 @@ export function SettingsTab({
         title={tr("auth_change_pw_title")}
         hint={tr("auth_setup_hint")}
         badges={
-          <Badge variant={passwordConfigured ? "success" : "warning"}>
-            {passwordConfigured ? tr("auth_pw_configured") : tr("auth_pw_unset")}
+          <Badge variant={noAuth ? "secondary" : passwordConfigured ? "success" : "warning"}>
+            {noAuth
+              ? tr("auth_pw_disabled")
+              : passwordConfigured
+                ? tr("auth_pw_configured")
+                : tr("auth_pw_unset")}
           </Badge>
         }
       >
-        <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
-          {passwordConfigured && (
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
-              <Input
-                id="settings-cur-pw"
-                type="password"
-                value={currentPw}
-                onChange={(e) => setCurrentPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="current-password"
-              />
+        <div className="flex flex-col gap-4">
+          <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="text-xs font-medium">{tr("auth_no_auth_label")}</div>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                {tr("auth_no_auth_desc")}
+              </p>
             </div>
-          )}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
-              <Input
-                id="settings-new-pw"
-                type="password"
-                value={newPw}
-                onChange={(e) => setNewPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="new-password"
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
-              <Input
-                id="settings-confirm-pw"
-                type="password"
-                value={confirmPw}
-                onChange={(e) => setConfirmPw(e.target.value)}
-                placeholder={tr("auth_pin_placeholder")}
-                autoComplete="new-password"
-              />
-            </div>
+            <Switch
+              checked={noAuth}
+              disabled={savingNoAuth}
+              onCheckedChange={handleToggleNoAuth}
+              aria-label={tr("auth_no_auth_label")}
+              data-testid="switch-admin-no-auth"
+            />
           </div>
-          <div>
-            <Button
-              type="submit"
-              size="sm"
-              disabled={
-                savingPw ||
-                !newPw.trim() ||
-                !confirmPw.trim() ||
-                (passwordConfigured && !currentPw.trim())
-              }
-            >
-              {tr("auth_change_pw_btn")}
-            </Button>
-          </div>
-        </form>
+
+          <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
+            {passwordConfigured && (
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
+                <Input
+                  id="settings-cur-pw"
+                  type="password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="current-password"
+                />
+              </div>
+            )}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
+                <Input
+                  id="settings-new-pw"
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="new-password"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
+                <Input
+                  id="settings-confirm-pw"
+                  type="password"
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  placeholder={tr("auth_pin_placeholder")}
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+            <div>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={
+                  savingPw ||
+                  !newPw.trim() ||
+                  !confirmPw.trim() ||
+                  (passwordConfigured && !currentPw.trim())
+                }
+              >
+                {passwordConfigured ? tr("auth_change_pw_btn") : tr("auth_set_pw_btn")}
+              </Button>
+            </div>
+          </form>
+        </div>
       </CollapsibleCard>
 
       <CollapsibleCard
@@ -718,10 +852,12 @@ export function SettingsTab({
                 c: eff.chat_timeout,
               })}
             </Badge>
-            <Badge variant="outline" className="font-normal">
-              {eff.media_retention_days > 0
-                ? tr("summary_retention_days", { n: eff.media_retention_days })
-                : tr("summary_retention_forever")}
+            <Badge variant={eff.save_media ? "outline" : "secondary"} className="font-normal">
+              {!eff.save_media
+                ? tr("summary_retention_off")
+                : eff.media_retention_days > 0
+                  ? tr("summary_retention_days", { n: eff.media_retention_days })
+                  : tr("summary_retention_forever")}
             </Badge>
           </>
         }
@@ -817,6 +953,7 @@ export function SettingsTab({
                   min={0}
                   max={365}
                   required
+                  disabled={!eff.save_media}
                   value={mediaRetention}
                   onChange={(e) => setMediaRetention(e.target.value)}
                   className="font-mono"
@@ -850,6 +987,64 @@ export function SettingsTab({
                   className="font-mono"
                 />
               </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-keepalive-interval">
+                    {tr("label_keepalive_interval")}
+                  </Label>
+                  <InfoHint text={tr("keepalive_interval_hint")} />
+                </div>
+                <Input
+                  id="settings-keepalive-interval"
+                  data-testid="input-keepalive-interval"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  required
+                  value={keepaliveIntervalInput}
+                  onChange={(e) => setKeepaliveIntervalInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-relogin-batch">{tr("label_relogin_batch")}</Label>
+                  <InfoHint text={tr("relogin_batch_hint")} />
+                </div>
+                <Input
+                  id="settings-relogin-batch"
+                  data-testid="input-relogin-batch"
+                  type="number"
+                  min={1}
+                  max={50}
+                  required
+                  value={reloginBatchInput}
+                  onChange={(e) => setReloginBatchInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-relogin-cooldown">
+                    {tr("label_relogin_cooldown")}
+                  </Label>
+                  <InfoHint text={tr("relogin_cooldown_hint")} />
+                </div>
+                <Input
+                  id="settings-relogin-cooldown"
+                  data-testid="input-relogin-cooldown"
+                  type="number"
+                  min={1}
+                  max={168}
+                  required
+                  value={reloginCooldownInput}
+                  onChange={(e) => setReloginCooldownInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
             </div>
 
             <div className="flex justify-end">
@@ -864,7 +1059,25 @@ export function SettingsTab({
             </div>
           </form>
 
-          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2 lg:grid-cols-3">
+            <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+              <div className="flex flex-col gap-1 min-w-0">
+                <div className="text-xs font-medium">{tr("opt_save_media_label")}</div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {tr("opt_save_media_desc")}
+                </p>
+              </div>
+              <Switch
+                checked={eff.save_media}
+                disabled={Boolean(savingSwitches.save_media)}
+                onCheckedChange={(checked) =>
+                  void patchRuntimeSetting({ save_media: checked }, "save_media")
+                }
+                aria-label={tr("opt_save_media_label")}
+                data-testid="switch-save-media"
+              />
+            </div>
+
             <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
               <div className="flex flex-col gap-1 min-w-0">
                 <div className="text-xs font-medium">{tr("opt_video_hedge_label")}</div>

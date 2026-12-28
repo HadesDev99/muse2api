@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import hashlib
 import json
@@ -77,21 +78,27 @@ RELEASE_PYTHON_TESTS = (
     "test_onetap_renewal.py",
     "test_keepalive_scheduling.py",
     "test_video_rolling_cooldown.py",
+    "test_timeout_failover.py",
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",
+    "test_vpn_providers.py",
+    "test_guided_login.py",
     "test_proxy_resilience.py",
     "test_high_concurrency_scaling.py",
     "test_10k_concurrency.py",
     "test_tunnel.py",
     "test_reset_vm.py",
     "test_admin_password_auth.py",
+    "test_recover_admin_script.py",
     "test_auto_import.py",
     "test_thread_cache.py",
     "test_multimodal_chat_files.py",
     "test_mcp_server.py",
     "test_agent_compat.py",
     "test_runtime_settings.py",
+    "test_admin_tasks_pagination.py",
+    "test_release_integration.py",
     "test_release_tooling.py",
 )
 
@@ -415,11 +422,48 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
     bad = [
         p for p in tracked
         if p.endswith((".accounts.backup.json", ".db", ".db-wal", ".db-shm", ".key", ".pem"))
-        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
-        or p.startswith(("data/tunnel-cf/", "data/bin/"))
+        or Path(p).name in (".env", "accounts.json", "proxies.json", "proxy-settings.json", "vpn-accounts.json", "runtime-settings.json", "admin_auth.json", "tunnel.json", "credentials.json")
+        or p.startswith(("data/tunnel-cf/", "data/bin/", "data/vpn-profiles/", "data/ref_spool/"))
     ]
     if bad:
         raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")
+
+
+def _run_parallel_checks(
+    tasks: list[tuple[str, list[str], Path | None, dict[str, str] | None]],
+    max_workers: int,
+) -> None:
+    def _exec(task: tuple[str, list[str], Path | None, dict[str, str] | None]) -> tuple[str, list[str], float, int, str, str]:
+        label, cmd, cwd, env = task
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd or ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        return label, cmd, time.monotonic() - t0, proc.returncode, proc.stdout, proc.stderr
+
+    failures: list[tuple[str, list[str], int, str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = [pool.submit(_exec, t) for t in tasks]
+        for fut in as_completed(futs):
+            label, cmd, elapsed, rc, out, err = fut.result()
+            if rc == 0:
+                print(f"[release] PASS {label} ({elapsed:.1f}s)", flush=True)
+            else:
+                print(f"[release] FAIL {label} (exit {rc}, {elapsed:.1f}s)", flush=True)
+                failures.append((label, cmd, rc, out, err))
+    if failures:
+        for label, cmd, rc, out, err in failures:
+            print(f"\n=== FAILED: {label} (exit {rc}) ===", file=sys.stderr)
+            print(f"$ {' '.join(cmd)}", file=sys.stderr)
+            if out.strip():
+                print(out.rstrip(), file=sys.stderr)
+            if err.strip():
+                print(err.rstrip(), file=sys.stderr)
+        raise SystemExit(f"Release QA failed ({len(failures)} check(s) failed)")
 
 
 def run_checks(
@@ -434,16 +478,30 @@ def run_checks(
     print(f"[release] Version files, highlights, and docs verified for {version}", flush=True)
 
     run([sys.executable, "tools/build_admin.py", "--check"])
-    run(["node", "tests/test_vi_localization.mjs"])
-    run(["node", "tests/test_admin_api_error_messages.mjs"])
-    run(["node", "tests/test_studio_poll.mjs"])
-    run(["cargo", "test"], cwd=ROOT / "rust-worker")
 
     py_bin = Path(sys.executable) if use_current_python else ensure_build_python()
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = f"{ROOT / 'src'}{os.pathsep}{ROOT}{os.pathsep}{ROOT / 'tests'}"
-    for name in RELEASE_PYTHON_TESTS:
-        run([str(py_bin), str(ROOT / "tests" / name)], env=base_env)
+
+    # Schedule longest tests first so the parallel pool avoids a tail bottleneck.
+    slow_first = ("test_auto_import.py", "test_10k_concurrency.py")
+    ordered_py = [n for n in slow_first if n in RELEASE_PYTHON_TESTS] + [
+        n for n in RELEASE_PYTHON_TESTS if n not in slow_first
+    ]
+    tasks: list[tuple[str, list[str], Path | None, dict[str, str] | None]] = [
+        (f"python:{ordered_py[0]}", [str(py_bin), str(ROOT / "tests" / ordered_py[0])], ROOT, base_env),
+        ("cargo:rust-worker", ["cargo", "test"], ROOT / "rust-worker", None),
+        *(
+            (f"python:{name}", [str(py_bin), str(ROOT / "tests" / name)], ROOT, base_env)
+            for name in ordered_py[1:]
+        ),
+        ("node:test_vi_localization.mjs", ["node", "tests/test_vi_localization.mjs"], ROOT, None),
+        ("node:test_admin_api_error_messages.mjs", ["node", "tests/test_admin_api_error_messages.mjs"], ROOT, None),
+        ("node:test_studio_poll.mjs", ["node", "tests/test_studio_poll.mjs"], ROOT, None),
+    ]
+    workers = min(4, max(2, os.cpu_count() or 2))
+    print(f"[release] Running {len(tasks)} QA checks across {workers} workers...", flush=True)
+    _run_parallel_checks(tasks, max_workers=workers)
 
     if not skip_layout:
         run([str(py_bin), str(ROOT / "tests" / "test_admin_layout.py")], env=base_env)
@@ -686,10 +744,12 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
         )
     }
 
+    # Dispatch on main so GitHub Actions scopes Rust/pip caches to refs/heads/main across tags.
     run([
         "gh", "workflow", "run", "build-desktop.yml",
         "-R", repo,
-        "--ref", tag,
+        "--ref", "main",
+        "-f", f"ref={tag}",
         "-f", "platforms=windows",
         "-f", "publish_release=false",
     ])
@@ -712,7 +772,9 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
         )
         for item in runs:
             rid = item.get("databaseId")
-            if rid not in before_ids and (item.get("headSha") == head_sha or item.get("headBranch") == tag):
+            if rid not in before_ids and (
+                item.get("headSha") == head_sha or item.get("headBranch") in ("main", tag)
+            ):
                 run_id = int(rid)
                 break
         if run_id is not None:
@@ -744,15 +806,148 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
     return copied
 
 
-def render_release_notes(version: str) -> str:
-    data = json.loads(VERSION_JSON.read_text(encoding="utf-8"))
-    hi_vi = (data.get("highlights_vi") or [""])[0]
-    hi_en = (data.get("highlights_en") or [""])[0]
-    return (
-        f"## Muse2API v{version}\n\n"
-        f"### Tiếng Việt\n{hi_vi}\n\n"
-        f"### English\n{hi_en}\n"
-    )
+_RELEASE_CODE_TOKEN_RE = re.compile(
+    r"(?<![`\w/])("
+    r"(?:(?:GET|POST|PUT|PATCH|DELETE)(?:/(?:GET|POST|PUT|PATCH|DELETE))*\s+)?/(?:v1(?:beta)?|admin|mcp|healthz|readyz|api|access|health)(?:[A-Za-z0-9_./:{}-]*[A-Za-z0-9_/:{}-])?\*?"
+    r"|MUSE2API_[A-Z0-9_]+(?:=[A-Za-z0-9_]+)?"
+    r"|(?:data|scripts|tools|docs|skills|src)/[A-Za-z0-9_./{}-]*[A-Za-z0-9_/{}-]"
+    r"|(?:README(?:_EN)?\.md|SKILL\.md|CONTRIBUTING\.md|SECURITY\.md|version\.json|latest\.json|admin\.html|pyproject\.toml|app\.py|mcp_server\.py)"
+    r")(?![`\w/])"
+)
+
+
+def _split_top_level_semicolons(text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = 0
+    bracket = 0
+    for ch in text:
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        if ch == ";" and paren == 0 and bracket == 0:
+            item = "".join(cur).strip()
+            if item:
+                parts.append(item)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _capitalize_clause(text: str) -> str:
+    if not text:
+        return text
+    first = text.split()[0]
+    if (
+        all(ch.isalpha() or ch == "-" for ch in first)
+        and any(ch.isalpha() for ch in first)
+        and first == first.lower()
+    ):
+        return text[0].upper() + text[1:]
+    return text
+
+
+def _split_trailing_detail(raw: str) -> tuple[str, str]:
+    clean = raw.rstrip(".; ").strip()
+    if not clean.endswith(")"):
+        return clean, ""
+    depth = 0
+    open_idx = -1
+    for i in range(len(clean) - 1, -1, -1):
+        if clean[i] == ")":
+            depth += 1
+        elif clean[i] == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = i
+                break
+    if open_idx <= 0:
+        return clean, ""
+    main = clean[:open_idx].rstrip(".;: ").strip()
+    detail = clean[open_idx + 1 : -1].rstrip(".; ").strip()
+    if len(detail) < 50 or "," not in detail or len(main) < 14:
+        return clean, ""
+    return main, _capitalize_clause(detail)
+
+
+def _format_highlight_bullets(raw: str) -> str:
+    body = re.sub(r"^v?\d+(?:\.\d+)+\s*[:\uff1a]\s*", "", raw.strip())
+    clauses = _split_top_level_semicolons(body) or ([body] if body else [])
+    lines: list[str] = []
+    for clause in clauses:
+        main, detail = _split_trailing_detail(_capitalize_clause(clause))
+        if not main:
+            continue
+        main_md = _RELEASE_CODE_TOKEN_RE.sub(r"`\1`", main)
+        if detail:
+            detail_md = _RELEASE_CODE_TOKEN_RE.sub(r"`\1`", detail)
+            lines.append(f"- {main_md}:\n  - {detail_md}.")
+        else:
+            lines.append(f"- {main_md}.")
+    return "\n".join(lines)
+
+
+def _find_version_highlight(items: list[str], version: str) -> str:
+    pat = re.compile(rf"^v?{re.escape(version)}\s*[:\uff1a]")
+    for item in items:
+        s = str(item)
+        if pat.match(s.strip()):
+            return s
+    return str(items[0]) if items else ""
+
+
+def _previous_release_tag(version: str, root: Path = ROOT) -> str | None:
+    clean = version.lstrip("vV")
+    cur_tag = f"v{clean}"
+    try:
+        out = subprocess.check_output(
+            ["git", "tag", "-l", "v*", "--sort=-v:refname"],
+            cwd=str(root),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        tags = [t.strip() for t in out.splitlines() if t.strip()]
+        if cur_tag in tags:
+            idx = tags.index(cur_tag)
+            return tags[idx + 1] if idx + 1 < len(tags) else None
+        if tags:
+            return tags[0]
+    except Exception:
+        pass
+    return None
+
+
+def render_release_notes(
+    version: str,
+    *,
+    root: Path = ROOT,
+    prev_tag: str | None = None,
+    repo: str | None = None,
+) -> str:
+    clean_ver = version.lstrip("vV")
+    data = json.loads((root / "version.json").read_text(encoding="utf-8"))
+    hi_vi = _format_highlight_bullets(_find_version_highlight(data.get("highlights_vi") or [], clean_ver))
+    hi_en = _format_highlight_bullets(_find_version_highlight(data.get("highlights_en") or [], clean_ver))
+    sections = [f"## Muse2API v{clean_ver}"]
+    if hi_vi:
+        sections.append(f"### Tiếng Việt\n\n{hi_vi}")
+    if hi_en:
+        sections.append(f"### English\n\n{hi_en}")
+    if prev_tag:
+        repo_slug = (repo or str(data.get("repo") or DEFAULT_REPO)).strip().rstrip("/")
+        if repo_slug.startswith("https://github.com/"):
+            repo_slug = repo_slug[len("https://github.com/") :]
+        sections.append(f"**Full Changelog**: https://github.com/{repo_slug}/compare/{prev_tag}...v{clean_ver}")
+    return "\n\n".join(sections) + "\n"
 
 
 def publish_release(args: argparse.Namespace) -> None:
@@ -783,7 +978,11 @@ def publish_release(args: argparse.Namespace) -> None:
         raise SystemExit("Nothing to release: cannot combine --skip-mac and --skip-win")
 
     manifest_path = staging_dir / "latest.json"
-    notes_text = render_release_notes(version)
+    notes_text = render_release_notes(
+        version,
+        prev_tag=_previous_release_tag(version),
+        repo=args.repo,
+    )
     run([
         sys.executable, "tools/build_updater_manifest.py",
         "--version", version,

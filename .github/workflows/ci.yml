@@ -1,10 +1,17 @@
 name: PR & Release Checks
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -33,7 +40,7 @@ jobs:
 
       - name: Install web dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -41,19 +48,19 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ci-rust-worker
           workspaces: rust-worker -> target
 
       - name: Install Python dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt
 
-      - name: Verify release branch version matches version.json
-        if: startsWith(github.head_ref, 'release/v')
+      - name: Run release and QA verification suite
         env:
-          HEAD_REF: ${{ github.head_ref }}
+          CHECK_REF: ${{ github.head_ref || github.ref_name }}
         run: |
-          VER="${HEAD_REF#release/v}"
-          python3 tools/release.py check --version "$VER" --skip-layout --use-current-python
-
-      - name: Run standard QA suite on non-release PRs
-        if: "!startsWith(github.head_ref, 'release/v')"
-        run: python3 tools/release.py check --skip-layout --use-current-python
+          if [[ "$CHECK_REF" == release/v* ]]; then
+            VER="${CHECK_REF#release/v}"
+            python3 tools/release.py check --version "$VER" --skip-layout --use-current-python
+          else
+            python3 tools/release.py check --skip-layout --use-current-python
+          fi

@@ -1,6 +1,6 @@
 [package]
 name = "muse-noise-worker"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2021"
 
 [dependencies]
@@ -27,6 +27,5 @@ uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true

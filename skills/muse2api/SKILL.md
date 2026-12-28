@@ -266,7 +266,7 @@ Muse2API ships with a zero-dependency JSON-RPC 2.0 MCP server (also reachable th
 All `/admin/*` endpoints require `Authorization: Bearer $MUSE2API_KEY` (or an authenticated `/admin` session cookie):
 
 - `GET /admin/status`: pool overview, engine status, active tasks, tunnel status, and `runtime_settings`.
-- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `rtk_compress_enabled`, `estimate_usage`, `public_base`, `max_concurrency` (`1` to `10000`), `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
+- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `rtk_compress_enabled`, `estimate_usage`, `public_base`, `max_concurrency` (`1` to `10000`), `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `save_media`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
 - `GET/POST /admin/accounts` (includes `video_7d_sec`, `video_24h_sec`, `video_cycle_reset_at`, `video_recovering_24h_sec`, `video_enabled`, `block_reason`, `has_credentials`), `PATCH/DELETE /admin/accounts/{id}`, `POST /admin/accounts/{id}/test`, `POST /admin/accounts/{id}/quota`, `POST /admin/accounts/{id}/reset-vm`.
 - `GET/POST /admin/proxies`, `PUT /admin/proxies/settings`, `POST /admin/proxies/auto-assign`, `POST /admin/proxies/test-all`.
 - `GET /admin/tasks`, `POST /admin/tasks/clear`, `GET /admin/media`, `POST /admin/media/delete`.

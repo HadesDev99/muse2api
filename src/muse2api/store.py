@@ -2761,6 +2761,96 @@ class Store:
                            key=lambda t: t.get("created_at") or 0, reverse=True)
             return items[:limit]
 
+    @staticmethod
+    def _norm_task_status(st: str | None) -> str:
+        if st in ("completed", "succeeded"):
+            return "succeeded"
+        if st in ("processing", "running"):
+            return "processing"
+        if st in ("queued", "pending"):
+            return "queued"
+        if st in ("failed", "error"):
+            return "failed"
+        return str(st or "")
+
+    def query_tasks(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        q: str = "",
+        status: str = "",
+        kind: str = "",
+        from_ts: float | None = None,
+        to_ts: float | None = None,
+        sort_desc: bool = True,
+    ) -> dict:
+        cap = max(1, min(int(limit or 50), 2000))
+        off = max(0, int(offset or 0))
+        q_norm = (q or "").strip().lower()
+        st_raw = (status or "").strip().lower()
+        status_norm = "" if st_raw in ("", "all") else self._norm_task_status(st_raw)
+        kind_raw = (kind or "").strip().lower()
+        kind_norm = "" if kind_raw in ("", "all") else kind_raw
+
+        # Snapshot pointers under lock so filtering and sorting never block task writes.
+        with _LOCK:
+            raw_tasks = [t for t in self.tasks.values() if isinstance(t, dict)]
+            acc_labels = {
+                aid: str(a.get("label") or "")
+                for aid, a in self._accounts_by_id.items()
+                if isinstance(a, dict)
+            }
+
+        succeeded = processing = queued = failed = 0
+        matched: list[tuple[float, str, dict]] = []
+        for t in raw_tasks:
+            norm_st = self._norm_task_status(t.get("status"))
+            if norm_st == "succeeded":
+                succeeded += 1
+            elif norm_st == "processing":
+                processing += 1
+            elif norm_st == "queued":
+                queued += 1
+            elif norm_st == "failed":
+                failed += 1
+
+            if status_norm and norm_st != status_norm:
+                continue
+            if kind_norm and str(t.get("kind") or "").lower() != kind_norm:
+                continue
+            created_at = t.get("created_at") or 0
+            if from_ts is not None and created_at < from_ts:
+                continue
+            if to_ts is not None and created_at > to_ts:
+                continue
+            if q_norm:
+                acc_id = str(t.get("account") or "")
+                hay = f"{t.get('id') or ''} {t.get('prompt') or ''} {acc_id} {acc_labels.get(acc_id, '')} {t.get('error') or ''}".lower()
+                if q_norm not in hay:
+                    continue
+            matched.append((created_at, str(t.get("id") or ""), t))
+
+        matched.sort(key=lambda row: (row[0], row[1]), reverse=sort_desc)
+        selected = matched[off : off + cap]
+        with _LOCK:
+            page_items = [dict(row[2]) for row in selected]
+        total_all = len(raw_tasks)
+        return {
+            "tasks": page_items,
+            "total": total_all,
+            "filtered": len(matched),
+            "offset": off,
+            "limit": cap,
+            "stats": {
+                "total": total_all,
+                "succeeded": succeeded,
+                "processing": processing,
+                "queued": queued,
+                "failed": failed,
+            },
+        }
+
     def delete_task(self, tid: str) -> bool:
         with _LOCK:
             self._ensure_task_index()

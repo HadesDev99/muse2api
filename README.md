@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.2.1-brightgreen" alt="Version 2.2.1" />
+  <img src="https://img.shields.io/badge/Version-2.3.0-brightgreen" alt="Version 2.3.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,8 +22,10 @@ Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối tr�
 
 ---
 
-## Tính năng nổi bật (v2.2.1)
+## Tính năng nổi bật (v2.3.0)
 
+- **Quản lý tài khoản VPN Surfshark / Proton & tự giữ phiên (`v2.3.0`)**: Đăng nhập 1 chạm ngay trong bảng quản trị (mở Chrome thật trên máy hoặc chạy Xvfb trong Docker) để tự động sinh và kiểm tra IP hàng loạt cấu hình WireGuard; lưu hồ sơ Chromium riêng theo từng tài khoản để tự hồi sinh phiên ngầm khi cookie hết hạn hoặc gặp Cloudflare, tự đọc và theo dõi ngày hết hạn gói (subscription) kèm cảnh báo 7 ngày và ghi chú tay; bổ sung tìm kiếm, lọc theo nguồn/trạng thái, phân trang và thao tác hàng loạt trên tab Proxy (mở dải cổng `18801 đến 18900`).
+- **Tùy chọn bỏ mật khẩu quản trị cục bộ, khôi phục 1 lệnh & nâng cấp an toàn (`v2.3.0`)**: Cho phép chọn bỏ mật khẩu quản trị trên máy cục bộ (API `/v1/*` và truy cập từ xa qua Tunnel vẫn luôn khóa bằng `MUSE2API_KEY`), bổ sung script khôi phục khẩn cấp 1 lệnh chạy 100% cục bộ cho macOS/Linux/Windows, tự đăng nhập lại tài khoản Muse hết phiên nối tiếp theo từng đợt 5 tài khoản, và thêm cổng kiểm tra tác vụ nền (`/admin/update/preflight`) cùng dọn sạch tiến trình trình duyệt và xả SQLite trước khi nâng cấp trên cả Web lẫn Desktop App.
 - **Kiến trúc bất đồng bộ 10.000 luồng & Rust Noise Worker 64 nhánh (`v2.2.0`)**: Toàn bộ luồng tạo ảnh, tạo video và 4 cổng chat SSE đi thẳng qua cầu nối HTTP keep-alive bất đồng bộ trên `uvloop` (không giữ thread Python khi chờ), `NoisePool` chia 64 shard (16.384 kết nối ấm), bộ nhớ đệm ảnh/video tham chiếu đổ đĩa (`ref_spool`) tránh phình RAM, ghi gom lô SQLite nền và khóa tài khoản `O(1)` hỗ trợ chỉnh nóng `max_concurrency` từ `1 đến 10000`.
 - **Chẩn đoán tài khoản bị chặn, tự đăng nhập lại & thao tác hàng loạt (`v2.2.0`)**: Tự nhận diện trạng thái `checkpoint`, `banned`, `age_verification`, `vm_disabled`, `waitlist` và `reactivation` ngay lúc nhập/đăng nhập có hướng dẫn lẫn lúc chạy; lưu thông tin đăng nhập cục bộ để tự đăng nhập lại khi hết phiên (hỗ trợ tự đọc mã OTP 6 số từ `tempmail.plus` và URL OTP); tab Tài khoản hỗ trợ chọn nhiều tài khoản để bật/tắt, cập nhật hạn mức, gỡ tạm nghỉ, tự đăng nhập lại hoặc xóa hàng loạt.
 - **Gia cố Proxy `wiremux v2.0.2` & Khôi phục mạng tự động (`v2.2.0`)**: Nâng cấp sidecar `wiremux` lên `v2.0.2` (chống tái sử dụng handle socket TCP khi đóng đột ngột, chống rò rỉ `SocketSet`, mở đệm TCP 256 KiB / 1024 socket mỗi tunnel, giữ bộ nhớ đệm DNS cũ 30 phút khi DNS ngoài chập chờn và chủ động bắt tay lại WireGuard); tầng vận chuyển tự phân biệt lỗi proxy với lỗi tài khoản để xoay proxy/tài khoản sạch thay vì đứt tác vụ.
@@ -91,7 +93,7 @@ Kiểm tra trạng thái worker (`rust_worker: true`):
 curl -s http://127.0.0.1:18610/readyz
 ```
 
-Mở bảng quản trị tại `http://127.0.0.1:18610/admin` (hoặc qua SSH tunnel trên VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`). Lần đầu truy cập, trang quản trị sẽ hướng dẫn đặt **mật khẩu/PIN quản trị** (hoặc đăng nhập trực tiếp bằng `MUSE2API_KEY`).
+Mở bảng quản trị tại `http://127.0.0.1:18610/admin` (hoặc qua SSH tunnel trên VPS: `ssh -L 18610:127.0.0.1:18610 user@your-vps`). Lần đầu truy cập trên máy cục bộ, trang quản trị cho phép đặt **mật khẩu/PIN quản trị** hoặc chọn **Bỏ qua, không dùng mật khẩu quản trị** (chỉ áp dụng cho truy cập cục bộ; API `/v1/*` và truy cập từ xa qua Tunnel vẫn luôn được bảo vệ bằng `MUSE2API_KEY`). Có thể bật hoặc tắt chế độ này bất cứ lúc nào trong **Cài đặt > Mật khẩu quản trị** (hoặc đặt `MUSE2API_ADMIN_NO_AUTH=1` trong `.env`).
 
 > **Lưu ý mạng mặc định**: `docker-compose.yml` chỉ gắn `127.0.0.1:18610:18610` để tránh lộ trang quản trị ra Internet. Dùng Cloudflare Tunnel tích hợp sẵn (chế độ chỉ API) hoặc reverse proxy Caddy/Nginx có TLS khi mở API ra ngoài.
 
@@ -284,7 +286,8 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 | `MUSE2API_IMAGE_TIMEOUT` / `VIDEO` / `CHAT` | `240` / `600` / `300` | Giới hạn thời gian xử lý từng loại tác vụ (giây) |
 | `MUSE2API_DB_PATH` | `data/muse2api.db` | Đường dẫn tệp cơ sở dữ liệu SQLite |
 | `MUSE2API_MAX_TASKS` | `500` (`2000` Docker) | Số bản ghi tác vụ tối đa giữ trong lịch sử |
-| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Số ngày giữ tệp media (`0` = giữ vĩnh viễn) |
+| `MUSE2API_SAVE_MEDIA` | `1` | Bật/tắt lưu tệp media cục bộ (`0` = chỉ giữ tạm 15 phút để client tải rồi tự xóa) |
+| `MUSE2API_MEDIA_RETENTION_DAYS` | `0` (`3` Docker) | Số ngày giữ tệp media khi bật lưu (`0` = giữ vĩnh viễn) |
 | `MUSE2API_TOOL_PROTOCOL` | `0` (`1` Docker) | Bật giao thức Tool Calling cho AI Agent (hoặc header `X-Muse2api-Tool-Protocol`) |
 | `MUSE2API_STREAM_REASONING` | `1` | Tách luồng suy luận sang `reasoning_content` / `thinking` |
 | `MUSE2API_THREAD_CACHE` / `AUTO_DELETE_THREADS` | `1` / `1` | Bộ nhớ đệm hội thoại nhiều lượt và tự xóa chat tạm trên Muse |
@@ -326,7 +329,24 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 
 ### Sao lưu & Khôi phục
 
-Toàn bộ trạng thái cần sao lưu nằm trong `.env` và thư mục `data/` (gồm `muse2api.db`, bản gương nguyên tử `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `runtime-settings.json`, `admin_auth.json`). Với Desktop, thư mục dữ liệu nằm tại `~/Library/Application Support/com.muse2api.desktop` (macOS) hoặc `%APPDATA%\com.muse2api.desktop` (Windows). Để khôi phục, dừng dịch vụ, chép lại `.env` cùng thư mục `data/` rồi khởi động lại.
+Toàn bộ trạng thái cần sao lưu nằm trong `.env` và thư mục `data/` (gồm `muse2api.db`, bản gương nguyên tử `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, `admin_auth.json`). Với Desktop, thư mục dữ liệu nằm tại `~/Library/Application Support/com.muse2api.desktop` (macOS) hoặc `%APPDATA%\com.muse2api.desktop` (Windows). Để khôi phục, dừng dịch vụ, chép lại `.env` cùng thư mục `data/` rồi khởi động lại.
+
+### Khôi phục mật khẩu quản trị khẩn cấp (1 lệnh, chạy cục bộ)
+
+Mật khẩu quản trị được băm một chiều (PBKDF2-SHA256) trong `data/admin_auth.json` nên không thể giải mã ngược. Khi quên mật khẩu, chạy 1 lệnh bên dưới trực tiếp trên máy cài Muse2API để đọc `MUSE2API_KEY` (dùng dán thẳng vào ô **Mật khẩu** ở `/admin` để mở khóa ngay mà không cần khởi động lại, đồng thời tự sao chép vào clipboard trên máy cá nhân). Script mã nguồn mở, **chạy 100% cục bộ trên máy người dùng và không gửi bất kỳ dữ liệu nào ra ngoài** ([scripts/recover-admin.sh](scripts/recover-admin.sh), [scripts/recover-admin.ps1](scripts/recover-admin.ps1)):
+
+- **macOS / Linux / WSL / Termux / Alpine (`sh` chuẩn POSIX)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.sh | sh
+  ```
+- **Windows (PowerShell 5.1 / PowerShell 7+)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.ps1 | iex
+  ```
+- **Xóa hẳn tệp mật khẩu (`data/admin_auth.json`) để thiết lập lại từ đầu**:
+  - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.sh | sh -s -- --reset`
+  - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/HadesDev99/muse2api/main/scripts/recover-admin.ps1))) -Reset`
+  - Nếu cài ở thư mục riêng, thêm `--dir /duong/dan/muse2api` (macOS/Linux) hoặc `-Dir C:\duong\dan\muse2api` (Windows).
 
 ### Xử lý sự cố thường gặp
 

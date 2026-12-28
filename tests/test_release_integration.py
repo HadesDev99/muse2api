@@ -117,5 +117,67 @@ class ReleaseIntegrationTests(unittest.TestCase):
             with self.assertRaises(app.HTTPException)as cm:app._upgrade_from_github_sync()
         self.assertEqual(cm.exception.status_code,409);get.assert_not_called()
 
+    def test_upgrade_preflight_blocks_auto_import_and_browser_sessions(self):
+        with patch.object(app.store,'tasks',{}), \
+             patch.object(app.auto_import_manager,'_active_job',return_value={'job_id':'ai-1'}), \
+             patch.object(app.guided_login_manager,'active_session_count',return_value=0):
+            pf=app._upgrade_preflight_status()
+            self.assertFalse(pf['can_upgrade'])
+            self.assertTrue(pf['auto_import_running'])
+            self.assertIn('auto-import',pf['busy_reason'])
+            with patch.object(app,'MANAGED_DEPLOYMENT',False),patch('requests.get')as get:
+                with self.assertRaises(app.HTTPException)as cm:app._upgrade_from_github_sync()
+                self.assertEqual(cm.exception.status_code,409);get.assert_not_called()
+
+        with patch.object(app.store,'tasks',{}), \
+             patch.object(app.auto_import_manager,'_active_job',return_value=None), \
+             patch.object(app.guided_login_manager,'active_session_count',return_value=1):
+            pf2=app._upgrade_preflight_status()
+            self.assertFalse(pf2['can_upgrade'])
+            self.assertEqual(pf2['browser_sessions'],1)
+            self.assertIn('browser/VPN',pf2['busy_reason'])
+
+        async def check_route():
+            async with Client(app.app,{'Authorization':'Bearer fixture-only'}) as client:
+                with patch.object(app.store,'tasks',{}), \
+                     patch.object(app.auto_import_manager,'_active_job',return_value=None), \
+                     patch.object(app.guided_login_manager,'active_session_count',return_value=0):
+                    r=await client.request('GET','/admin/update/preflight')
+                    self.assertEqual(r.status_code,200)
+                    body=json.loads(r.body)
+                    self.assertTrue(body['can_upgrade'])
+                    self.assertEqual(body['busy_reason'],'')
+        asyncio.run(check_route())
+
+    def test_shutdown_stops_tracked_browser_processes(self):
+        from muse2api import guided_login as gl
+
+        class FakeProc:
+            def __init__(self):
+                self.pid=999999
+                self.terminated=False
+            def poll(self):
+                return 0 if self.terminated else None
+            def terminate(self):
+                self.terminated=True
+            def wait(self,timeout=None):
+                self.terminated=True
+                return 0
+
+        fp=FakeProc()
+        gl._track_child_proc(fp)
+        sid='shutdown-guard-test'
+        gl.guided_login_manager._sessions[sid]={'session_id':sid,'status':'waiting_login','cancelled':False}
+        try:
+            self.assertGreaterEqual(gl.guided_login_manager.active_session_count(),1)
+            with patch.object(gl.os,'killpg',side_effect=OSError('no pg')):
+                stopped=gl.guided_login_manager.shutdown_all_sync()
+            self.assertGreaterEqual(stopped,1)
+            self.assertTrue(fp.terminated)
+            self.assertEqual(gl.guided_login_manager._sessions[sid]['status'],'cancelled')
+        finally:
+            gl.guided_login_manager._sessions.pop(sid,None)
+            gl._untrack_child_proc(fp)
+
 if __name__=='__main__':
     unittest.main(verbosity=2)

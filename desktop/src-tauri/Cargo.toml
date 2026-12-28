@@ -1,6 +1,6 @@
 [package]
 name = "muse2api-desktop"
-version = "2.2.1"
+version = "2.3.0"
 description = "Muse2API Desktop application for macOS and Windows"
 authors = ["HadesDev99"]
 edition = "2021"
@@ -24,8 +24,8 @@ tauri-plugin-updater = "2"
 url = "2"
 
 [profile.release]
-codegen-units = 1
-lto = true
+# ThinLTO keeps binary compact while linking in parallel across runner cores.
+lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true

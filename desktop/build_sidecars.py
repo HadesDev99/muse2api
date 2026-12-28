@@ -9,6 +9,8 @@ Works on both macOS and Windows (locally or in GitHub Actions):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import os
 import platform
 import shutil
@@ -17,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import zlib
 from pathlib import Path
 
@@ -30,6 +33,13 @@ BUILD_TMP_DIR = DESKTOP_DIR / ".build"
 
 WIREMUX_REPO = os.environ.get("MUSE2API_WIREMUX_REPO", "https://github.com/HadesDev99/wiremux.git")
 WIREMUX_REF = os.environ.get("MUSE2API_WIREMUX_REF", "v2.0.2")
+WIREMUX_RELEASE_ASSETS = {
+    "x86_64-pc-windows-msvc": "wiremux-windows-x86_64.exe",
+    "aarch64-apple-darwin": "wiremux-macos-arm64",
+    "x86_64-apple-darwin": "wiremux-macos-x86_64",
+    "x86_64-unknown-linux-gnu": "wiremux-linux-x86_64",
+    "aarch64-unknown-linux-gnu": "wiremux-linux-aarch64",
+}
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -91,9 +101,55 @@ def _resolve_local_wiremux_dir() -> Path | None:
     return None
 
 
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and len(parts[0]) == 64:
+            sums[parts[-1].lstrip("*")] = parts[0].lower()
+    return sums
+
+
+def _try_download_prebuilt_wiremux(target: str, dst: Path) -> Path | None:
+    if os.environ.get("MUSE2API_WIREMUX_PREBUILT", "1").strip().lower() in ("0", "false", "no"):
+        return None
+    asset_name = WIREMUX_RELEASE_ASSETS.get(target)
+    if not asset_name or not WIREMUX_REPO.startswith("https://github.com/"):
+        return None
+
+    repo_base = WIREMUX_REPO[:-4] if WIREMUX_REPO.endswith(".git") else WIREMUX_REPO
+    base_url = f"{repo_base.rstrip('/')}/releases/download/{WIREMUX_REF}"
+    headers = {"User-Agent": "muse2api-build-sidecars"}
+    try:
+        req_sums = urllib.request.Request(f"{base_url}/SHA256SUMS", headers=headers)
+        with urllib.request.urlopen(req_sums, timeout=20) as resp:
+            expected_sha = _parse_sha256sums(resp.read().decode("utf-8")).get(asset_name)
+        if not expected_sha:
+            raise ValueError(f"{asset_name} missing from SHA256SUMS")
+
+        req_bin = urllib.request.Request(f"{base_url}/{asset_name}", headers=headers)
+        with urllib.request.urlopen(req_bin, timeout=60) as resp:
+            payload = resp.read()
+        actual_sha = hashlib.sha256(payload).hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise ValueError(f"SHA-256 mismatch for {asset_name}: got {actual_sha}, expected {expected_sha}")
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = dst.with_suffix(dst.suffix + ".part")
+        tmp_dst.write_bytes(payload)
+        os.replace(tmp_dst, dst)
+        chmod_exec(dst)
+        print(f"[build] Downloaded prebuilt wiremux ({WIREMUX_REF}, sha256 verified): {dst} ({len(payload):,} bytes)", flush=True)
+        return dst
+    except Exception as exc:
+        print(f"[build] Prebuilt wiremux unavailable ({exc}); falling back to source build.", flush=True)
+        return None
+
+
 def build_wiremux(target: str, explicit_target: bool) -> Path:
     ext = ".exe" if is_windows_target(target) else ""
     BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+    dst = BINARIES_DIR / f"wiremux-{target}{ext}"
     local_dir = _resolve_local_wiremux_dir()
 
     def _compile_and_copy(src_dir: Path) -> Path:
@@ -108,7 +164,6 @@ def build_wiremux(target: str, explicit_target: bool) -> Path:
         )
         if not built.is_file():
             raise FileNotFoundError(f"Compiled wiremux binary not found: {built}")
-        dst = BINARIES_DIR / f"wiremux-{target}{ext}"
         shutil.copy2(built, dst)
         chmod_exec(dst)
         print(f"[build] Ready: {dst} ({dst.stat().st_size:,} bytes)", flush=True)
@@ -116,6 +171,10 @@ def build_wiremux(target: str, explicit_target: bool) -> Path:
 
     if local_dir is not None:
         return _compile_and_copy(local_dir)
+
+    prebuilt = _try_download_prebuilt_wiremux(target, dst)
+    if prebuilt is not None:
+        return prebuilt
 
     with tempfile.TemporaryDirectory(prefix="muse2api-wiremux-") as tmp:
         clone_dir = Path(tmp) / "wiremux"
@@ -333,13 +392,24 @@ def main() -> int:
     explicit_target = bool(args.target.strip())
     target = args.target.strip() or detect_rust_target()
     print(f"[build] Host={platform.system()}/{platform.machine()} Target={target}", flush=True)
+    BINARIES_DIR.mkdir(parents=True, exist_ok=True)
 
+    tasks: list[tuple[str, object]] = []
     if not args.skip_rust:
-        build_rust_worker(target, explicit_target)
+        tasks.append(("rust-worker", lambda: build_rust_worker(target, explicit_target)))
     if not args.skip_wiremux:
-        build_wiremux(target, explicit_target)
+        tasks.append(("wiremux", lambda: build_wiremux(target, explicit_target)))
     if not args.skip_python:
-        build_python_server(args.python)
+        tasks.append(("python-server", lambda: build_python_server(args.python)))
+
+    if len(tasks) <= 1:
+        for _, fn in tasks:
+            fn()
+    else:
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = {pool.submit(fn): name for name, fn in tasks}
+            for fut in as_completed(futs):
+                fut.result()
 
     print("[build] All requested sidecars are ready.", flush=True)
     return 0

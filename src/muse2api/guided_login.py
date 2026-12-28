@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Coroutine
 import urllib.request
@@ -315,22 +316,49 @@ class SimpleCDPClient:
                 if fin:
                     return b"".join(fragments).decode("utf-8")
 
-    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         req_id = self._next_id
         self._next_id += 1
         message = json.dumps(
             {"id": req_id, "method": method, "params": params or {}},
             separators=(",", ":"),
         ).encode("utf-8")
-        self._send_frame(0x1, message)
-        while True:
-            raw = self._read_message()
-            data = json.loads(raw)
-            if data.get("id") != req_id:
-                continue
-            if data.get("error"):
-                raise RuntimeError(f"CDP {method} failed: {data['error']}")
-            return data.get("result") or {}
+        prev_timeout = self.timeout
+        if timeout is not None and self._sock is not None:
+            self._sock.settimeout(timeout)
+        try:
+            self._send_frame(0x1, message)
+            while True:
+                raw = self._read_message()
+                data = json.loads(raw)
+                if data.get("id") != req_id:
+                    continue
+                if data.get("error"):
+                    raise RuntimeError(f"CDP {method} failed: {data['error']}")
+                return data.get("result") or {}
+        finally:
+            if timeout is not None and self._sock is not None:
+                try:
+                    self._sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def eval_js(self, expression: str, timeout: float = 15.0) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "awaitPromise": True, "returnByValue": True},
+            timeout=timeout,
+        )
+        if res.get("exceptionDetails"):
+            exc = res["exceptionDetails"]
+            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or "JS evaluation error"
+            raise RuntimeError(str(desc))
+        return (res.get("result") or {}).get("value")
 
 
 class CDPPageBridge:
@@ -344,10 +372,16 @@ class CDPPageBridge:
         page_ws_url: str,
         on_frame: Callable[[dict[str, Any]], Coroutine[Any, Any, None]],
         on_url_change: Callable[[str], Coroutine[Any, Any, None]] | None = None,
+        on_network_request: Callable[[dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        screencast: bool = True,
+        override_metrics: bool = True,
     ) -> None:
         self.page_ws_url = page_ws_url
         self._on_frame = on_frame
         self._on_url_change = on_url_change
+        self._on_network_request = on_network_request
+        self._screencast = bool(screencast)
+        self._override_metrics = bool(override_metrics)
         self._ws: Any = None
         self._reader_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -366,25 +400,29 @@ class CDPPageBridge:
         )
         self._reader_task = asyncio.create_task(self._read_loop())
         await self.call("Page.enable")
-        await self.call(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": self.VIEWPORT_WIDTH,
-                "height": self.VIEWPORT_HEIGHT,
-                "deviceScaleFactor": 1,
-                "mobile": False,
-            },
-        )
-        await self.call(
-            "Page.startScreencast",
-            {
-                "format": "jpeg",
-                "quality": 75,
-                "maxWidth": self.VIEWPORT_WIDTH,
-                "maxHeight": self.VIEWPORT_HEIGHT,
-                "everyNthFrame": 1,
-            },
-        )
+        if self._on_network_request is not None:
+            await self.call("Network.enable")
+        if self._screencast:
+            if self._override_metrics:
+                await self.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": self.VIEWPORT_WIDTH,
+                        "height": self.VIEWPORT_HEIGHT,
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                )
+            await self.call(
+                "Page.startScreencast",
+                {
+                    "format": "jpeg",
+                    "quality": 75,
+                    "maxWidth": self.VIEWPORT_WIDTH,
+                    "maxHeight": self.VIEWPORT_HEIGHT,
+                    "everyNthFrame": 1,
+                },
+            )
 
     async def switch_target(self, new_page_ws_url: str) -> None:
         """Switch screencast and input forwarding to another tab (e.g. OAuth popup)."""
@@ -429,6 +467,23 @@ class CDPPageBridge:
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending.pop(req_id, None)
+
+    async def eval_js(self, expression: str, timeout: float = 30.0) -> Any:
+        """Evaluate JavaScript in the active page and return its resolved value."""
+        res = await self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            timeout=timeout,
+        )
+        exc = res.get("exceptionDetails")
+        if exc:
+            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or "JS evaluation error"
+            raise RuntimeError(str(desc))
+        return (res.get("result") or {}).get("value")
 
     async def _send_no_wait(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._ws is None or self._closed:
@@ -478,6 +533,8 @@ class CDPPageBridge:
                     frame = params.get("frame") or {}
                     if not frame.get("parentId") and frame.get("url") and self._on_url_change:
                         await self._on_url_change(str(frame["url"]))
+                elif method == "Network.requestWillBeSent" and self._on_network_request is not None:
+                    await self._on_network_request(params)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -556,44 +613,452 @@ def _http_get_json(url: str, timeout: float = 2.0) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _terminate_process(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+_XVFB_START_LOCK = threading.Lock()
+
+
+def _start_temp_xvfb(width: int = 1280, height: int = 900) -> tuple[subprocess.Popen, str] | None:
+    """Start a temporary Xvfb virtual display for non-headless Chromium inside Docker."""
+    xvfb_bin = shutil.which("Xvfb")
+    if not xvfb_bin:
+        return None
+    with _XVFB_START_LOCK:
+        for disp_num in range(60, 200):
+            sock = f"/tmp/.X11-unix/X{disp_num}"
+            lock = f"/tmp/.X{disp_num}-lock"
+            if os.path.exists(sock) or os.path.exists(lock):
+                continue
+            disp = f":{disp_num}"
+            proc = subprocess.Popen(
+                [xvfb_bin, disp, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if os.path.exists(sock) and proc.poll() is None:
+                    return proc, disp
+                time.sleep(0.05)
+            _terminate_process(proc)
+    return None
+
+
+def _launch_interactive_chromium(
+    chrome_path: str,
+    port: int,
+    profile_dir: str,
+    url: str,
+    *,
+    headless: bool,
+    extra_args: list[str] | None = None,
+) -> tuple[subprocess.Popen, subprocess.Popen | None, str]:
+    """Launch Chromium, using a temporary Xvfb virtual display instead of --headless inside Docker."""
+    in_docker = is_running_in_docker()
+    xvfb_proc: subprocess.Popen | None = None
+    xvfb_display = ""
+    if headless and in_docker:
+        started_xvfb = _start_temp_xvfb()
+        if started_xvfb is not None:
+            xvfb_proc, xvfb_display = started_xvfb
+    use_headless_flag = headless and not xvfb_display
+
+    cmd = [
+        chrome_path,
+        f"--remote-debugging-port={port}",
+        "--remote-allow-origins=*",
+        f"--user-data-dir={profile_dir}",
+        "--window-size=1280,820",
+        "--window-position=0,0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-dev-shm-usage",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    if use_headless_flag:
+        cmd.extend(["--headless=new", "--disable-gpu"])
+    if in_docker or os.environ.get("CI") == "true":
+        cmd.append("--no-sandbox")
+    cmd.append(url)
+
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if xvfb_display:
+        env = dict(os.environ)
+        env["DISPLAY"] = xvfb_display
+        popen_kwargs["env"] = env
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if use_headless_flag:
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
     try:
-        if os.name != "nt" and hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except ProcessLookupError:
-        return
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except Exception:
+        if xvfb_proc is not None:
+            _terminate_process(xvfb_proc)
+        raise
+    _track_child_proc(proc)
+    _track_child_proc(xvfb_proc)
+    return proc, xvfb_proc, xvfb_display
+
+
+_LIVE_CHILD_PROCS_LOCK = threading.Lock()
+_LIVE_CHILD_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_VPN_REFRESHES = 0
+
+
+def _track_child_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    with _LIVE_CHILD_PROCS_LOCK:
+        _LIVE_CHILD_PROCS.add(proc)
+
+
+def _untrack_child_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    with _LIVE_CHILD_PROCS_LOCK:
+        _LIVE_CHILD_PROCS.discard(proc)
+
+
+def stop_all_browser_processes() -> int:
+    """Terminate every Chromium/Xvfb subprocess tracked by guided_login."""
+    with _LIVE_CHILD_PROCS_LOCK:
+        procs = list(_LIVE_CHILD_PROCS)
+        _LIVE_CHILD_PROCS.clear()
+    stopped = 0
+    for proc in procs:
         try:
-            proc.terminate()
+            if proc.poll() is None:
+                stopped += 1
+            _terminate_process(proc)
         except Exception:
             pass
+    return stopped
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
     try:
-        proc.wait(timeout=4)
-    except Exception:
+        if proc.poll() is not None:
+            return
         try:
             if os.name != "nt" and hasattr(os, "killpg"):
-                os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                os.killpg(proc.pid, signal.SIGTERM)
             else:
-                proc.kill()
+                proc.terminate()
         except ProcessLookupError:
-            pass
+            return
         except Exception:
             try:
-                proc.kill()
+                proc.terminate()
             except Exception:
                 pass
         try:
-            proc.wait(timeout=2)
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                if os.name != "nt" and hasattr(os, "killpg"):
+                    os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                else:
+                    proc.kill()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+    finally:
+        _untrack_child_proc(proc)
+
+
+def _graceful_close_chromium(
+    client: SimpleCDPClient | None,
+    proc: subprocess.Popen | None,
+) -> None:
+    """Ask Chromium to flush cookies cleanly before falling back to process termination."""
+    if client is not None:
+        try:
+            client.call("Browser.close", timeout=3.0)
         except Exception:
             pass
+        client.close()
+    if proc is not None:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=4)
+            except Exception:
+                pass
+        _terminate_process(proc)
+
+
+# Cap concurrent silent VPN browser refreshes to avoid RAM spikes on bulk sync.
+_VPN_REFRESH_SEM = threading.Semaphore(2)
+
+
+def refresh_vpn_profile_session(
+    *,
+    provider: str,
+    vid: str,
+    profile_dir: str,
+    meta: dict[str, Any] | None = None,
+    configured_chromium: str = "",
+    timeout: float = 25.0,
+    in_page_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Silently reopen a persisted VPN Chromium profile so the site auto-renews its session."""
+    from muse2api.vpn_providers import (
+        PROTON_DEFAULT_API_ORIGIN,
+        SURFSHARK_START_URL,
+        SUPPORTED_VPN_PROVIDERS,
+        SURFSHARK_CHECK_LOGIN_JS,
+        acquire_vpn_profile,
+        build_proton_check_js,
+        clear_chromium_locks,
+        prune_vpn_profile_dir,
+        release_vpn_profile,
+    )
+
+    prov = str(provider or "").strip().lower()
+    if prov not in SUPPORTED_VPN_PROVIDERS:
+        return {"ok": False, "needs_reauth": False, "error": f"Unsupported VPN provider: {provider}"}
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return {"ok": False, "needs_reauth": False, "error": "No saved VPN browser profile"}
+    if is_running_in_docker() and not shutil.which("Xvfb"):
+        return {"ok": False, "needs_reauth": False, "error": "Silent refresh requires Xvfb inside Docker"}
+    chrome_path = detect_chromium(configured_chromium)
+    if not chrome_path:
+        return {"ok": False, "needs_reauth": False, "error": "Chrome/Chromium not found"}
+
+    if not acquire_vpn_profile(vid, timeout=0.0):
+        return {"ok": False, "needs_reauth": False, "error": "VPN browser profile is currently busy"}
+    if not _VPN_REFRESH_SEM.acquire(timeout=30.0):
+        release_vpn_profile(vid)
+        return {"ok": False, "needs_reauth": False, "error": "VPN refresh queue is busy, try again"}
+
+    global _ACTIVE_VPN_REFRESHES
+    with _LIVE_CHILD_PROCS_LOCK:
+        _ACTIVE_VPN_REFRESHES += 1
+
+    provider_title = "Surfshark" if prov == "surfshark" else "Proton VPN"
+    saved_meta = dict(meta or {})
+    api_origin = str(saved_meta.get("api_origin") or PROTON_DEFAULT_API_ORIGIN).rstrip("/")
+    start_url = SURFSHARK_START_URL if prov == "surfshark" else f"{api_origin}/downloads"
+    home_hosts = ("my.surfshark.com",) if prov == "surfshark" else ("account.protonvpn.com", "account.proton.me")
+    cookie_domains = ("surfshark.com",) if prov == "surfshark" else ("proton.me", "protonvpn.com")
+
+    proc: subprocess.Popen | None = None
+    xvfb_proc: subprocess.Popen | None = None
+    browser_cdp: SimpleCDPClient | None = None
+    page_cdp: SimpleCDPClient | None = None
+    current_page_ws = ""
+
+    def _pick_page_ws(port: int) -> str | None:
+        targets = _http_get_json(f"http://127.0.0.1:{port}/json/list", 1.5)
+        pages = [
+            tgt for tgt in (targets if isinstance(targets, list) else [])
+            if isinstance(tgt, dict) and tgt.get("type") == "page" and tgt.get("webSocketDebuggerUrl")
+        ]
+        if not pages:
+            return None
+        for tgt in pages:
+            url = str(tgt.get("url") or "")
+            if any(is_muse_page_url(url, h) for h in home_hosts):
+                return str(tgt["webSocketDebuggerUrl"])
+        return str(pages[0]["webSocketDebuggerUrl"])
+
+    try:
+        clear_chromium_locks(profile_dir)
+        port = allocate_ephemeral_port()
+        proc, xvfb_proc, _ = _launch_interactive_chromium(
+            chrome_path,
+            port,
+            profile_dir,
+            start_url,
+            headless=True,
+        )
+
+        started = time.monotonic()
+        boot_deadline = started + min(12.0, max(8.0, float(timeout)))
+        ws_url: str | None = None
+        page_ws_url: str | None = None
+        while time.monotonic() < boot_deadline:
+            if proc.poll() is not None:
+                return {"ok": False, "needs_reauth": False, "error": "Chromium exited during silent VPN refresh"}
+            try:
+                if not ws_url:
+                    ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", 1.5)
+                    ws_url = ver.get("webSocketDebuggerUrl")
+                if ws_url and not page_ws_url:
+                    page_ws_url = _pick_page_ws(port)
+                if ws_url and page_ws_url:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+        if not ws_url or not page_ws_url:
+            return {"ok": False, "needs_reauth": False, "error": "Timed out starting silent VPN refresh browser"}
+
+        browser_cdp = SimpleCDPClient(ws_url, timeout=10.0)
+        browser_cdp.connect()
+        page_cdp = SimpleCDPClient(page_ws_url, timeout=15.0)
+        page_cdp.connect()
+        current_page_ws = page_ws_url
+
+        poll_started = time.monotonic()
+        deadline = poll_started + max(10.0, float(timeout))
+        login_info: dict[str, Any] | None = None
+        fresh_cookies: dict[str, str] = {}
+        fresh_meta: dict[str, Any] = dict(saved_meta)
+        redirected_to_login = False
+        login_page_hits = 0
+
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            elapsed = time.monotonic() - poll_started
+            try:
+                next_ws = _pick_page_ws(port)
+                if next_ws and next_ws != current_page_ws:
+                    page_cdp.close()
+                    page_cdp = SimpleCDPClient(next_ws, timeout=15.0)
+                    page_cdp.connect()
+                    current_page_ws = next_ws
+
+                if prov == "surfshark":
+                    check = page_cdp.eval_js(SURFSHARK_CHECK_LOGIN_JS, timeout=12.0)
+                    if isinstance(check, dict) and check.get("loggedIn"):
+                        raw = browser_cdp.call("Storage.getCookies", timeout=10.0)
+                        fresh_cookies = GuidedLoginManager._filter_cookies_by_domains(
+                            raw.get("cookies") or [], cookie_domains
+                        )
+                        fresh_meta = {}
+                        login_info = check
+                        break
+                    if isinstance(check, dict) and check.get("reason") == "auth_page":
+                        login_page_hits += 1
+                        if login_page_hits >= 2 and elapsed >= 3.5:
+                            redirected_to_login = True
+                            break
+                    else:
+                        login_page_hits = 0
+                else:
+                    check = page_cdp.eval_js(build_proton_check_js("", ""), timeout=12.0)
+                    if isinstance(check, dict) and check.get("reason") == "missing_uid":
+                        raw = browser_cdp.call("Storage.getCookies", timeout=10.0)
+                        ck_now = GuidedLoginManager._filter_cookies_by_domains(
+                            raw.get("cookies") or [], cookie_domains
+                        )
+                        fallback_uid = ""
+                        for ck_name in ck_now:
+                            if ck_name.startswith("AUTH-") and len(ck_name) > 5:
+                                fallback_uid = ck_name[5:]
+                                break
+                        if not fallback_uid:
+                            fallback_uid = str(saved_meta.get("x_pm_uid") or "")
+                        if fallback_uid:
+                            check = page_cdp.eval_js(build_proton_check_js(fallback_uid, ""), timeout=12.0)
+                    if isinstance(check, dict) and check.get("loggedIn"):
+                        raw = browser_cdp.call("Storage.getCookies", timeout=10.0)
+                        fresh_cookies = GuidedLoginManager._filter_cookies_by_domains(
+                            raw.get("cookies") or [], cookie_domains
+                        )
+                        fresh_meta = {
+                            "x_pm_uid": str(check.get("uid") or saved_meta.get("x_pm_uid") or ""),
+                            "x_pm_appversion": str(check.get("appVersion") or saved_meta.get("x_pm_appversion") or ""),
+                            "api_origin": str(check.get("apiOrigin") or api_origin),
+                        }
+                        login_info = check
+                        break
+                    if isinstance(check, dict) and check.get("reason") == "login_page":
+                        login_page_hits += 1
+                        if login_page_hits >= 2 and elapsed >= 4.0:
+                            redirected_to_login = True
+                            break
+                    else:
+                        login_page_hits = 0
+            except Exception as exc:
+                log.debug("[VPN_REFRESH] %s (%s) transient poll error: %s", vid, prov, exc)
+                try:
+                    next_ws = _pick_page_ws(port)
+                    if next_ws:
+                        page_cdp.close()
+                        page_cdp = SimpleCDPClient(next_ws, timeout=15.0)
+                        page_cdp.connect()
+                        current_page_ws = next_ws
+                except Exception:
+                    pass
+            time.sleep(1.0)
+
+        if not login_info:
+            if proc.poll() is not None and not redirected_to_login:
+                return {"ok": False, "needs_reauth": False, "error": "Chromium exited during silent VPN refresh"}
+            err_msg = (
+                f"{provider_title} session expired, please sign in again"
+                if redirected_to_login
+                else f"{provider_title} session could not be refreshed automatically, please sign in again"
+            )
+            return {"ok": False, "needs_reauth": True, "error": err_msg}
+
+        action_result: Any = None
+        action_error: Exception | None = None
+        if in_page_fn is not None:
+            try:
+                action_result = in_page_fn(page_cdp.eval_js, login_info, fresh_cookies, fresh_meta)
+                try:
+                    raw_after = browser_cdp.call("Storage.getCookies", timeout=10.0)
+                    refreshed_after = GuidedLoginManager._filter_cookies_by_domains(
+                        raw_after.get("cookies") or [], cookie_domains
+                    )
+                    if refreshed_after:
+                        fresh_cookies = refreshed_after
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                action_error = exc
+
+        return {
+            "ok": True,
+            "cookies": fresh_cookies,
+            "meta": fresh_meta,
+            "info": login_info,
+            "action_result": action_result,
+            "action_error": action_error,
+        }
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[VPN_REFRESH] %s (%s) failed: %s", vid, prov, exc)
+        return {"ok": False, "needs_reauth": False, "error": str(exc)}
+    finally:
+        if page_cdp is not None:
+            page_cdp.close()
+        _graceful_close_chromium(browser_cdp, proc)
+        if xvfb_proc is not None:
+            _terminate_process(xvfb_proc)
+        prune_vpn_profile_dir(profile_dir)
+        with _LIVE_CHILD_PROCS_LOCK:
+            _ACTIVE_VPN_REFRESHES = max(0, _ACTIVE_VPN_REFRESHES - 1)
+        _VPN_REFRESH_SEM.release()
+        release_vpn_profile(vid)
 
 
 class GuidedLoginManager:
     """Manages isolated Chromium sessions for interactive Muse.ai login."""
+
+    # Short grace window on viewer disconnect so F5 reload or 1.5s WS reconnects survive,
+    # while closing the tab shuts down Chromium/Xvfb promptly instead of idling until timeout.
+    VIEWER_DISCONNECT_GRACE_SEC = 5.0
 
     def __init__(self) -> None:
         self._sessions: dict[str, dict[str, Any]] = {}
@@ -603,6 +1068,7 @@ class GuidedLoginManager:
         self._clients: dict[str, SimpleCDPClient] = {}
         self._meta: dict[str, dict[str, Any]] = {}
         self._viewers: dict[str, set[Any]] = {}
+        self._disconnect_timers: dict[str, asyncio.Task] = {}
 
     @staticmethod
     def get_capabilities(configured_chromium: str = "") -> dict[str, Any]:
@@ -628,6 +1094,35 @@ class GuidedLoginManager:
             return None
         return dict(session)
 
+    def active_session_count(self) -> int:
+        active_states = {"starting", "waiting_login", "browsing", "saving", "provisioning"}
+        count = sum(1 for s in list(self._sessions.values()) if s.get("status") in active_states)
+        with _LIVE_CHILD_PROCS_LOCK:
+            count += _ACTIVE_VPN_REFRESHES
+        return count
+
+    def _cancel_disconnect_timer(self, session_id: str) -> None:
+        timer = self._disconnect_timers.pop(session_id, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    def shutdown_all_sync(self) -> int:
+        """Cancel all interactive browser sessions and terminate any Chromium/Xvfb children."""
+        active_states = {"starting", "waiting_login", "browsing", "saving", "provisioning"}
+        for sid in list(self._disconnect_timers):
+            self._cancel_disconnect_timer(sid)
+        for sid, session in list(self._sessions.items()):
+            if session.get("status") in active_states:
+                session["cancelled"] = True
+                session["status"] = "cancelled"
+            task = self._tasks.get(sid)
+            if task and not task.done():
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+        return stop_all_browser_processes()
+
     async def _broadcast_to_viewers(self, session_id: str, payload: dict[str, Any]) -> None:
         viewers = list(self._viewers.get(session_id) or [])
         if not viewers:
@@ -646,6 +1141,7 @@ class GuidedLoginManager:
                     bucket.discard(ws)
 
     async def attach_viewer(self, session_id: str, websocket: Any) -> None:
+        self._cancel_disconnect_timer(session_id)
         bucket = self._viewers.setdefault(session_id, set())
         bucket.add(websocket)
         session = self.get_status(session_id)
@@ -663,6 +1159,43 @@ class GuidedLoginManager:
         bucket = self._viewers.get(session_id)
         if bucket is not None:
             bucket.discard(websocket)
+        if bucket:
+            return
+        session = self._sessions.get(session_id)
+        if (
+            not session
+            or not session.get("headless", True)
+            or session.get("cancelled")
+            or session.get("status") not in {"starting", "waiting_login", "browsing"}
+        ):
+            return
+        self._cancel_disconnect_timer(session_id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _close_if_orphaned() -> None:
+            try:
+                await asyncio.sleep(self.VIEWER_DISCONNECT_GRACE_SEC)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._disconnect_timers.get(session_id) is asyncio.current_task():
+                    self._disconnect_timers.pop(session_id, None)
+            if self._viewers.get(session_id):
+                return
+            cur = self._sessions.get(session_id)
+            if (
+                cur
+                and cur.get("headless", True)
+                and not cur.get("cancelled")
+                and cur.get("status") in {"starting", "waiting_login", "browsing"}
+            ):
+                log.info("[GUIDED_LOGIN] Auto-closing session %s after last viewer disconnected", session_id)
+                await self.cancel_session(session_id)
+
+        self._disconnect_timers[session_id] = loop.create_task(_close_if_orphaned())
 
     async def handle_viewer_message(self, session_id: str, msg: dict[str, Any]) -> None:
         if not isinstance(msg, dict):
@@ -692,6 +1225,11 @@ class GuidedLoginManager:
         client = self._clients.get(session_id)
         if not session or not meta or client is None:
             res = {"ok": False, "error": "Browser session is not ready"}
+            await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
+            return res
+
+        if meta.get("mode") == "vpn":
+            res = {"ok": False, "error": "Cookie sync is not supported for VPN sessions"}
             await self._broadcast_to_viewers(session_id, {"type": "sync_result", **res})
             return res
 
@@ -813,7 +1351,7 @@ class GuidedLoginManager:
             else (dict(existing_acc.get("cookies_exp") or {}) if (session_mode == "browse" and existing_acc) else {})
         )
 
-        active_states = {"starting", "waiting_login", "browsing", "saving"}
+        active_states = {"starting", "waiting_login", "browsing", "saving", "provisioning"}
         if session_mode == "browse":
             for active_id, active_session in list(self._sessions.items()):
                 if (
@@ -834,7 +1372,7 @@ class GuidedLoginManager:
             for active_id, active_session in list(self._sessions.items()):
                 if (
                     active_session.get("status") in active_states
-                    and active_session.get("mode", "login") != "browse"
+                    and active_session.get("mode", "login") == "login"
                 ):
                     await self.cancel_session(active_id)
 
@@ -900,18 +1438,478 @@ class GuidedLoginManager:
         self._tasks[session_id] = task
         return dict(self._sessions[session_id])
 
+    async def start_vpn_session(
+        self,
+        *,
+        provider: str,
+        label: str = "",
+        vpn_account_id: str = "",
+        auto_count: int = 0,
+        countries: list[str] | None = None,
+        keepalive: int | None = None,
+        timeout: int = 300,
+        headless: bool | None = None,
+        configured_chromium: str = "",
+        vpn_profiles_dir: str = "",
+        on_connected: Callable[..., Coroutine[Any, Any, dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Open an isolated Chromium session to authenticate Surfshark or Proton VPN in-app."""
+        from muse2api.vpn_providers import PROTON_START_URL, SURFSHARK_START_URL, SUPPORTED_VPN_PROVIDERS
+
+        prov = str(provider or "").strip().lower()
+        if prov not in SUPPORTED_VPN_PROVIDERS:
+            raise ValueError(f"Unsupported VPN provider: {provider}")
+        caps = self.get_capabilities(configured_chromium)
+        if not caps["available"]:
+            raise ValueError("Chrome/Chromium not found")
+
+        effective_headless = is_running_in_docker() if headless is None else bool(headless)
+
+        active_states = {"starting", "waiting_login", "browsing", "saving", "provisioning"}
+        for active_id, active_session in list(self._sessions.items()):
+            if (
+                active_session.get("status") in active_states
+                and active_session.get("mode") == "vpn"
+            ):
+                await self.cancel_session(active_id)
+
+        session_id = uuid.uuid4().hex[:12]
+        access_token = secrets.token_urlsafe(24)
+        self._secrets[session_id] = access_token
+        self._viewers[session_id] = set()
+        self._meta[session_id] = {
+            "mode": "vpn",
+            "provider": prov,
+            "vpn_account_id": str(vpn_account_id or "").strip(),
+            "label": str(label or "").strip(),
+        }
+        start_url = SURFSHARK_START_URL if prov == "surfshark" else PROTON_START_URL
+        clamped_timeout = max(60, min(900, int(timeout)))
+        provider_title = "Surfshark" if prov == "surfshark" else "Proton VPN"
+        self._sessions[session_id] = {
+            "session_id": session_id,
+            "mode": "vpn",
+            "provider": prov,
+            "status": "starting",
+            "message": f"Đang mở trình duyệt kết nối {provider_title}...",
+            "vpn_account_id": str(vpn_account_id or "").strip() or None,
+            "label": str(label or "").strip() or provider_title,
+            "auto_count": max(0, int(auto_count)),
+            "countries": list(countries or []),
+            "keepalive": keepalive,
+            "error": None,
+            "cancelled": False,
+            "url": start_url,
+            "login_url": f"/guided-login/{session_id}?token={access_token}" if effective_headless else "",
+            "headless": effective_headless,
+            "vpn_account": None,
+            "added_count": 0,
+            "ok_count": 0,
+            "auto_disabled_count": 0,
+            "errors": [],
+        }
+        task = asyncio.create_task(
+            self._run_vpn_session(
+                session_id=session_id,
+                chrome_path=str(caps["chrome_path"]),
+                provider=prov,
+                start_url=start_url,
+                timeout=clamped_timeout,
+                headless=effective_headless,
+                vpn_profiles_dir=vpn_profiles_dir,
+                on_connected=on_connected,
+            )
+        )
+        self._tasks[session_id] = task
+        return dict(self._sessions[session_id])
+
+    @staticmethod
+    def _filter_cookies_by_domains(
+        cdp_cookies: list[dict[str, Any]], domains: tuple[str, ...]
+    ) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for item in cdp_cookies or []:
+            if not isinstance(item, dict):
+                continue
+            dom = str(item.get("domain") or "").strip().lstrip(".").lower()
+            if not any(dom == d or dom.endswith("." + d) for d in domains):
+                continue
+            name = str(item.get("name") or "").strip()
+            if name and name not in out:
+                out[name] = str(item.get("value") or "")
+        return out
+
+    async def _run_vpn_session(
+        self,
+        *,
+        session_id: str,
+        chrome_path: str,
+        provider: str,
+        start_url: str,
+        timeout: int,
+        headless: bool,
+        vpn_profiles_dir: str = "",
+        on_connected: Callable[..., Coroutine[Any, Any, dict[str, Any]]] | None = None,
+    ) -> None:
+        from muse2api.vpn_providers import (
+            PROTON_DEFAULT_API_ORIGIN,
+            SURFSHARK_CHECK_LOGIN_JS,
+            acquire_vpn_profile,
+            build_proton_check_js,
+            clear_chromium_locks,
+            prune_vpn_profile_dir,
+            release_vpn_profile,
+            save_vpn_profile_from_staging,
+            vpn_profile_dir_for,
+        )
+
+        session = self._sessions[session_id]
+        provider_title = "Surfshark" if provider == "surfshark" else "Proton VPN"
+        home_hosts = ("my.surfshark.com",) if provider == "surfshark" else ("account.protonvpn.com", "account.proton.me")
+        cookie_domains = ("surfshark.com",) if provider == "surfshark" else ("proton.me", "protonvpn.com")
+
+        existing_vid = str(session.get("vpn_account_id") or "").strip()
+        using_existing_profile = False
+        locked_vid = ""
+        profile_saved = False
+        if vpn_profiles_dir:
+            os.makedirs(vpn_profiles_dir, exist_ok=True)
+            try:
+                os.chmod(vpn_profiles_dir, 0o700)
+            except OSError:
+                pass
+            if existing_vid:
+                try:
+                    existing_dir = vpn_profile_dir_for(vpn_profiles_dir, existing_vid)
+                    if os.path.isdir(existing_dir) and await asyncio.to_thread(acquire_vpn_profile, existing_vid, 10.0):
+                        locked_vid = existing_vid
+                        clear_chromium_locks(existing_dir)
+                        profile_dir = existing_dir
+                        using_existing_profile = True
+                except Exception as exc:
+                    log.debug("Could not reuse existing VPN profile %s: %s", existing_vid, exc)
+            if not using_existing_profile:
+                profile_dir = tempfile.mkdtemp(prefix=f".tmp-{provider}-", dir=vpn_profiles_dir)
+        else:
+            profile_dir = tempfile.mkdtemp(prefix=f"muse2api-vpn-{provider}-")
+
+        port = allocate_ephemeral_port()
+        proc: subprocess.Popen | None = None
+        xvfb_proc: subprocess.Popen | None = None
+        client: SimpleCDPClient | None = None
+        bridge: CDPPageBridge | None = None
+        current_page_ws: str | None = None
+        captured_meta: dict[str, str] = {
+            "x_pm_uid": "",
+            "x_pm_appversion": "",
+            "api_origin": PROTON_DEFAULT_API_ORIGIN if provider == "proton" else "",
+        }
+
+        async def _close_browser_and_persist(*, persist_vid: str = "") -> None:
+            nonlocal bridge, client, proc, xvfb_proc, profile_saved
+            if bridge is not None:
+                await bridge.close()
+                bridge = None
+            if client is not None or proc is not None:
+                await asyncio.to_thread(_graceful_close_chromium, client, proc)
+                client = None
+                proc = None
+            if xvfb_proc is not None:
+                await asyncio.to_thread(_terminate_process, xvfb_proc)
+                xvfb_proc = None
+            if persist_vid and vpn_profiles_dir:
+                saved_path = await asyncio.to_thread(
+                    save_vpn_profile_from_staging,
+                    profile_dir,
+                    vpn_profiles_dir,
+                    persist_vid,
+                    already_locked=(locked_vid == persist_vid),
+                )
+                if saved_path:
+                    profile_saved = True
+
+        async def _push_status() -> None:
+            await self._broadcast_to_viewers(session_id, {"type": "status", **session})
+
+        async def _on_network_request(params: dict[str, Any]) -> None:
+            if provider != "proton":
+                return
+            req = params.get("request") or {}
+            url = str(req.get("url") or "")
+            if "/api/" not in url:
+                return
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme == "https" and (host == "account.protonvpn.com" or host == "account.proton.me" or host.endswith(".protonvpn.com") or host.endswith(".proton.me")):
+                captured_meta["api_origin"] = f"{parsed.scheme}://{parsed.netloc}"
+            raw_hdrs = req.get("headers") or {}
+            low_hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items() if v is not None}
+            if low_hdrs.get("x-pm-uid"):
+                captured_meta["x_pm_uid"] = low_hdrs["x-pm-uid"].strip()
+            if low_hdrs.get("x-pm-appversion"):
+                captured_meta["x_pm_appversion"] = low_hdrs["x-pm-appversion"].strip()
+
+        def _is_home(url: str) -> bool:
+            return any(is_muse_page_url(url, h) for h in home_hosts)
+
+        try:
+            proc, xvfb_proc, xvfb_display = await asyncio.to_thread(
+                _launch_interactive_chromium,
+                chrome_path,
+                port,
+                profile_dir,
+                start_url,
+                headless=headless,
+            )
+
+            deadline = time.monotonic() + max(60, int(timeout))
+            ws_url: str | None = None
+            page_ws_url: str | None = None
+
+            while time.monotonic() < deadline and not session["cancelled"]:
+                if proc.poll() is not None:
+                    raise RuntimeError("Trình duyệt đã đóng trước khi hoàn tất đăng nhập VPN")
+                try:
+                    if not ws_url:
+                        version = await asyncio.to_thread(
+                            _http_get_json, f"http://127.0.0.1:{port}/json/version", 1.5
+                        )
+                        ws_url = version.get("webSocketDebuggerUrl")
+                    if ws_url and not page_ws_url:
+                        targets = await asyncio.to_thread(
+                            _http_get_json, f"http://127.0.0.1:{port}/json/list", 1.5
+                        )
+                        for tgt in targets if isinstance(targets, list) else []:
+                            if (
+                                isinstance(tgt, dict)
+                                and tgt.get("type") == "page"
+                                and tgt.get("webSocketDebuggerUrl")
+                            ):
+                                page_ws_url = str(tgt["webSocketDebuggerUrl"])
+                                break
+                    if ws_url and page_ws_url:
+                        break
+                except Exception:
+                    await asyncio.sleep(0.35)
+
+            if session["cancelled"]:
+                return
+            if not ws_url or not page_ws_url:
+                raise TimeoutError(f"Khởi động trình duyệt quá thời gian ({timeout}s)")
+
+            client = SimpleCDPClient(ws_url, timeout=10.0)
+            await asyncio.to_thread(client.connect)
+            self._clients[session_id] = client
+
+            async def _on_frame(frame_payload: dict[str, Any]) -> None:
+                await self._broadcast_to_viewers(session_id, frame_payload)
+
+            async def _on_url_change(new_url: str) -> None:
+                if new_url != session.get("url"):
+                    session["url"] = new_url
+                    await _push_status()
+
+            current_page_ws = page_ws_url
+            bridge = CDPPageBridge(
+                page_ws_url,
+                on_frame=_on_frame,
+                on_url_change=_on_url_change,
+                on_network_request=_on_network_request if provider == "proton" else None,
+                screencast=headless,
+                override_metrics=not bool(xvfb_display),
+            )
+            await bridge.start()
+            self._bridges[session_id] = bridge
+
+            session["status"] = "waiting_login"
+            session["message"] = (
+                f"Hãy đăng nhập {provider_title} trên màn hình..."
+                if headless
+                else f"Đã mở cửa sổ Chrome trên máy, hãy đăng nhập {provider_title}..."
+            )
+            await _push_status()
+
+            login_info: dict[str, Any] | None = None
+            captured_cookies: dict[str, str] = {}
+
+            while time.monotonic() < deadline and not session["cancelled"]:
+                if proc.poll() is not None:
+                    raise RuntimeError("Trình duyệt đã đóng trước khi hoàn tất đăng nhập VPN")
+                try:
+                    targets = await asyncio.to_thread(
+                        _http_get_json, f"http://127.0.0.1:{port}/json/list", 1.5
+                    )
+                except Exception:
+                    targets = []
+
+                pages = [
+                    tgt
+                    for tgt in (targets if isinstance(targets, list) else [])
+                    if isinstance(tgt, dict)
+                    and tgt.get("type") == "page"
+                    and tgt.get("webSocketDebuggerUrl")
+                ]
+                if pages:
+                    preferred = None
+                    if len(pages) > 1:
+                        external = [
+                            p for p in pages
+                            if p.get("url") and not _is_home(str(p.get("url")))
+                            and not str(p.get("url")).startswith("about:")
+                        ]
+                        if external:
+                            preferred = external[-1]
+                    if preferred is None:
+                        home_pages = [p for p in pages if _is_home(str(p.get("url") or ""))]
+                        preferred = home_pages[0] if home_pages else pages[0]
+
+                    target_ws = str(preferred["webSocketDebuggerUrl"])
+                    target_url = str(preferred.get("url") or "")
+                    if target_ws != current_page_ws:
+                        current_page_ws = target_ws
+                        try:
+                            await bridge.switch_target(target_ws)
+                        except Exception as exc:
+                            log.debug("VPN login switch_target failed: %s", exc)
+                    if target_url and target_url != session.get("url"):
+                        session["url"] = target_url
+                        await _push_status()
+
+                cur_url = str(session.get("url") or "")
+                parsed_cur = urlparse(cur_url)
+                on_home = _is_home(cur_url)
+                on_auth_path = parsed_cur.path.startswith("/auth") or parsed_cur.path.startswith("/login")
+
+                if on_home and not on_auth_path:
+                    try:
+                        if provider == "surfshark":
+                            check = await bridge.eval_js(SURFSHARK_CHECK_LOGIN_JS, timeout=15.0)
+                            if isinstance(check, dict) and check.get("loggedIn"):
+                                raw = await asyncio.to_thread(client.call, "Storage.getCookies")
+                                captured_cookies = self._filter_cookies_by_domains(
+                                    raw.get("cookies") or [], cookie_domains
+                                )
+                                login_info = check
+                                break
+                        else:
+                            raw = await asyncio.to_thread(client.call, "Storage.getCookies")
+                            captured_cookies = self._filter_cookies_by_domains(
+                                raw.get("cookies") or [], cookie_domains
+                            )
+                            if not captured_meta["x_pm_uid"]:
+                                for ck_name in captured_cookies:
+                                    if ck_name.startswith("AUTH-") and len(ck_name) > 5:
+                                        captured_meta["x_pm_uid"] = ck_name[5:]
+                                        break
+                            check = await bridge.eval_js(
+                                build_proton_check_js(
+                                    captured_meta["x_pm_uid"],
+                                    captured_meta["x_pm_appversion"],
+                                ),
+                                timeout=15.0,
+                            )
+                            if isinstance(check, dict) and check.get("loggedIn"):
+                                if check.get("uid"):
+                                    captured_meta["x_pm_uid"] = str(check["uid"])
+                                if check.get("appVersion"):
+                                    captured_meta["x_pm_appversion"] = str(check["appVersion"])
+                                if check.get("apiOrigin"):
+                                    captured_meta["api_origin"] = str(check["apiOrigin"])
+                                login_info = check
+                                break
+                    except Exception as exc:
+                        log.debug("VPN login poll ignored transient error: %s", exc)
+                await asyncio.sleep(2.0)
+
+            if session["cancelled"]:
+                return
+            if not login_info:
+                raise TimeoutError(f"Đăng nhập {provider_title} quá thời gian ({timeout}s)")
+
+            session["status"] = "provisioning"
+            session["message"] = (
+                f"Đã xác thực {provider_title}, đang lưu phiên và tạo cấu hình WireGuard..."
+                if int(session.get("auto_count") or 0) > 0
+                else f"Đã xác thực {provider_title}, đang lưu tài khoản..."
+            )
+            await _push_status()
+
+            if on_connected is not None:
+                res = await on_connected(
+                    bridge=bridge,
+                    cookies=captured_cookies,
+                    info=login_info,
+                    meta=dict(captured_meta),
+                    session=session,
+                )
+                if isinstance(res, dict) and res.get("ok") is False:
+                    if res.get("vpn_account") and isinstance(res["vpn_account"], dict):
+                        session["vpn_account"] = res["vpn_account"]
+                        session["vpn_account_id"] = res["vpn_account"].get("id")
+                    err_msg = str(res.get("error") or f"Không thể hoàn tất cấu hình {provider_title}")
+                    await _close_browser_and_persist(persist_vid=str(session.get("vpn_account_id") or ""))
+                    session["status"] = "failed"
+                    session["error"] = err_msg
+                    session["message"] = err_msg
+                    await _push_status()
+                    await asyncio.sleep(1.5)
+                    return
+                if isinstance(res, dict):
+                    for key in ("vpn_account", "added_count", "ok_count", "auto_disabled_count", "errors"):
+                        if key in res:
+                            session[key] = res[key]
+                    if res.get("vpn_account") and isinstance(res["vpn_account"], dict):
+                        session["vpn_account_id"] = res["vpn_account"].get("id")
+                    session["message"] = str(res.get("message") or f"Đã kết nối {provider_title}")
+            else:
+                session["message"] = f"Đã kết nối {provider_title}"
+
+            await _close_browser_and_persist(persist_vid=str(session.get("vpn_account_id") or ""))
+            session["status"] = "succeeded"
+            await _push_status()
+            await asyncio.sleep(1.5)
+        except asyncio.CancelledError:
+            session["status"] = "cancelled"
+            session["message"] = f"Đã hủy kết nối {provider_title}"
+            await _push_status()
+        except Exception as exc:
+            log.warning("[VPN_LOGIN] Session %s (%s) failed: %s", session_id, provider, exc)
+            if not session["cancelled"]:
+                session["status"] = "failed"
+                session["error"] = str(exc)
+                session["message"] = f"Kết nối {provider_title} thất bại: {exc}"
+                await _push_status()
+        finally:
+            try:
+                self._bridges.pop(session_id, None)
+                self._clients.pop(session_id, None)
+                self._meta.pop(session_id, None)
+                await _close_browser_and_persist()
+                if using_existing_profile:
+                    await asyncio.to_thread(prune_vpn_profile_dir, profile_dir)
+                elif not profile_saved:
+                    shutil.rmtree(profile_dir, ignore_errors=True)
+            finally:
+                if locked_vid:
+                    release_vpn_profile(locked_vid)
+                self._cancel_disconnect_timer(session_id)
+                self._tasks.pop(session_id, None)
+
     async def cancel_session(self, session_id: str) -> bool:
+        self._cancel_disconnect_timer(session_id)
         session = self._sessions.get(session_id)
         if not session:
             return False
         session["cancelled"] = True
-        if session["status"] in {"starting", "waiting_login", "browsing", "saving"}:
+        if session["status"] in {"starting", "waiting_login", "browsing", "saving", "provisioning"}:
             session["status"] = "cancelled"
-            session["message"] = (
-                "Browser session closed"
-                if session.get("mode") == "browse"
-                else "Guided login cancelled"
-            )
+            mode = session.get("mode")
+            if mode == "browse":
+                session["message"] = "Browser session closed"
+            elif mode == "vpn":
+                session["message"] = "Đã hủy kết nối VPN"
+            else:
+                session["message"] = "Guided login cancelled"
             await self._broadcast_to_viewers(session_id, {"type": "status", **session})
         task = self._tasks.get(session_id)
         if task and not task.done():
@@ -990,6 +1988,7 @@ class GuidedLoginManager:
         profile_dir = tempfile.mkdtemp(prefix="muse2api-guided-")
         port = allocate_ephemeral_port()
         proc: subprocess.Popen | None = None
+        xvfb_proc: subprocess.Popen | None = None
         client: SimpleCDPClient | None = None
         bridge: CDPPageBridge | None = None
         relay: HTTPProxyRelay | None = None
@@ -1000,41 +1999,22 @@ class GuidedLoginManager:
 
         try:
             launch_url = "about:blank" if (session_mode == "browse" and initial_cookies) else start_url
-            cmd = [
-                chrome_path,
-                f"--remote-debugging-port={port}",
-                "--remote-allow-origins=*",
-                f"--user-data-dir={profile_dir}",
-                "--window-size=1280,820",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-            ]
+            extra_args: list[str] = []
             if proxy:
                 relay = HTTPProxyRelay(proxy)
-                cmd.extend([
+                extra_args.extend([
                     f"--proxy-server={relay.url}",
                     "--proxy-bypass-list=<-loopback>",
                 ])
-            if headless:
-                cmd.extend(["--headless=new", "--disable-gpu"])
-                if is_running_in_docker() or os.environ.get("CI") == "true":
-                    cmd.append("--no-sandbox")
-            cmd.append(launch_url)
-
-            popen_kwargs: dict[str, Any] = {
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-            }
-            if os.name == "nt":
-                flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                if headless:
-                    flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                popen_kwargs["creationflags"] = flags
-            else:
-                popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+            proc, xvfb_proc, xvfb_display = await asyncio.to_thread(
+                _launch_interactive_chromium,
+                chrome_path,
+                port,
+                profile_dir,
+                launch_url,
+                headless=headless,
+                extra_args=extra_args,
+            )
 
             deadline = time.monotonic() + max(30, int(timeout))
             ws_url: str | None = None
@@ -1092,6 +2072,7 @@ class GuidedLoginManager:
                 page_ws_url,
                 on_frame=_on_frame,
                 on_url_change=_on_url_change,
+                override_metrics=not bool(xvfb_display),
             )
             await bridge.start()
             self._bridges[session_id] = bridge
@@ -1305,12 +2286,15 @@ class GuidedLoginManager:
                 client.close()
             if proc is not None:
                 await asyncio.to_thread(_terminate_process, proc)
+            if xvfb_proc is not None:
+                await asyncio.to_thread(_terminate_process, xvfb_proc)
             if relay is not None:
                 try:
                     relay.close()
                 except Exception:
                     pass
             shutil.rmtree(profile_dir, ignore_errors=True)
+            self._cancel_disconnect_timer(session_id)
             self._tasks.pop(session_id, None)
 
 

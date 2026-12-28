@@ -3,6 +3,7 @@ export type Lang = "vi" | "en"
 export type AdminTab =
   | "pool"
   | "proxies"
+  | "vpn"
   | "tasks"
   | "media"
   | "play"
@@ -117,6 +118,10 @@ export interface RuntimeSettings {
   video_hedge: boolean
   busy_retries: number
   keepalive_disabled_accounts: boolean
+  keepalive_interval_min?: number
+  auto_relogin_batch_size?: number
+  auto_relogin_cooldown_hours?: number
+  save_media?: boolean
   media_retention_days: number
   max_tasks: number
   public_base: string
@@ -203,15 +208,73 @@ export interface ProxyPoolEntry {
   endpoint?: string | null
   enabled?: boolean
   running?: boolean
+  vpn_account_id?: string
+  vpn_provider?: "surfshark" | "proton" | string
+  vpn_key_name?: string
   status?: ProxyPoolStatus | null
   assigned_accounts?: Array<{ id: string; label: string }>
 }
 
+export interface VpnAccountEntry {
+  id: string
+  provider: "surfshark" | "proton"
+  label: string
+  account_email?: string
+  plan?: string
+  max_connections: number
+  recommended_limit: number
+  max_tier: number
+  max_keys: number
+  remote_keys_count: number
+  proxy_count: number
+  enabled_proxy_count: number
+  healthy_proxy_count: number
+  has_profile?: boolean
+  subscription_expires_at?: number | null
+  subscription_renew?: boolean | null
+  subscription_delinquent?: number
+  subscription_expires_manual?: boolean
+  subscription_note?: string
+  status: "connected" | "needs_reauth" | string
+  last_error?: string
+  created_at?: number | null
+  updated_at?: number | null
+}
+
+export interface VpnAccountsResponse {
+  ok?: boolean
+  vpn_accounts: VpnAccountEntry[]
+}
+
+export interface VpnConnectStatus {
+  session_id?: string
+  mode?: string
+  provider?: "surfshark" | "proton"
+  status?: string
+  message?: string
+  error?: string
+  login_url?: string
+  vpn_account_id?: string
+  vpn_account?: VpnAccountEntry
+  added_count?: number
+  ok_count?: number
+  auto_disabled_count?: number
+  needs_reauth?: boolean
+  errors?: string[]
+  proxies?: ProxyPoolEntry[]
+  vpn_accounts?: VpnAccountEntry[]
+  stats?: ProxyPoolResponse["stats"]
+}
+
 export interface ProxyPoolResponse {
   proxies: ProxyPoolEntry[]
+  vpn_accounts?: VpnAccountEntry[]
+  in_docker?: boolean
+  vpn_login_available?: boolean
   wireproxy_available?: boolean
   port_range?: [number, number]
   max_accounts_per_proxy?: number
+  sweep_interval_minutes?: number
   stats?: {
     total?: number
     enabled?: number
@@ -259,6 +322,23 @@ export interface TaskItem {
     url?: string
     bytes?: number
   } | null
+}
+
+export interface TaskStats {
+  total: number
+  succeeded: number
+  processing: number
+  queued: number
+  failed: number
+}
+
+export interface TasksResponse {
+  tasks?: TaskItem[]
+  total?: number
+  filtered?: number
+  offset?: number
+  limit?: number
+  stats?: TaskStats
 }
 
 export interface MediaItem {

@@ -227,6 +227,35 @@ def main() -> None:
             "@@ -20 +20 @@\n+Added new Gemini endpoint documentation.\n"
         )
 
+        # 7. Release notes render clean bilingual bullets, sub-bullets, inline code, and optional changelog link.
+        (tmp / "version.json").write_text(json.dumps({
+            "version": "2.3.0",
+            "updated_at": "2026-12-28",
+            "repo": "https://github.com/HadesDev99/muse2api",
+            "highlights": ["2.3.0: latest"],
+            "highlights_en": [
+                "2.3.0: adds VPN manager (one-click login, automated WireGuard setup, and 4-layer IP verification); persists profiles under data/vpn-profiles/ with PATCH /admin/vpn-accounts/{id}.",
+                "2.2.1: fixes /health check; keeps MUSE2API_KEY locked.",
+            ],
+            "highlights_vi": [
+                "2.3.0: bổ sung quản lý VPN (đăng nhập 1 chạm, tự động sinh WireGuard, và kiểm tra IP 4 lớp); lưu hồ sơ tại data/vpn-profiles/ với PATCH /admin/vpn-accounts/{id}.",
+                "2.2.1: sửa lỗi kiểm tra /health; giữ nguyên MUSE2API_KEY.",
+            ],
+        }), encoding="utf-8")
+        notes_latest = release.render_release_notes("2.3.0", root=tmp)
+        assert "## Muse2API v2.3.0" in notes_latest
+        assert "- Bổ sung quản lý VPN:\n  - Đăng nhập 1 chạm, tự động sinh WireGuard, và kiểm tra IP 4 lớp." in notes_latest
+        assert "- Adds VPN manager:\n  - One-click login, automated WireGuard setup, and 4-layer IP verification." in notes_latest
+        assert "`data/vpn-profiles/`" in notes_latest
+        assert "`PATCH /admin/vpn-accounts/{id}`" in notes_latest
+        assert "Full Changelog" not in notes_latest
+
+        notes_old = release.render_release_notes("2.2.1", root=tmp, prev_tag="v2.2.0")
+        assert "## Muse2API v2.2.1" in notes_old
+        assert "- Sửa lỗi kiểm tra `/health`." in notes_old
+        assert "- Giữ nguyên `MUSE2API_KEY`." in notes_old
+        assert "**Full Changelog**: https://github.com/HadesDev99/muse2api/compare/v2.2.0...v2.2.1" in notes_old
+
     print("PASS: release tooling version sync, docs sync gate, dependency safety, highlight, and PR-first checks")
 
 
