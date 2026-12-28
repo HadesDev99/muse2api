@@ -52,6 +52,7 @@ PROTON_DEFAULT_API_ORIGIN = "https://account.protonvpn.com"
 PROTON_DEFAULT_PLUS_MAX = 10
 PROTON_DEFAULT_FREE_MAX = 1
 PROTON_MAX_BATCH = 20
+PROTON_DELINQUENT_GRACE_DAYS = 14
 
 WG_PORT = 51820
 
@@ -1109,6 +1110,7 @@ def build_proton_check_js(uid: str = "", app_version: str = "") -> str:
     }}
     const data = await r.json();
     const vpn = (data && data.VPN) || {{}};
+    const delinquent = Number((data && data.Delinquent) || 0);
     let email = '';
     try {{
       const ur = await fetch('/api/core/v4/users', {{ credentials: 'include', headers: hdrs }});
@@ -1153,6 +1155,25 @@ def build_proton_check_js(uid: str = "", app_version: str = "") -> str:
         if (sr.status === 422) break;
       }} catch {{}}
     }}
+    let subGraceEnd = null;
+    if (delinquent > 0) {{
+      for (const invPath of ['/api/payments/v5/invoices', '/api/payments/v4/invoices']) {{
+        try {{
+          const ir = await fetch(invPath, {{ credentials: 'include', headers: hdrs }});
+          if (ir.ok) {{
+            const idata = await ir.json();
+            const invs = Array.isArray(idata && idata.Invoices) ? idata.Invoices : [];
+            const unpaid = invs.filter(x => x && (Number(x.State) === 0 || Number(x.AmountDue || 0) > Number(x.AmountCharged || 0)));
+            const dueTimes = unpaid.map(x => Number(x.DueTime || x.CreateTime || 0)).filter(t => t > 946684800);
+            if (dueTimes.length > 0) {{
+              subGraceEnd = Math.min(...dueTimes) + ({PROTON_DELINQUENT_GRACE_DAYS} * 86400);
+            }}
+            break;
+          }}
+          if (ir.status === 422) break;
+        }} catch {{}}
+      }}
+    }}
     const rawMaxConnect = Number(vpn.MaxConnect || 1);
     const maxConnect = vpn.BrowserExtension && rawMaxConnect > 1 ? rawMaxConnect - 1 : rawMaxConnect;
     return {{
@@ -1167,6 +1188,8 @@ def build_proton_check_js(uid: str = "", app_version: str = "") -> str:
       certsCount,
       subscriptionExpiresAt: subExpiresAt,
       subscriptionRenew: subRenew,
+      subscriptionDelinquent: delinquent,
+      subscriptionGraceEnd: subGraceEnd,
     }};
   }} catch (e) {{
     return {{ loggedIn: false, error: String(e) }};
@@ -1323,7 +1346,9 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=resp.status_code)
     if resp.status_code >= 400:
         raise VpnProviderError(f"Proton API error HTTP {resp.status_code}", status_code=resp.status_code)
-    vpn = (resp.json() or {}).get("VPN") or {}
+    v2_data = resp.json() or {}
+    vpn = v2_data.get("VPN") or {}
+    delinquent = max(0, int(v2_data.get("Delinquent") or 0))
     email = ""
     try:
         ur = _proton_request_with_version_retry("get", f"{api_origin}/api/core/v4/users", cookies, meta, timeout=timeout)
@@ -1377,6 +1402,33 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
                 break
         except Exception:  # noqa: BLE001
             break
+    sub_grace_end: int | None = None
+    if delinquent > 0:
+        for inv_path in ("/api/payments/v5/invoices", "/api/payments/v4/invoices"):
+            try:
+                ir = _proton_request_with_version_retry("get", f"{api_origin}{inv_path}", cookies, meta, timeout=timeout)
+                if ir.status_code == 200:
+                    invs = (ir.json() or {}).get("Invoices") or []
+                    due_times: list[int] = []
+                    for inv in invs:
+                        if not isinstance(inv, dict):
+                            continue
+                        is_unpaid = (
+                            inv.get("State") == 0
+                            or int(inv.get("AmountDue") or 0) > int(inv.get("AmountCharged") or 0)
+                        )
+                        if not is_unpaid:
+                            continue
+                        due_ts = parse_subscription_expiry(inv.get("DueTime") or inv.get("CreateTime"))
+                        if due_ts is not None:
+                            due_times.append(due_ts)
+                    if due_times:
+                        sub_grace_end = min(due_times) + PROTON_DELINQUENT_GRACE_DAYS * 86400
+                    break
+                if ir.status_code == 422:
+                    break
+            except Exception:  # noqa: BLE001
+                break
     raw_max_conn = int(vpn.get("MaxConnect") or 1)
     max_conn = raw_max_conn - 1 if vpn.get("BrowserExtension") and raw_max_conn > 1 else raw_max_conn
     return {
@@ -1387,6 +1439,8 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
         "certsCount": certs_count,
         "subscriptionExpiresAt": sub_expires_at,
         "subscriptionRenew": sub_renew,
+        "subscriptionDelinquent": delinquent,
+        "subscriptionGraceEnd": sub_grace_end,
     }
 
 
@@ -1704,10 +1758,24 @@ class VpnAccountManager:
         *,
         expires_at: Any = None,
         renew: Any = None,
+        delinquent: Any = None,
+        grace_end: Any = None,
     ) -> None:
-        parsed_exp = parse_subscription_expiry(expires_at)
-        if parsed_exp is not None and not target.get("subscription_expires_manual"):
-            target["subscription_expires_at"] = parsed_exp
+        delinq = max(0, int(target.get("subscription_delinquent") or 0))
+        if delinquent is not None:
+            try:
+                delinq = max(0, int(delinquent))
+            except (TypeError, ValueError):
+                delinq = 0
+            target["subscription_delinquent"] = delinq
+        if not target.get("subscription_expires_manual"):
+            if delinq > 0:
+                parsed_grace = parse_subscription_expiry(grace_end)
+                target["subscription_expires_at"] = parsed_grace
+            else:
+                parsed_exp = parse_subscription_expiry(expires_at)
+                if parsed_exp is not None:
+                    target["subscription_expires_at"] = parsed_exp
         parsed_renew = _parse_optional_bool(renew)
         if parsed_renew is not None:
             target["subscription_renew"] = parsed_renew
@@ -1726,6 +1794,8 @@ class VpnAccountManager:
         remote_keys_count: int = 0,
         subscription_expires_at: Any = None,
         subscription_renew: Any = None,
+        subscription_delinquent: Any = None,
+        subscription_grace_end: Any = None,
         subscription_note: str | None = None,
         cookies: dict[str, str] | None = None,
         meta: dict[str, Any] | None = None,
@@ -1769,6 +1839,8 @@ class VpnAccountManager:
                     target,
                     expires_at=subscription_expires_at,
                     renew=subscription_renew,
+                    delinquent=subscription_delinquent,
+                    grace_end=subscription_grace_end,
                 )
                 if subscription_note is not None:
                     target["subscription_note"] = str(subscription_note).strip()
@@ -1796,8 +1868,9 @@ class VpnAccountManager:
                 "max_tier": int(max_tier),
                 "max_keys": int(default_max_keys),
                 "remote_keys_count": int(remote_keys_count),
-                "subscription_expires_at": parse_subscription_expiry(subscription_expires_at),
-                "subscription_renew": _parse_optional_bool(subscription_renew),
+                "subscription_expires_at": None,
+                "subscription_renew": None,
+                "subscription_delinquent": 0,
                 "subscription_expires_manual": False,
                 "subscription_note": str(subscription_note or "").strip(),
                 "cookies": dict(cookies or {}),
@@ -1807,6 +1880,13 @@ class VpnAccountManager:
                 "created_at": now_ts,
                 "updated_at": now_ts,
             }
+            self._apply_auto_subscription(
+                entry,
+                expires_at=subscription_expires_at,
+                renew=subscription_renew,
+                delinquent=subscription_delinquent,
+                grace_end=subscription_grace_end,
+            )
             self.accounts.append(entry)
             self._save()
             return dict(entry)
@@ -1937,6 +2017,7 @@ class VpnAccountManager:
             "has_profile": self.has_profile(str(vid or "")),
             "subscription_expires_at": acc.get("subscription_expires_at"),
             "subscription_renew": acc.get("subscription_renew"),
+            "subscription_delinquent": int(acc.get("subscription_delinquent") or 0),
             "subscription_expires_manual": bool(acc.get("subscription_expires_manual")),
             "subscription_note": acc.get("subscription_note") or "",
             "status": acc.get("status") or "connected",
@@ -1949,11 +2030,25 @@ class VpnAccountManager:
         with self._lock:
             return [self.public_account(a, proxy_entries) for a in self.accounts]
 
-    def _update_subscription_fields(self, vid: str, *, expires_at: Any = None, renew: Any = None) -> dict | None:
+    def _update_subscription_fields(
+        self,
+        vid: str,
+        *,
+        expires_at: Any = None,
+        renew: Any = None,
+        delinquent: Any = None,
+        grace_end: Any = None,
+    ) -> dict | None:
         with self._lock:
             for acc in self.accounts:
                 if acc.get("id") == vid:
-                    self._apply_auto_subscription(acc, expires_at=expires_at, renew=renew)
+                    self._apply_auto_subscription(
+                        acc,
+                        expires_at=expires_at,
+                        renew=renew,
+                        delinquent=delinquent,
+                        grace_end=grace_end,
+                    )
                     self._save()
                     return dict(acc)
         return None
@@ -2006,6 +2101,8 @@ class VpnAccountManager:
                         vid,
                         expires_at=info.get("subscriptionExpiresAt"),
                         renew=info.get("subscriptionRenew"),
+                        delinquent=info.get("subscriptionDelinquent"),
+                        grace_end=info.get("subscriptionGraceEnd"),
                     ) or updated
                 else:
                     raise VpnProviderError(f"Unsupported VPN provider: {prov}")
@@ -2062,6 +2159,8 @@ class VpnAccountManager:
                     vid,
                     expires_at=info.get("subscriptionExpiresAt"),
                     renew=info.get("subscriptionRenew"),
+                    delinquent=info.get("subscriptionDelinquent"),
+                    grace_end=info.get("subscriptionGraceEnd"),
                 ) or updated
             return {"ok": True, "account": updated, "refreshed": True}
 

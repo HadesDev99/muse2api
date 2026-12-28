@@ -1094,6 +1094,55 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
             info = proton_get_info_http({"AUTH-u1": "ok"}, meta)
         self.assertEqual(info["subscriptionExpiresAt"], 1820000000)
         self.assertIs(info["subscriptionRenew"], False)
+        self.assertEqual(info["subscriptionDelinquent"], 0)
+        self.assertIsNone(info["subscriptionGraceEnd"])
+
+        # 3b. Proton delinquent account with unpaid invoice uses DueTime + 14d grace instead of misleading 12m PeriodEnd
+        due_ts = 1797567414
+        resp_v2_del = MagicMock(status_code=200)
+        resp_v2_del.json.return_value = {
+            "Delinquent": 1,
+            "VPN": {"MaxConnect": 11, "BrowserExtension": True, "MaxTier": 2, "PlanTitle": "VPN Plus", "Name": "u"},
+        }
+        resp_inv = MagicMock(status_code=200)
+        resp_inv.json.return_value = {
+            "Invoices": [
+                {"ID": "1", "State": 0, "AmountDue": 5988, "AmountCharged": 0, "DueTime": due_ts, "CreateTime": due_ts}
+            ]
+        }
+        with patch(
+            "muse2api.vpn_providers.cffi_requests.get",
+            side_effect=[resp_v2_del, resp_user, resp_certs, resp_sub, resp_inv],
+        ):
+            info_del = proton_get_info_http({"AUTH-u1": "ok"}, meta)
+        self.assertEqual(info_del["subscriptionDelinquent"], 1)
+        self.assertEqual(info_del["subscriptionGraceEnd"], due_ts + 14 * 86400)
+
+        pt_del = self.mgr.upsert_account(
+            provider="proton",
+            label="PT Delinquent",
+            cookies={"AUTH-u1": "ok"},
+            meta=meta,
+            subscription_expires_at=info_del["subscriptionExpiresAt"],
+            subscription_renew=True,
+            subscription_delinquent=info_del["subscriptionDelinquent"],
+            subscription_grace_end=info_del["subscriptionGraceEnd"],
+        )
+        self.assertEqual(pt_del["subscription_delinquent"], 1)
+        self.assertEqual(pt_del["subscription_expires_at"], due_ts + 14 * 86400)
+        self.assertEqual(self.mgr.public_account(pt_del, [])["subscription_delinquent"], 1)
+
+        # Once paid (Delinquent=0), sync restores normal PeriodEnd and clears delinquent flag.
+        with patch(
+            "muse2api.vpn_providers.proton_get_info_http",
+            return_value=info,
+        ):
+            res_paid = self.mgr.sync_account(pt_del["id"])
+        self.assertTrue(res_paid["ok"])
+        after_paid = self.mgr.get_account(pt_del["id"])
+        self.assertEqual(after_paid["subscription_delinquent"], 0)
+        self.assertEqual(after_paid["subscription_expires_at"], 1820000000)
+        self.mgr.delete_account(pt_del["id"])
 
         # 4. PATCH route updates manual expiry/note; auto-sync preserves manual date until cleared
         orig_pool = app.proxy_pool

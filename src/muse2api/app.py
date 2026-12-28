@@ -935,6 +935,7 @@ class RuntimeSettingsPatch(BaseModel):
     video_hedge: bool | None = None
     busy_retries: int | None = Field(default=None, ge=0, le=10)
     keepalive_disabled_accounts: bool | None = None
+    save_media: bool | None = None
     media_retention_days: int | None = Field(default=None, ge=0, le=365)
     max_tasks: int | None = Field(default=None, ge=50, le=100000)
     public_base: str | None = Field(default=None, max_length=256)
@@ -983,6 +984,7 @@ class RuntimeSettingsManager:
         "video_timeout",
         "chat_timeout",
         "keepalive_disabled_accounts",
+        "save_media",
         "media_retention_days",
         "max_tasks",
         "public_base",
@@ -1078,6 +1080,7 @@ class RuntimeSettingsManager:
                 "video_hedge": bool(VIDEO_HEDGE),
                 "busy_retries": int(BUSY_RETRIES),
                 "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
+                "save_media": bool(getattr(CFG, "save_media", True)),
                 "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
                 "max_tasks": int(getattr(CFG, "max_tasks", 500)),
                 "public_base": str(getattr(CFG, "public_base", "") or ""),
@@ -4473,7 +4476,7 @@ def models(_=Depends(auth)):
 
 
 # ------------------------- Image Generation -------------------------
-def _image_response(req: ImageRequest, res: dict) -> dict:
+def _image_response(req: ImageRequest, res: dict, *, cleanup_b64: bool = False) -> dict:
     item = {"revised_prompt": req.prompt, "url": media_url(res["filename"]),
             "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"]}
     if req.response_format == "b64_json":
@@ -4483,6 +4486,12 @@ def _image_response(req: ImageRequest, res: dict) -> dict:
         with open(fpath, "rb") as f:
             item["b64_json"] = base64.b64encode(f.read()).decode()
         item.pop("url", None)
+        if cleanup_b64 and not getattr(CFG, "save_media", True):
+            try:
+                os.remove(fpath)
+                _clear_media_thumbnail(res["filename"])
+            except OSError:
+                pass
     return {"created": int(time.time()), "data": [item]}
 
 
@@ -4768,7 +4777,7 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
-    return _image_response(req, res)
+    return _image_response(req, res, cleanup_b64=True)
 
 
 @app.post("/v1/images/edits")
@@ -4891,7 +4900,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
 
-    return _image_response(req_obj, res)
+    return _image_response(req_obj, res, cleanup_b64=True)
 
 
 # ------------------------- Video Generation (Async Tasks) -------------------------
@@ -8682,6 +8691,8 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
                 remote_keys_count=int(info.get("certsCount") or 0),
                 subscription_expires_at=info.get("subscriptionExpiresAt"),
                 subscription_renew=info.get("subscriptionRenew"),
+                subscription_delinquent=info.get("subscriptionDelinquent"),
+                subscription_grace_end=info.get("subscriptionGraceEnd"),
                 cookies=cookies,
                 meta=meta,
                 status="connected",
@@ -10616,8 +10627,50 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+# Temporary relay lifetime (15 minutes) when save_media is disabled:
+# keeps generated files briefly so clients, video Range players, and bots can fetch them before pruning.
+_EPHEMERAL_MEDIA_TTL = 900
+
+
+def _prune_media_dir_sync(cutoff: float) -> int:
+    removed = 0
+    if not os.path.isdir(CFG.media_dir):
+        return 0
+    for name in os.listdir(CFG.media_dir):
+        p = os.path.join(CFG.media_dir, name)
+        try:
+            if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
+                os.remove(p)
+                _clear_media_thumbnail(name)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _cleanup_ephemeral_media_sync() -> int:
+    if getattr(CFG, "save_media", True):
+        return 0
+    removed = _prune_media_dir_sync(time.time() - _EPHEMERAL_MEDIA_TTL)
+    if removed:
+        log.info("[Ephemeral Media Cleanup] Removed %d temporary relay media item(s)", removed)
+    return removed
+
+
+async def _media_cleanup_loop():
+    """Sweep expired temporary relay media every 60s while save_media is disabled."""
+    while True:
+        await asyncio.sleep(60)
+        if getattr(CFG, "save_media", True):
+            continue
+        try:
+            await asyncio.to_thread(_cleanup_ephemeral_media_sync)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[Ephemeral Media Cleanup] Error: %s", exc)
+
+
 def _cleanup_storage_sync() -> dict:
-    """Periodically prune leftover temporary download directories and expired media per MUSE2API_MEDIA_RETENTION_DAYS."""
+    """Periodically prune leftover temporary download directories and expired media per MUSE2API_SAVE_MEDIA / MUSE2API_MEDIA_RETENTION_DAYS."""
     now = time.time()
     removed_temp = 0
     removed_media = 0
@@ -10634,18 +10687,12 @@ def _cleanup_storage_sync() -> dict:
                     removed_temp += 1
             except OSError:
                 pass
+    save_media = getattr(CFG, "save_media", True)
     retention_days = getattr(CFG, "media_retention_days", 0) or 0
-    if retention_days > 0 and os.path.isdir(CFG.media_dir):
-        cutoff = now - retention_days * 86400
-        for name in os.listdir(CFG.media_dir):
-            p = os.path.join(CFG.media_dir, name)
-            try:
-                if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
-                    os.remove(p)
-                    _clear_media_thumbnail(name)
-                    removed_media += 1
-            except OSError:
-                pass
+    if not save_media:
+        removed_media += _prune_media_dir_sync(now - _EPHEMERAL_MEDIA_TTL)
+    elif retention_days > 0:
+        removed_media += _prune_media_dir_sync(now - retention_days * 86400)
     if os.path.isdir(CFG.data_dir):
         for name in os.listdir(CFG.data_dir):
             if name.startswith("tmp") and len(name) >= 9:
@@ -11116,6 +11163,7 @@ async def _startup():
         _persist_env("MUSE2API_KEY", new_key)
         log.info("MUSE2API_KEY not set, auto-generated initial key: %s", new_key)
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_media_cleanup_loop())
 
 
 @app.on_event("shutdown")

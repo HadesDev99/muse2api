@@ -118,6 +118,7 @@ export interface RuntimeSettings {
   video_hedge: boolean
   busy_retries: number
   keepalive_disabled_accounts: boolean
+  save_media?: boolean
   media_retention_days: number
   max_tasks: number
   public_base: string
@@ -228,6 +229,7 @@ export interface VpnAccountEntry {
   has_profile?: boolean
   subscription_expires_at?: number | null
   subscription_renew?: boolean | null
+  subscription_delinquent?: number
   subscription_expires_manual?: boolean
   subscription_note?: string
   status: "connected" | "needs_reauth" | string

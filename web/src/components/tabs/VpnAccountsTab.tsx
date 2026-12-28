@@ -80,6 +80,7 @@ function addMonthsToToday(months: number): string {
 }
 
 function isExpiringOrExpired(acc: VpnAccountEntry, nowSec: number): boolean {
+  if ((acc.subscription_delinquent || 0) > 0) return true
   const exp = acc.subscription_expires_at
   return typeof exp === "number" && exp > 0 && exp <= nowSec + EXPIRING_SOON_SECS
 }
@@ -538,6 +539,8 @@ export function VpnAccountsTab({
                   acc.plan || "",
                   acc.provider === "proton" ? tr("vpn_tier_tag", { n: acc.max_tier }) : "",
                 ].filter(Boolean)
+                const delinquentLevel = Number(acc.subscription_delinquent || 0)
+                const isDelinquent = delinquentLevel > 0
                 const expTs = acc.subscription_expires_at
                 const hasExp = typeof expTs === "number" && expTs > 0
                 const diffSec = hasExp ? expTs - nowSec : 0
@@ -585,15 +588,30 @@ export function VpnAccountsTab({
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {isDelinquent && (
+                          <Badge
+                            variant="destructive"
+                            title={tr("vpn_sub_delinquent_hint")}
+                            className="text-[10px]"
+                          >
+                            {tr("vpn_sub_delinquent")}
+                          </Badge>
+                        )}
                         {hasExp ? (
                           <button
                             type="button"
                             onClick={() => openEditDialog(acc)}
-                            title={tr("btn_vpn_edit_hint")}
+                            title={isDelinquent ? tr("vpn_sub_delinquent_hint") : tr("btn_vpn_edit_hint")}
                             className="inline-flex items-center gap-1 cursor-pointer group text-left"
                           >
                             <Badge
-                              variant={isExpired ? "destructive" : isExpiringSoon ? "warning" : "secondary"}
+                              variant={
+                                isExpired || delinquentLevel >= 3
+                                  ? "destructive"
+                                  : isDelinquent || isExpiringSoon
+                                    ? "warning"
+                                    : "secondary"
+                              }
                               className="font-mono text-[11px] group-hover:underline"
                             >
                               {`${formatSubDate(expTs, lang)} (${leftLabel})`}
@@ -612,13 +630,16 @@ export function VpnAccountsTab({
                           </Button>
                         )}
                       </div>
-                      {(planBits.length > 0 || acc.subscription_renew != null || acc.subscription_expires_manual) && (
+                      {(planBits.length > 0 || isDelinquent || acc.subscription_renew != null || acc.subscription_expires_manual) && (
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                           {planBits.length > 0 && <span>{planBits.join(", ")}</span>}
-                          {acc.subscription_renew === true && (
+                          {isDelinquent && !acc.subscription_expires_manual && hasExp && (
+                            <span className="text-amber-600 dark:text-amber-400">{tr("vpn_sub_grace_tag")}</span>
+                          )}
+                          {!isDelinquent && acc.subscription_renew === true && (
                             <span className="text-emerald-600 dark:text-emerald-400">{tr("vpn_sub_auto_renew")}</span>
                           )}
-                          {acc.subscription_renew === false && (
+                          {!isDelinquent && acc.subscription_renew === false && (
                             <span className="text-amber-600 dark:text-amber-400">{tr("vpn_sub_no_renew")}</span>
                           )}
                           {acc.subscription_expires_manual && hasExp && (
