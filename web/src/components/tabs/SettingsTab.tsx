@@ -449,6 +449,37 @@ export function SettingsTab({
       })
       return
     }
+    if (!passwordConfigured) {
+      onConfirm({
+        title: tr("auth_setup_title"),
+        message: tr("auth_no_auth_disabled"),
+        confirmLabel: tr("auth_setup_btn"),
+        cancelLabel: tr("btn_cancel"),
+        secretLabel: tr("auth_new_pin_label"),
+        secretPlaceholder: tr("auth_pin_placeholder"),
+        onConfirm: async (secret) => {
+          const cleanNew = (secret || "").trim()
+          if (cleanNew.length < 4) {
+            throw new Error(tr("auth_pw_too_short"))
+          }
+          setSavingNoAuth(true)
+          try {
+            await api("/admin/auth/password", {
+              method: "POST",
+              body: { current_password: "", new_password: cleanNew },
+            })
+            setCurrentPw("")
+            setNewPw("")
+            setConfirmPw("")
+            onNoAuthChanged(false, true)
+            toast.success(tr("auth_pw_saved"))
+          } finally {
+            setSavingNoAuth(false)
+          }
+        },
+      })
+      return
+    }
     void applyNoAuth(false)
   }
 

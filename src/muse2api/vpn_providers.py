@@ -320,9 +320,14 @@ def _write_json(path: str, obj: Any) -> None:
 
 def fetch_surfshark_clusters(timeout: int = 15) -> list[dict]:
     req = urllib.request.Request(SURFSHARK_CLUSTERS_URL, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return [c for c in data if c.get("pubKey") and c.get("connectionName") and c.get("countryCode")]
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Failed to fetch Surfshark server list: {exc}") from None
+    if not isinstance(data, list):
+        raise VpnProviderError("Unexpected Surfshark server list response")
+    return [c for c in data if isinstance(c, dict) and c.get("pubKey") and c.get("connectionName") and c.get("countryCode")]
 
 
 def discover_surfshark_host_ips(host: str, rounds: int = 3) -> list[str]:
@@ -796,17 +801,23 @@ def _surfshark_http_headers(cookies: dict[str, str]) -> dict[str, str]:
 
 
 def surfshark_list_keys_http(cookies: dict[str, str], timeout: int = 15) -> list[dict]:
-    resp = cffi_requests.get(
-        SURFSHARK_KEYS_API,
-        headers=_surfshark_http_headers(cookies),
-        impersonate="chrome",
-        timeout=timeout,
-    )
+    try:
+        resp = cffi_requests.get(
+            SURFSHARK_KEYS_API,
+            headers=_surfshark_http_headers(cookies),
+            impersonate="chrome",
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Surfshark request failed: {exc}") from None
     if resp.status_code == 401:
         raise VpnProviderError("Surfshark session expired, please sign in again", needs_reauth=True, status_code=401)
     if resp.status_code >= 400:
         raise VpnProviderError(f"Surfshark API error HTTP {resp.status_code}", status_code=resp.status_code)
-    data = resp.json()
+    try:
+        data = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Invalid JSON from Surfshark API: {exc}") from None
     if not isinstance(data, list):
         raise VpnProviderError("Unexpected Surfshark public keys response")
     return data
@@ -863,13 +874,16 @@ def surfshark_register_keys_http(
             continue
         if posted > 0:
             time.sleep(0.7 + random.random() * 0.5)
-        resp = cffi_requests.post(
-            SURFSHARK_KEYS_API,
-            headers=hdrs,
-            json={"name": k["name"], "pubKey": k["pubKey"], "manual": True},
-            impersonate="chrome",
-            timeout=timeout,
-        )
+        try:
+            resp = cffi_requests.post(
+                SURFSHARK_KEYS_API,
+                headers=hdrs,
+                json={"name": k["name"], "pubKey": k["pubKey"], "manual": True},
+                impersonate="chrome",
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise VpnProviderError(f"Surfshark key registration request failed: {exc}") from None
         posted += 1
         if resp.status_code == 401:
             raise VpnProviderError("Surfshark session expired, please sign in again", needs_reauth=True, status_code=401)
@@ -880,7 +894,10 @@ def surfshark_register_keys_http(
             )
         if resp.status_code >= 400:
             raise VpnProviderError(f"Surfshark key registration failed (HTTP {resp.status_code})", status_code=resp.status_code)
-        body = resp.json() if resp.content else {}
+        try:
+            body = resp.json() if resp.content else {}
+        except Exception:  # noqa: BLE001
+            body = {}
         results.append({
             "name": k["name"],
             "id": str(body.get("id") or ""),
@@ -1324,7 +1341,10 @@ def _proton_request_with_version_retry(
     kwargs: dict[str, Any] = {"headers": hdrs, "impersonate": "chrome", "timeout": timeout}
     if json_body is not None:
         kwargs["json"] = json_body
-    resp = req_fn(url, **kwargs)
+    try:
+        resp = req_fn(url, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Proton request failed: {exc}") from None
     if resp.status_code == 422:
         try:
             body_err = resp.json() or {}
@@ -1335,7 +1355,10 @@ def _proton_request_with_version_retry(
             if new_ver and new_ver != meta.get("x_pm_appversion"):
                 meta["x_pm_appversion"] = new_ver
                 kwargs["headers"] = {**_proton_http_headers(cookies, meta), **(extra_headers or {})}
-                resp = req_fn(url, **kwargs)
+                try:
+                    resp = req_fn(url, **kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    raise VpnProviderError(f"Proton request failed: {exc}") from None
     return resp
 
 
@@ -1346,7 +1369,10 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=resp.status_code)
     if resp.status_code >= 400:
         raise VpnProviderError(f"Proton API error HTTP {resp.status_code}", status_code=resp.status_code)
-    v2_data = resp.json() or {}
+    try:
+        v2_data = resp.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Invalid JSON from Proton API: {exc}") from None
     vpn = v2_data.get("VPN") or {}
     delinquent = max(0, int(v2_data.get("Delinquent") or 0))
     email = ""
@@ -1457,7 +1483,10 @@ def proton_fetch_logicals_http(cookies: dict[str, str], meta: dict[str, Any], ti
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=resp.status_code)
     if resp.status_code >= 400:
         raise VpnProviderError(f"Proton logicals API error HTTP {resp.status_code}", status_code=resp.status_code)
-    data = resp.json() or {}
+    try:
+        data = resp.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Invalid JSON from Proton logicals API: {exc}") from None
     return list(data.get("LogicalServers") or [])
 
 
@@ -1504,7 +1533,10 @@ def proton_create_cert_http(
         )
     if resp.status_code >= 400:
         raise VpnProviderError(f"Proton certificate creation failed (HTTP {resp.status_code})", status_code=resp.status_code)
-    return resp.json() or {}
+    try:
+        return resp.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        raise VpnProviderError(f"Invalid JSON from Proton certificate API: {exc}") from None
 
 
 def proton_delete_cert_http(
@@ -2349,12 +2381,20 @@ class VpnAccountManager:
                         peers = select_proton_servers(
                             logicals, max_tier, n, target_countries, exclude_endpoints=existing_eps
                         )
+                        mid_err: VpnProviderError | None = None
                         for idx, peer in enumerate(peers, 1):
                             if idx > 1:
                                 time.sleep(0.5 + random.random() * 0.4)
                             ed_pub, x_priv = generate_proton_ed25519_keypair()
                             dev_name = f"m2a-{vid[-4:]}-{peer['countryCode'].lower()}-{int(time.time()) % 10000}-{idx}"
-                            cert = proton_create_cert_http(cookies, meta, ed_pub, dev_name, peer)
+                            try:
+                                cert = proton_create_cert_http(cookies, meta, ed_pub, dev_name, peer)
+                            except VpnProviderError as cert_exc:
+                                if certs_added > 0:
+                                    mid_err = cert_exc
+                                    errors.append(str(cert_exc))
+                                    break
+                                raise
                             certs_added += 1
                             conf = build_proton_conf(x_priv, peer, dev_name, keepalive=ka)
                             key_id = str(cert.get("SerialNumber") or cert.get("ClientKeyFingerprint") or "")
@@ -2386,8 +2426,8 @@ class VpnAccountManager:
                             max_tier=max_tier,
                             remote_keys_count=int(info.get("certsCount") or 0) + certs_added,
                             meta=meta,
-                            status="connected",
-                            last_error="",
+                            status="needs_reauth" if (mid_err and mid_err.needs_reauth) else "connected",
+                            last_error=str(mid_err) if mid_err else "",
                         )
                     except VpnProviderError as exc:
                         http_err = exc

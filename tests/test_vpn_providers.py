@@ -1347,6 +1347,106 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
             app.proxy_pool = orig_pool
             app.vpn_accounts = orig_vpn
 
+    def test_batch_proxy_test_skips_disabled_wireguard_without_500(self):
+        from muse2api.vpn_providers import build_surfshark_conf
+
+        orig_pool = app.proxy_pool
+        orig_vpn = app.vpn_accounts
+        app.proxy_pool = self.pool
+        app.vpn_accounts = self.mgr
+        client = QueryClient(app.app, {"Authorization": "Bearer vpn-test-key"})
+        try:
+            wg_off = app.proxy_pool.add_wireguard(
+                build_surfshark_conf(_make_key(21), _make_key(22), "198.51.100.21:51820", "US Off", "k-off"),
+                name="wg-disabled",
+                enabled=False,
+                sync_wiremux=False,
+            )
+            hp_ok = app.proxy_pool.add_http_or_socks("http://198.51.100.22:8080", name="hp-enabled")
+
+            async def _run():
+                # Only disabled WG selected -> clean 400 instead of 500
+                r_only_off = await client.post(
+                    "/admin/proxies/batch",
+                    json_data={"action": "test", "ids": [wg_off["id"]]},
+                )
+                self.assertEqual(r_only_off.status_code, 400)
+
+                # Mixed selection -> skips disabled WG, tests enabled HTTP proxy cleanly
+                fake_ok = {
+                    "ok": True, "reachable": True, "quality_ok": True,
+                    "quality_code": "ok", "exit_ip": "198.51.100.22",
+                    "country": "US", "latency_ms": 25, "checked_at": 1700000000,
+                    "error": "", "auto_disabled": False,
+                }
+                with patch.object(app.proxy_pool, "_probe_proxy", return_value=fake_ok):
+                    r_mix = await client.post(
+                        "/admin/proxies/batch",
+                        json_data={"action": "test", "ids": [wg_off["id"], hp_ok["id"]]},
+                    )
+                self.assertEqual(r_mix.status_code, 200)
+                body = r_mix.json()
+                self.assertEqual(body["tested_count"], 1)
+                self.assertEqual(body["ok_count"], 1)
+                self.assertEqual(body["skipped_disabled"], 1)
+
+            asyncio.run(_run())
+        finally:
+            app.proxy_pool = orig_pool
+            app.vpn_accounts = orig_vpn
+
+    def test_proton_partial_batch_syncs_created_tunnels_and_wraps_network_errors(self):
+        from muse2api.vpn_providers import VpnProviderError
+
+        acc = self.mgr.upsert_account(
+            provider="proton",
+            label="Proton Partial",
+            account_email="p@example.com",
+            max_tier=2,
+            cookies={"AUTH-u1": "tok"},
+            meta={"x_pm_uid": "u1", "x_pm_appversion": "web-vpn-settings@5.0.0"},
+        )
+        logicals = [
+            {
+                "Name": "US-NY#1", "ExitCountry": "US", "Tier": 2, "Status": 1, "Features": 0, "Score": 1.0, "Load": 10,
+                "Servers": [{"EntryIP": "198.51.100.51", "X25519PublicKey": _make_key(51), "Status": 1, "Label": "1"}],
+            },
+            {
+                "Name": "US-NY#2", "ExitCountry": "US", "Tier": 2, "Status": 1, "Features": 0, "Score": 2.0, "Load": 20,
+                "Servers": [{"EntryIP": "198.51.100.52", "X25519PublicKey": _make_key(52), "Status": 1, "Label": "2"}],
+            },
+        ]
+        cert_calls = {"n": 0}
+
+        def _create_cert(*_args, **_kwargs):
+            cert_calls["n"] += 1
+            if cert_calls["n"] == 1:
+                return {"SerialNumber": "1001"}
+            raise VpnProviderError("Proton rate limited or blocked request (HTTP 429)", status_code=429)
+
+        with (
+            patch("muse2api.vpn_providers.proton_get_info_http", return_value={"maxTier": 2, "maxConnect": 10, "certsCount": 3, "username": "p@example.com", "planTitle": "Plus"}),
+            patch("muse2api.vpn_providers.proton_fetch_logicals_http", return_value=logicals),
+            patch("muse2api.vpn_providers.proton_create_cert_http", side_effect=_create_cert),
+            patch.object(self.pool, "sync_wireguard_tunnels") as sync_mock,
+        ):
+            res = self.mgr.generate_from_saved_account(acc["id"], self.pool, count=2, countries=["US"])
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added_count"], 1)
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertIn("429", res["errors"][0])
+        sync_mock.assert_called_once()
+        updated = self.mgr.get_account(acc["id"])
+        self.assertEqual(updated["remote_keys_count"], 4)
+
+        # Raw network error during sync_account is wrapped cleanly into ok=False instead of raising
+        with patch("muse2api.vpn_providers.cffi_requests.get", side_effect=OSError("connection reset")):
+            sync_res = self.mgr.sync_account(acc["id"])
+        self.assertFalse(sync_res["ok"])
+        self.assertFalse(sync_res["needs_reauth"])
+        self.assertIn("connection reset", sync_res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

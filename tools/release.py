@@ -750,15 +750,148 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
     return copied
 
 
-def render_release_notes(version: str) -> str:
-    data = json.loads(VERSION_JSON.read_text(encoding="utf-8"))
-    hi_vi = (data.get("highlights_vi") or [""])[0]
-    hi_en = (data.get("highlights_en") or [""])[0]
-    return (
-        f"## Muse2API v{version}\n\n"
-        f"### Tiếng Việt\n{hi_vi}\n\n"
-        f"### English\n{hi_en}\n"
-    )
+_RELEASE_CODE_TOKEN_RE = re.compile(
+    r"(?<![`\w/])("
+    r"(?:(?:GET|POST|PUT|PATCH|DELETE)(?:/(?:GET|POST|PUT|PATCH|DELETE))*\s+)?/(?:v1(?:beta)?|admin|mcp|healthz|readyz|api|access|health)(?:[A-Za-z0-9_./:{}-]*[A-Za-z0-9_/:{}-])?\*?"
+    r"|MUSE2API_[A-Z0-9_]+(?:=[A-Za-z0-9_]+)?"
+    r"|(?:data|scripts|tools|docs|skills|src)/[A-Za-z0-9_./{}-]*[A-Za-z0-9_/{}-]"
+    r"|(?:README(?:_EN)?\.md|SKILL\.md|CONTRIBUTING\.md|SECURITY\.md|version\.json|latest\.json|admin\.html|pyproject\.toml|app\.py|mcp_server\.py)"
+    r")(?![`\w/])"
+)
+
+
+def _split_top_level_semicolons(text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = 0
+    bracket = 0
+    for ch in text:
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        if ch == ";" and paren == 0 and bracket == 0:
+            item = "".join(cur).strip()
+            if item:
+                parts.append(item)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _capitalize_clause(text: str) -> str:
+    if not text:
+        return text
+    first = text.split()[0]
+    if (
+        all(ch.isalpha() or ch == "-" for ch in first)
+        and any(ch.isalpha() for ch in first)
+        and first == first.lower()
+    ):
+        return text[0].upper() + text[1:]
+    return text
+
+
+def _split_trailing_detail(raw: str) -> tuple[str, str]:
+    clean = raw.rstrip(".; ").strip()
+    if not clean.endswith(")"):
+        return clean, ""
+    depth = 0
+    open_idx = -1
+    for i in range(len(clean) - 1, -1, -1):
+        if clean[i] == ")":
+            depth += 1
+        elif clean[i] == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = i
+                break
+    if open_idx <= 0:
+        return clean, ""
+    main = clean[:open_idx].rstrip(".;: ").strip()
+    detail = clean[open_idx + 1 : -1].rstrip(".; ").strip()
+    if len(detail) < 50 or "," not in detail or len(main) < 14:
+        return clean, ""
+    return main, _capitalize_clause(detail)
+
+
+def _format_highlight_bullets(raw: str) -> str:
+    body = re.sub(r"^v?\d+(?:\.\d+)+\s*[:\uff1a]\s*", "", raw.strip())
+    clauses = _split_top_level_semicolons(body) or ([body] if body else [])
+    lines: list[str] = []
+    for clause in clauses:
+        main, detail = _split_trailing_detail(_capitalize_clause(clause))
+        if not main:
+            continue
+        main_md = _RELEASE_CODE_TOKEN_RE.sub(r"`\1`", main)
+        if detail:
+            detail_md = _RELEASE_CODE_TOKEN_RE.sub(r"`\1`", detail)
+            lines.append(f"- {main_md}:\n  - {detail_md}.")
+        else:
+            lines.append(f"- {main_md}.")
+    return "\n".join(lines)
+
+
+def _find_version_highlight(items: list[str], version: str) -> str:
+    pat = re.compile(rf"^v?{re.escape(version)}\s*[:\uff1a]")
+    for item in items:
+        s = str(item)
+        if pat.match(s.strip()):
+            return s
+    return str(items[0]) if items else ""
+
+
+def _previous_release_tag(version: str, root: Path = ROOT) -> str | None:
+    clean = version.lstrip("vV")
+    cur_tag = f"v{clean}"
+    try:
+        out = subprocess.check_output(
+            ["git", "tag", "-l", "v*", "--sort=-v:refname"],
+            cwd=str(root),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        tags = [t.strip() for t in out.splitlines() if t.strip()]
+        if cur_tag in tags:
+            idx = tags.index(cur_tag)
+            return tags[idx + 1] if idx + 1 < len(tags) else None
+        if tags:
+            return tags[0]
+    except Exception:
+        pass
+    return None
+
+
+def render_release_notes(
+    version: str,
+    *,
+    root: Path = ROOT,
+    prev_tag: str | None = None,
+    repo: str | None = None,
+) -> str:
+    clean_ver = version.lstrip("vV")
+    data = json.loads((root / "version.json").read_text(encoding="utf-8"))
+    hi_vi = _format_highlight_bullets(_find_version_highlight(data.get("highlights_vi") or [], clean_ver))
+    hi_en = _format_highlight_bullets(_find_version_highlight(data.get("highlights_en") or [], clean_ver))
+    sections = [f"## Muse2API v{clean_ver}"]
+    if hi_vi:
+        sections.append(f"### Tiếng Việt\n\n{hi_vi}")
+    if hi_en:
+        sections.append(f"### English\n\n{hi_en}")
+    if prev_tag:
+        repo_slug = (repo or str(data.get("repo") or DEFAULT_REPO)).strip().rstrip("/")
+        if repo_slug.startswith("https://github.com/"):
+            repo_slug = repo_slug[len("https://github.com/") :]
+        sections.append(f"**Full Changelog**: https://github.com/{repo_slug}/compare/{prev_tag}...v{clean_ver}")
+    return "\n\n".join(sections) + "\n"
 
 
 def publish_release(args: argparse.Namespace) -> None:
@@ -789,7 +922,11 @@ def publish_release(args: argparse.Namespace) -> None:
         raise SystemExit("Nothing to release: cannot combine --skip-mac and --skip-win")
 
     manifest_path = staging_dir / "latest.json"
-    notes_text = render_release_notes(version)
+    notes_text = render_release_notes(
+        version,
+        prev_tag=_previous_release_tag(version),
+        repo=args.repo,
+    )
     run([
         sys.executable, "tools/build_updater_manifest.py",
         "--version", version,

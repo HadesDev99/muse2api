@@ -270,6 +270,39 @@ async def run_tests():
         assert st == 401
         st, _, _ = await asgi_call(app, "GET", "/admin/status", client_host="203.0.113.9")
         assert st == 401
+        # DNS rebinding against loopback (non-local Host domain with matching Origin) is blocked
+        st, _, _ = await asgi_call(
+            app,
+            "GET",
+            "/admin/apikey",
+            headers={
+                "host": "rebind.evil.example:18610",
+                "origin": "http://rebind.evil.example:18610",
+                "sec-fetch-site": "same-origin",
+            },
+        )
+        assert st == 401
+        st, hdrs_rb, body_rb = await asgi_call(
+            app,
+            "GET",
+            "/admin/auth/status",
+            headers={"host": "rebind.evil.example:18610", "sec-fetch-site": "same-origin"},
+        )
+        assert st == 200
+        assert json.loads(body_rb)["authenticated"] is False
+        assert extract_cookie(hdrs_rb) == ""
+        # Non-Docker LAN peer (RFC1918) cannot bypass auth; inside Docker, bridge gateway IP is allowed
+        from unittest.mock import patch
+        with patch.object(mod, "is_running_in_docker", return_value=False):
+            st, _, _ = await asgi_call(
+                app, "GET", "/admin/status", client_host="192.168.1.50", headers={"host": "127.0.0.1:18610"}
+            )
+            assert st == 401
+        with patch.object(mod, "is_running_in_docker", return_value=True):
+            st, _, _ = await asgi_call(
+                app, "GET", "/admin/status", client_host="172.18.0.1", headers={"host": "127.0.0.1:18610"}
+            )
+            assert st == 200
         st, _, body_rem = await asgi_call(
             app, "GET", "/admin/auth/status", headers={"x-forwarded-for": "203.0.113.9"}
         )

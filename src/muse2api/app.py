@@ -1504,6 +1504,28 @@ _LOCAL_ADMIN_NETWORKS = tuple(
 )
 
 
+def _is_local_host_header(request: Request) -> bool:
+    """Block DNS rebinding against passwordless local admin by rejecting non-local domain Host headers."""
+    raw_host = (request.headers.get("host") or "").strip()
+    if not raw_host:
+        return True
+    try:
+        from urllib.parse import urlparse
+        hostname = (urlparse(f"http://{raw_host}").hostname or "").strip().lower()
+        if hostname in ("localhost", "localhost.localdomain"):
+            return True
+        import ipaddress
+        ip = ipaddress.ip_address(hostname)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_loopback:
+            return True
+        if is_running_in_docker():
+            return any(ip in net for net in _LOCAL_ADMIN_NETWORKS if ip.version == net.version)
+        return False
+    except ValueError:
+        return False
+
+
 def _is_local_client(request: Request) -> bool:
     if (
         request.headers.get("x-forwarded-for")
@@ -1519,7 +1541,12 @@ def _is_local_client(request: Request) -> bool:
         import ipaddress
         ip = ipaddress.ip_address(host)
         ip = getattr(ip, "ipv4_mapped", None) or ip
-        return any(ip in net for net in _LOCAL_ADMIN_NETWORKS if ip.version == net.version)
+        if ip.is_loopback:
+            return True
+        # Inside Docker, host loopback port mappings arrive from the private bridge gateway.
+        if is_running_in_docker():
+            return any(ip in net for net in _LOCAL_ADMIN_NETWORKS if ip.version == net.version)
+        return False
     except ValueError:
         return False
 
@@ -1527,7 +1554,7 @@ def _is_local_client(request: Request) -> bool:
 def _is_local_setup_allowed(request: Request) -> bool:
     if not CFG.api_key:
         return True
-    return _is_local_client(request)
+    return _is_local_client(request) and _is_local_host_header(request)
 
 
 def _is_admin_no_auth_bypass(request: Request) -> bool:
@@ -1536,7 +1563,7 @@ def _is_admin_no_auth_bypass(request: Request) -> bool:
     path = request.url.path or ""
     if not (path == "/admin" or path.startswith("/admin/")):
         return False
-    return _is_local_client(request) and _no_auth_origin_ok(request)
+    return _is_local_client(request) and _is_local_host_header(request) and _no_auth_origin_ok(request)
 
 
 def _set_admin_session_cookie(response: Response, request: Request, data: dict[str, Any] | None = None) -> None:
@@ -9096,50 +9123,101 @@ def _migrate_or_disable_bound_accounts(
     disables active accounts so they never fall back to the host's direct IP.
     Returns (migrated_count, disabled_count, unbound_count).
     """
+    if not bound:
+        return 0, 0, 0
+
+    excluded = {str(s).strip() for s in excluded_servers if s}
+    usage: dict[str, int] = {}
+    eligible: list[tuple[dict, int, int, int]] = []
+    cap = max(1, int(getattr(proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY)))
+    if migrate_accounts:
+        for acc in store.accounts:
+            ap = acc.get("proxy")
+            if isinstance(ap, dict):
+                srv = str(ap.get("server") or "").strip()
+                if srv:
+                    usage[srv] = usage.get(srv, 0) + 1
+        with proxy_pool._lock:
+            for e in proxy_pool.entries:
+                if not is_proxy_quality_eligible(e):
+                    continue
+                srv = str(e.get("server") or "").strip()
+                if not srv or srv in excluded:
+                    continue
+                cfg = proxy_pool.resolve_proxy_config(e["id"])
+                if not cfg:
+                    continue
+                st = e.get("status") or {}
+                rank = 0 if st.get("ok") is True else 1
+                lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
+                created_at = int(e.get("created_at") or 0)
+                eligible.append((cfg, rank, lat, created_at))
+
     migrated_count = 0
     disabled_count = 0
     unbound_count = 0
+    batch_updates: list[tuple[str, dict]] = []
     for a in bound:
         aid = a["id"]
-        picked = (
-            proxy_pool.pick_proxy(
-                list(store.accounts),
-                allow_sharing=True,
-                exclude_account_id=aid,
-                exclude_servers=excluded_servers,
-            )
-            if migrate_accounts
-            else None
-        )
-        if picked:
-            store.update_account(
+        old_srv = str((a.get("proxy") or {}).get("server") or "").strip()
+        chosen_cfg: dict | None = None
+        if migrate_accounts and eligible:
+            best_key = None
+            for cfg, rank, lat, created_at in eligible:
+                srv = cfg["server"]
+                eff_used = usage.get(srv, 0) - (1 if srv == old_srv else 0)
+                if eff_used >= cap:
+                    continue
+                key = (eff_used, rank, lat, created_at)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    chosen_cfg = cfg
+        if chosen_cfg is not None:
+            new_srv = chosen_cfg["server"]
+            if old_srv:
+                usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
+            usage[new_srv] = usage.get(new_srv, 0) + 1
+            batch_updates.append((
                 aid,
-                proxy=picked["config"],
-                synced_at=0,
-                last_keepalive=0,
-                checked_at=0,
-                proxy_status={},
-                note=switched_note,
-            )
+                {
+                    "proxy": chosen_cfg,
+                    "synced_at": 0,
+                    "last_keepalive": 0,
+                    "checked_at": 0,
+                    "proxy_status": {},
+                    "note": switched_note,
+                },
+            ))
             migrated_count += 1
         else:
+            if old_srv:
+                usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             was_enabled = bool(a.get("enabled", True))
-            store.update_account(
+            batch_updates.append((
                 aid,
-                proxy={},
-                enabled=False,
-                synced_at=0,
-                last_keepalive=0,
-                checked_at=0,
-                proxy_status={},
-                ok=None,
-                note=disabled_note if was_enabled else unbound_note,
-            )
+                {
+                    "proxy": {},
+                    "enabled": False,
+                    "synced_at": 0,
+                    "last_keepalive": 0,
+                    "checked_at": 0,
+                    "proxy_status": {},
+                    "ok": None,
+                    "note": disabled_note if was_enabled else unbound_note,
+                },
+            ))
             unbound_count += 1
             if was_enabled:
                 disabled_count += 1
         engine._last_http_renew.pop(aid, None)
         invalidate_token_cache(aid)
+
+    if batch_updates:
+        if callable(getattr(type(store), "bulk_update_accounts", None)):
+            store.bulk_update_accounts(batch_updates)
+        else:
+            for aid, fields in batch_updates:
+                store.update_account(aid, **fields)
     return migrated_count, disabled_count, unbound_count
 
 
@@ -9455,13 +9533,32 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
             raise HTTPException(404, "No matching proxies found")
 
         if req.action == "test":
-            tested = proxy_pool.test_entries(
-                [e["id"] for e in targets],
-                auto_disable_bad=True,
-                access_probe_cookies=_pick_access_probe_cookies(),
-            )
+            testable = [
+                e for e in targets
+                if e.get("kind") != "wireguard" or e.get("enabled", True)
+            ]
+            skipped_disabled = len(targets) - len(testable)
+            if not testable:
+                raise HTTPException(
+                    400,
+                    "Selected WireGuard proxies are disabled, enable them before testing",
+                )
+            try:
+                tested = proxy_pool.test_entries(
+                    [e["id"] for e in testable],
+                    auto_disable_bad=True,
+                    access_probe_cookies=_pick_access_probe_cookies(),
+                )
+            except ProxyPoolError as exc:
+                raise HTTPException(400, str(exc)) from None
             summary = _summarize_proxy_tests(tested, reconcile=True)
-            return {"ok": True, "action": "test", **summary, **_proxies_payload()}
+            return {
+                "ok": True,
+                "action": "test",
+                "skipped_disabled": skipped_disabled,
+                **summary,
+                **_proxies_payload(),
+            }
 
         if req.action in ("enable", "disable"):
             want_enabled = req.action == "enable"
@@ -9479,17 +9576,23 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
                     if want_enabled and e.get("local_port"):
                         wg_ports.append(int(e["local_port"]))
             if wg_changed:
-                proxy_pool.sync_wireguard_tunnels(
-                    wait_ports=wg_ports if want_enabled else None,
-                    start_if_stopped=want_enabled,
-                )
+                try:
+                    proxy_pool.sync_wireguard_tunnels(
+                        wait_ports=wg_ports if want_enabled else None,
+                        start_if_stopped=want_enabled,
+                    )
+                except ProxyPoolError as exc:
+                    raise HTTPException(400, str(exc)) from None
             extra: dict = {}
             if want_enabled and changed_ids:
-                tested = proxy_pool.test_entries(
-                    changed_ids,
-                    auto_disable_bad=True,
-                    access_probe_cookies=_pick_access_probe_cookies(),
-                )
+                try:
+                    tested = proxy_pool.test_entries(
+                        changed_ids,
+                        auto_disable_bad=True,
+                        access_probe_cookies=_pick_access_probe_cookies(),
+                    )
+                except ProxyPoolError as exc:
+                    raise HTTPException(400, str(exc)) from None
                 for te in tested:
                     if (te.get("status") or {}).get("ok") is True:
                         _clear_proxy_region_strikes(te.get("server"))
@@ -10822,15 +10925,17 @@ async def run_keepalive_all(force: bool = False) -> dict:
                         _chain_auto_relogin_batches(str(first_job["job_id"]))
                     )
 
+            finished_at = int(time.time())
             summary = {
-                "checked_at": now,
+                "checked_at": finished_at,
                 "refreshed_count": len(results),
                 "refreshed": results,
                 "skipped_count": skipped_count,
                 "skipped": skipped,
             }
+            KEEPALIVE_STATE["last_run"] = finished_at
             KEEPALIVE_STATE["last_result"] = summary
-            KEEPALIVE_STATE["next_run"] = now + _keepalive_interval_sec()
+            KEEPALIVE_STATE["next_run"] = finished_at + _keepalive_interval_sec()
             return summary
         finally:
             KEEPALIVE_STATE["running"] = False
@@ -11053,11 +11158,12 @@ async def _keepalive_loop():
             await run_keepalive_all(force=False)
         except Exception as e:  # noqa: BLE001
             log.error("[Keep-Alive Daemon] Poll error: %s", e)
+        loop_done_ts = time.time()
         while True:
             _KEEPALIVE_WAKE_EVENT.clear()
             interval_sec = _keepalive_interval_sec()
-            last_run = int(KEEPALIVE_STATE.get("last_run") or time.time())
-            target_ts = last_run + interval_sec
+            base_ts = max(float(KEEPALIVE_STATE.get("last_run") or 0), loop_done_ts)
+            target_ts = int(base_ts) + interval_sec
             KEEPALIVE_STATE["next_run"] = target_ts
             remaining = target_ts - time.time()
             if remaining <= 0:
