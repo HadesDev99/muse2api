@@ -3,6 +3,11 @@ name: Build Desktop Apps (macOS & Windows)
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Git ref or tag to build (keep dispatch --ref on main so Rust/pip caches stay warm)"
+        required: false
+        default: ""
+        type: string
       platforms:
         description: "Target platforms to build"
         required: false
@@ -34,6 +39,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -43,10 +50,13 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Verify release tag matches app versions
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(inputs.ref, 'v') || startsWith(inputs.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/v')
         shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref || github.ref_name }}
         run: |
-          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_REF="${TARGET_REF#refs/tags/}"
+          TAG_VER="${TAG_REF#v}"
           python -c '
           import json, sys
           tag_ver = sys.argv[1]
@@ -66,12 +76,31 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: desktop-${{ matrix.target }}
           workspaces: |
             rust-worker -> target
             desktop/src-tauri -> target
 
+      - name: Cache Tauri CLI and bundler tools (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/tauri
+            ~/AppData/Local/npm-cache
+          key: tauri-tools-Windows-v2
+
+      - name: Cache Tauri CLI and bundler tools (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/tauri
+            ~/.npm
+          key: tauri-tools-macOS-v2
+
       - name: Install Python dependencies and PyInstaller
-        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt pyinstaller
+        run: python -m pip install -r requirements.txt pyinstaller
 
       - name: Run cross-platform packaging tests and check admin.html
         env:
@@ -116,11 +145,13 @@ jobs:
   release:
     name: Publish GitHub Release & Updater Manifest
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && inputs.publish_release != false
+    if: (startsWith(inputs.ref, 'v') || startsWith(inputs.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/v')) && inputs.publish_release != false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -130,11 +161,14 @@ jobs:
 
       - name: Flatten release artifacts and generate latest.json
         shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref || github.ref_name }}
         run: |
           find release-assets -mindepth 2 -type f -exec mv -f {} release-assets/ \;
           find release-assets -mindepth 1 -type d -empty -delete
           ls -la release-assets
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${TARGET_REF#refs/tags/}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
           python3 tools/build_updater_manifest.py \
             --version "${TAG#v}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -145,4 +179,5 @@ jobs:
       - name: Attach installers and latest.json to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: release-assets/*

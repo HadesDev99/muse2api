@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import hashlib
 import json
@@ -428,6 +429,43 @@ def check_no_tracked_secrets(root: Path = ROOT) -> None:
         raise SystemExit(f"Refusing release: sensitive runtime files tracked in git: {', '.join(bad)}")
 
 
+def _run_parallel_checks(
+    tasks: list[tuple[str, list[str], Path | None, dict[str, str] | None]],
+    max_workers: int,
+) -> None:
+    def _exec(task: tuple[str, list[str], Path | None, dict[str, str] | None]) -> tuple[str, list[str], float, int, str, str]:
+        label, cmd, cwd, env = task
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd or ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        return label, cmd, time.monotonic() - t0, proc.returncode, proc.stdout, proc.stderr
+
+    failures: list[tuple[str, list[str], int, str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = [pool.submit(_exec, t) for t in tasks]
+        for fut in as_completed(futs):
+            label, cmd, elapsed, rc, out, err = fut.result()
+            if rc == 0:
+                print(f"[release] PASS {label} ({elapsed:.1f}s)", flush=True)
+            else:
+                print(f"[release] FAIL {label} (exit {rc}, {elapsed:.1f}s)", flush=True)
+                failures.append((label, cmd, rc, out, err))
+    if failures:
+        for label, cmd, rc, out, err in failures:
+            print(f"\n=== FAILED: {label} (exit {rc}) ===", file=sys.stderr)
+            print(f"$ {' '.join(cmd)}", file=sys.stderr)
+            if out.strip():
+                print(out.rstrip(), file=sys.stderr)
+            if err.strip():
+                print(err.rstrip(), file=sys.stderr)
+        raise SystemExit(f"Release QA failed ({len(failures)} check(s) failed)")
+
+
 def run_checks(
     expected_version: str | None = None,
     skip_layout: bool = False,
@@ -440,16 +478,30 @@ def run_checks(
     print(f"[release] Version files, highlights, and docs verified for {version}", flush=True)
 
     run([sys.executable, "tools/build_admin.py", "--check"])
-    run(["node", "tests/test_vi_localization.mjs"])
-    run(["node", "tests/test_admin_api_error_messages.mjs"])
-    run(["node", "tests/test_studio_poll.mjs"])
-    run(["cargo", "test"], cwd=ROOT / "rust-worker")
 
     py_bin = Path(sys.executable) if use_current_python else ensure_build_python()
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = f"{ROOT / 'src'}{os.pathsep}{ROOT}{os.pathsep}{ROOT / 'tests'}"
-    for name in RELEASE_PYTHON_TESTS:
-        run([str(py_bin), str(ROOT / "tests" / name)], env=base_env)
+
+    # Schedule longest tests first so the parallel pool avoids a tail bottleneck.
+    slow_first = ("test_auto_import.py", "test_10k_concurrency.py")
+    ordered_py = [n for n in slow_first if n in RELEASE_PYTHON_TESTS] + [
+        n for n in RELEASE_PYTHON_TESTS if n not in slow_first
+    ]
+    tasks: list[tuple[str, list[str], Path | None, dict[str, str] | None]] = [
+        (f"python:{ordered_py[0]}", [str(py_bin), str(ROOT / "tests" / ordered_py[0])], ROOT, base_env),
+        ("cargo:rust-worker", ["cargo", "test"], ROOT / "rust-worker", None),
+        *(
+            (f"python:{name}", [str(py_bin), str(ROOT / "tests" / name)], ROOT, base_env)
+            for name in ordered_py[1:]
+        ),
+        ("node:test_vi_localization.mjs", ["node", "tests/test_vi_localization.mjs"], ROOT, None),
+        ("node:test_admin_api_error_messages.mjs", ["node", "tests/test_admin_api_error_messages.mjs"], ROOT, None),
+        ("node:test_studio_poll.mjs", ["node", "tests/test_studio_poll.mjs"], ROOT, None),
+    ]
+    workers = min(4, max(2, os.cpu_count() or 2))
+    print(f"[release] Running {len(tasks)} QA checks across {workers} workers...", flush=True)
+    _run_parallel_checks(tasks, max_workers=workers)
 
     if not skip_layout:
         run([str(py_bin), str(ROOT / "tests" / "test_admin_layout.py")], env=base_env)
@@ -692,10 +744,12 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
         )
     }
 
+    # Dispatch on main so GitHub Actions scopes Rust/pip caches to refs/heads/main across tags.
     run([
         "gh", "workflow", "run", "build-desktop.yml",
         "-R", repo,
-        "--ref", tag,
+        "--ref", "main",
+        "-f", f"ref={tag}",
         "-f", "platforms=windows",
         "-f", "publish_release=false",
     ])
@@ -718,7 +772,9 @@ def build_windows_ci(repo: str, tag: str, head_sha: str, staging_dir: Path) -> l
         )
         for item in runs:
             rid = item.get("databaseId")
-            if rid not in before_ids and (item.get("headSha") == head_sha or item.get("headBranch") == tag):
+            if rid not in before_ids and (
+                item.get("headSha") == head_sha or item.get("headBranch") in ("main", tag)
+            ):
                 run_id = int(rid)
                 break
         if run_id is not None:

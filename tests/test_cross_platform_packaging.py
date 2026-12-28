@@ -131,6 +131,53 @@ class CrossPlatformPackagingTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:*/*", urls)
         self.assertIn("http://localhost:*/*", urls)
 
+    def test_prebuilt_wiremux_sha256_verification_and_fallback(self):
+        import hashlib
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "build_sidecars",
+            Path(__file__).resolve().parents[1] / "desktop" / "build_sidecars.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        payload = b"MZ-fake-wiremux-binary"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        sums_text = f"{good_sha}  wiremux-windows-x86_64.exe\n"
+        self.assertEqual(mod._parse_sha256sums(sums_text)["wiremux-windows-x86_64.exe"], good_sha)
+
+        class _Resp:
+            def __init__(self, data: bytes):
+                self._data = data
+            def read(self) -> bytes:
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def _fake_open(good: bool):
+            def _open(req, timeout=20):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if url.endswith("/SHA256SUMS"):
+                    return _Resp(sums_text.encode("utf-8"))
+                return _Resp(payload if good else b"tampered-binary")
+            return _open
+
+        with TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "wiremux-x86_64-pc-windows-msvc.exe"
+            with mock.patch.object(mod.urllib.request, "urlopen", side_effect=_fake_open(True)):
+                got = mod._try_download_prebuilt_wiremux("x86_64-pc-windows-msvc", dst)
+            self.assertEqual(got, dst)
+            self.assertEqual(dst.read_bytes(), payload)
+
+            bad_dst = Path(tmp) / "wiremux-bad.exe"
+            with mock.patch.object(mod.urllib.request, "urlopen", side_effect=_fake_open(False)):
+                got_bad = mod._try_download_prebuilt_wiremux("x86_64-pc-windows-msvc", bad_dst)
+            self.assertIsNone(got_bad)
+            self.assertFalse(bad_dst.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
