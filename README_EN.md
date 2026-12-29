@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.3.0-brightgreen" alt="Version 2.3.0" />
+  <img src="https://img.shields.io/badge/Version-2.4.0-brightgreen" alt="Version 2.4.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,8 +22,10 @@ Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects 
 
 ---
 
-## Key Features (v2.3.0)
+## Key Features (v2.4.0)
 
+- **Optional VPN Login Proxy, 0 to 100 Proxy Quality Scoring & Account Auto-Restore (`v2.4.0`)**: Supports optional Pool or custom HTTP/SOCKS5 proxies for Surfshark/Proton login, re-authentication, and silent cookie refresh with 1-click proxy edit/removal, 6-second preflight before Chrome launch, clean proxy vs session error separation, and pool issue alerts; scores proxy quality from 0 to 100 (grades A to F) and automatically restores Muse accounts paused solely by temporary proxy outages once proxies recover or capacity opens.
+- **Parallel Auto-Import / Auto Re-Login & Video Stability (`v2.4.0`)**: Runs Auto-Import and Auto Re-Login in parallel (1 to 10 threads, default 3) with in-flight proxy slot locking; adds GeoJS fallback, video `budget_exhausted` and formatting error detection across Rust and Python workers, decaying `video_fail_streak` demotion, automatic region cooldown reset on proxy change, `seconds` alias on `POST /v1/videos`, and duration-tiered default video timeouts.
 - **In-App Surfshark / Proton VPN Management & Auto Session Refresh (`v2.3.0`)**: 1-click browser login (real Chrome on host/Desktop or virtual Xvfb display inside Docker) to auto-provision and IP-check WireGuard tunnels; persists an isolated Chromium profile per VPN account to silently refresh expired cookies or Cloudflare blocks, auto-fetches subscription expiry and auto-renew status with 7-day warnings and manual notes, and upgrades the Proxy Pool tab with search, filters, pagination, batch actions, and port range `18801 to 18900`.
 - **Passwordless Local Admin, 1-Command Recovery & Safe Upgrades (`v2.3.0`)**: Lets local deployments skip the admin password while keeping `/v1/*` and remote Tunnel access protected by `MUSE2API_KEY`, ships 100% local emergency recovery scripts for macOS/Linux/Windows, chains expired Muse account auto re-login in batches of 5, and guards upgrades across Web and Desktop App with `/admin/update/preflight`, browser process cleanup, and SQLite checkpointing.
 - **10,000-Concurrency Async Architecture & 64-Shard Rust Noise Worker (`v2.2.0`)**: Image generation, video generation, and all 4 SSE chat endpoints stream directly through a non-blocking HTTP keep-alive bridge on `uvloop` (zero Python threads held while waiting), backed by a 64-shard `NoisePool` (16,384 warm connections), disk-spooled reference media (`ref_spool`) to keep RAM flat, coalesced background SQLite batching, and `O(1)` account pool waiters supporting live `max_concurrency` tuning from `1 to 10000`.

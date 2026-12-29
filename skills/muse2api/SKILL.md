@@ -169,7 +169,7 @@ Sync shortcuts:
 
 ## 6. AI Video Generation (4 to 30s, Native Audio)
 
-- **Duration**: integer `4` to `30` seconds (defaults to `6` when omitted). Video accounts are scheduled by fewest seconds used in each account's Meta weekly reset cycle (`weekly_reset_at`).
+- **Duration**: integer `4` to `30` seconds via `duration` or `seconds` alias (defaults to `6` when omitted; default video timeouts scale by duration tier). Video accounts are scheduled by fewest seconds used in each account's Meta weekly reset cycle (`weekly_reset_at`).
 - **Aspect ratios (`size`)**: `16:9`, `9:16`, `1:1`, `21:9`, `4:3`, `3:4`.
 - **Multi-reference tags**: pass `images[]`, `videos[]`, `audios[]`, or `files[]` and cite `@Image1`, `@Image2`, `@Video1`, `@Audio1` in `prompt`. A single image without tags serves as Frame 0 (I2V).
 - **Video edit or extend**: set `"video_mode": "edit"` or `"video_mode": "extend"` together with `"videos": [{"url": "..."}]`.
@@ -266,9 +266,10 @@ Muse2API ships with a zero-dependency JSON-RPC 2.0 MCP server (also reachable th
 All `/admin/*` endpoints require `Authorization: Bearer $MUSE2API_KEY` (or an authenticated `/admin` session cookie):
 
 - `GET /admin/status`: pool overview, engine status, active tasks, tunnel status, and `runtime_settings`.
-- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `rtk_compress_enabled`, `estimate_usage`, `public_base`, `max_concurrency` (`1` to `10000`), `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `save_media`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
+- `GET /admin/runtime-settings` and `PUT /admin/runtime-settings`: live toggle and persist `tool_protocol`, `stream_reasoning`, `thread_cache_enabled`, `auto_delete_threads`, `mcp_enabled`, `rtk_compress_enabled`, `estimate_usage`, `public_base`, `max_concurrency` (`1` to `10000`), `auto_relogin_concurrency` (`1` to `10`), `queue_timeout`, `image_timeout`, `video_timeout`, `chat_timeout`, `save_media`, `media_retention_days`, `max_tasks`, `busy_retries`, `video_hedge`, `keepalive_disabled_accounts`.
 - `GET/POST /admin/accounts` (includes `video_7d_sec`, `video_24h_sec`, `video_cycle_reset_at`, `video_recovering_24h_sec`, `video_enabled`, `block_reason`, `has_credentials`), `PATCH/DELETE /admin/accounts/{id}`, `POST /admin/accounts/{id}/test`, `POST /admin/accounts/{id}/quota`, `POST /admin/accounts/{id}/reset-vm`.
-- `GET/POST /admin/proxies`, `PUT /admin/proxies/settings`, `POST /admin/proxies/auto-assign`, `POST /admin/proxies/test-all`.
+- `GET/POST /admin/proxies` (with `quality_score` 0 to 100 and `quality_grade` A to F), `PUT /admin/proxies/settings`, `POST /admin/proxies/auto-assign`, `POST /admin/proxies/test-all`.
+- `GET /admin/vpn-accounts`, `POST /admin/vpn-accounts/connect` (supports optional `proxy_mode`, `proxy`, `proxy_pool_id`, `save_proxy`), `PATCH/DELETE /admin/vpn-accounts/{id}` (edit notes, expiry, proxy, or `clear_proxy`), `POST /admin/vpn-accounts/{id}/provision`.
 - `GET /admin/tasks`, `POST /admin/tasks/clear`, `GET /admin/media`, `POST /admin/media/delete`.
 - `GET /admin/tunnel`, `POST /admin/tunnel/start`, `POST /admin/tunnel/stop`, `PUT /admin/tunnel/config`.
 
