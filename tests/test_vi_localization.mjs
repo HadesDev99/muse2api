@@ -85,6 +85,8 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     'New VM lease rejected (HTTP 403): Meta age verification required',
     'VM reset (a1b2c3d4)',
     'Auto-switched from blocked proxy us-wg-16',
+    'Auto-restored on recovered proxy ss-uk-lon',
+    'Auto-restored on proxy ss-us-ash',
     'Disabled: proxy us-wg-16 failed IP check, no healthy fallback',
     '7-day video limit reached',
     '24h video limit reached',

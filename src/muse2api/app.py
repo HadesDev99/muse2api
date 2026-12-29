@@ -7945,6 +7945,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
         if not existing:
             raise HTTPException(404, "Account not found")
         changes = {"label": req.label, "enabled": req.enabled, "video_enabled": req.video_enabled}
+        if req.enabled is not None:
+            changes["proxy_auto_disabled"] = False
         has_pool_pick = bool(req.proxy_pool_id)
         if has_pool_pick or "proxy" in req.model_fields_set:
             if aid in ACCOUNT_POOL.busy_accounts:
@@ -7972,6 +7974,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 )
                 if cap_err:
                     raise HTTPException(409, cap_err)
+            if not proxy:
+                changes["proxy_auto_disabled"] = False
             if proxy != (existing.get("proxy") or {}):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
@@ -8616,6 +8620,18 @@ def _reconcile_all_disabled_proxies() -> dict:
     }
 
 
+def _is_proxy_auto_disabled(acc: dict) -> bool:
+    """Return True when an account was auto-disabled solely due to proxy unavailability."""
+    if "proxy_auto_disabled" in acc:
+        return bool(acc.get("proxy_auto_disabled"))
+    # Backward compatibility for accounts auto-disabled before proxy_auto_disabled was persisted.
+    note = str(acc.get("note") or "")
+    return (
+        "no healthy fallback" in note
+        and (note.startswith("Disabled: proxy ") or note.startswith("Disabled: VPN account "))
+    )
+
+
 def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
     """Migrate accounts off auto-disabled proxies onto healthy pool proxies, never falling back to direct IP."""
     if not disabled_ids:
@@ -8633,7 +8649,9 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
     with ACCOUNT_POOL.cond:
         affected = [
             a for a in list(store.accounts)
-            if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in bad_servers
+            if a.get("enabled", True)
+            and isinstance(a.get("proxy"), dict)
+            and a["proxy"].get("server") in bad_servers
         ]
         for acc in affected:
             aid = acc["id"]
@@ -8653,6 +8671,7 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                 store.update_account(
                     aid,
                     proxy=cfg,
+                    proxy_auto_disabled=False,
                     synced_at=0,
                     last_keepalive=0,
                     checked_at=0,
@@ -8673,6 +8692,7 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                 store.update_account(
                     aid,
                     enabled=False,
+                    proxy_auto_disabled=True,
                     synced_at=0,
                     last_keepalive=0,
                     checked_at=0,
@@ -8696,6 +8716,140 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
         "disabled_accounts": disabled_accs,
         "skipped_busy": skipped_busy,
     }
+
+
+def _restore_proxy_auto_disabled_accounts() -> list[dict]:
+    """Re-attach and re-enable accounts that were auto-disabled solely due to proxy unavailability."""
+    cap = max(1, int(getattr(proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY)))
+    restored: list[dict] = []
+    batch_updates: list[tuple[str, dict]] = []
+    with ACCOUNT_POOL.cond:
+        accounts_snap = list(store.accounts)
+        candidates = [
+            a for a in accounts_snap
+            if a.get("enabled", True) is False
+            and a.get("id") not in ACCOUNT_POOL.busy_accounts
+            and not str(a.get("block_reason") or "").strip()
+            and _is_proxy_auto_disabled(a)
+        ]
+        if not candidates:
+            return []
+
+        usage: dict[str, int] = {}
+        for acc in accounts_snap:
+            ap = acc.get("proxy")
+            if isinstance(ap, dict):
+                srv = str(ap.get("server") or "").strip()
+                if srv:
+                    usage[srv] = usage.get(srv, 0) + 1
+
+        healthy_by_server: dict[str, tuple[dict, dict]] = {}
+        healthy_ranked: list[tuple[dict, dict, int, int, int]] = []
+        with proxy_pool._lock:
+            for e in proxy_pool.entries:
+                if not is_proxy_quality_eligible(e):
+                    continue
+                st = e.get("status") or {}
+                if st.get("ok") is not True:
+                    continue
+                srv = str(e.get("server") or "").strip()
+                if not srv:
+                    continue
+                cfg = proxy_pool.resolve_proxy_config(e["id"])
+                if not cfg:
+                    continue
+                q_score = (
+                    int(st["quality_score"])
+                    if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
+                    else score_proxy_status(st)[0]
+                )
+                lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
+                created_at = int(e.get("created_at") or 0)
+                healthy_by_server[srv] = (e, cfg)
+                healthy_ranked.append((e, cfg, -q_score, lat, created_at))
+
+        if not healthy_ranked:
+            return []
+
+        def _queue_restore(acc: dict, entry: dict, cfg: dict, same_proxy: bool) -> None:
+            aid = acc["id"]
+            px_name = str(entry.get("name") or cfg["server"])
+            batch_updates.append((
+                aid,
+                {
+                    "enabled": True,
+                    "proxy_auto_disabled": False,
+                    "proxy": cfg,
+                    "synced_at": 0,
+                    "last_keepalive": 0,
+                    "checked_at": 0,
+                    "proxy_status": {},
+                    "note": (
+                        f"Auto-restored on recovered proxy {px_name}"
+                        if same_proxy
+                        else f"Auto-restored on proxy {px_name}"
+                    ),
+                },
+            ))
+            restored.append({
+                "account_id": aid,
+                "label": acc.get("label") or aid,
+                "proxy": px_name,
+                "same_proxy": same_proxy,
+            })
+
+        # Pass 1: keep accounts on their own recovered proxy when under capacity (preserves IP stickiness).
+        remaining: list[dict] = []
+        for acc in candidates:
+            cur_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+            own = healthy_by_server.get(cur_srv) if cur_srv else None
+            if own is not None and usage.get(cur_srv, 0) <= cap:
+                _queue_restore(acc, own[0], own[1], True)
+            else:
+                remaining.append(acc)
+
+        # Pass 2: re-attach remaining paused accounts onto the least-loaded, highest-scoring healthy proxy.
+        for acc in remaining:
+            old_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+            best_entry = None
+            best_cfg = None
+            best_key = None
+            for entry, cfg, neg_score, lat, created_at in healthy_ranked:
+                srv = cfg["server"]
+                eff_used = usage.get(srv, 0) - (1 if srv == old_srv else 0)
+                if eff_used >= cap:
+                    continue
+                key = (eff_used, neg_score, lat, created_at)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_entry = entry
+                    best_cfg = cfg
+            if best_cfg is None or best_entry is None:
+                break
+            new_srv = best_cfg["server"]
+            if old_srv:
+                usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
+            usage[new_srv] = usage.get(new_srv, 0) + 1
+            _queue_restore(acc, best_entry, best_cfg, new_srv == old_srv)
+
+        if batch_updates:
+            if callable(getattr(type(store), "bulk_update_accounts", None)):
+                store.bulk_update_accounts(batch_updates)
+            else:
+                for aid, fields in batch_updates:
+                    store.update_account(aid, **fields)
+            for aid, _ in batch_updates:
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                ACCOUNT_POOL._wake_one_async_locked(aid)
+            ACCOUNT_POOL.cond.notify_all()
+
+    if restored:
+        log.info(
+            "Proxy recovery restored %d auto-disabled account(s)",
+            len(restored),
+        )
+    return restored
 
 
 def _record_proxy_region_strike(cur_acc: dict) -> None:
@@ -9344,27 +9498,29 @@ def _migrate_or_disable_bound_accounts(
             if old_srv:
                 usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             usage[new_srv] = usage.get(new_srv, 0) + 1
-            batch_updates.append((
-                aid,
-                {
-                    "proxy": chosen_cfg,
-                    "synced_at": 0,
-                    "last_keepalive": 0,
-                    "checked_at": 0,
-                    "proxy_status": {},
-                    "note": switched_note,
-                },
-            ))
+            upd_mig = {
+                "proxy": chosen_cfg,
+                "synced_at": 0,
+                "last_keepalive": 0,
+                "checked_at": 0,
+                "proxy_status": {},
+                "note": switched_note,
+            }
+            if a.get("enabled", True):
+                upd_mig["proxy_auto_disabled"] = False
+            batch_updates.append((aid, upd_mig))
             migrated_count += 1
         else:
             if old_srv:
                 usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             was_enabled = bool(a.get("enabled", True))
+            keep_auto_disabled = bool(was_enabled or _is_proxy_auto_disabled(a))
             batch_updates.append((
                 aid,
                 {
                     "proxy": {},
                     "enabled": False,
+                    "proxy_auto_disabled": keep_auto_disabled,
                     "synced_at": 0,
                     "last_keepalive": 0,
                     "checked_at": 0,
@@ -9585,6 +9741,10 @@ def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> di
             "skipped_busy": [],
         }
         out.update(reconciled)
+    if ok_count > 0:
+        out["restored_accounts"] = _restore_proxy_auto_disabled_accounts()
+    elif reconcile:
+        out["restored_accounts"] = []
     return out
 
 
@@ -9850,6 +10010,7 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
 def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
     if req.max_accounts_per_proxy is None and req.sweep_interval_minutes is None:
         raise HTTPException(400, "No proxy pool settings provided")
+    prev_limit = proxy_pool.max_accounts_per_proxy
     try:
         if req.max_accounts_per_proxy is not None:
             proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
@@ -9858,7 +10019,12 @@ def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
             _wake_proxy_sweep_loop()
     except ProxyPoolError as exc:
         raise HTTPException(400, str(exc)) from None
-    return {"ok": True, **_proxies_payload()}
+    restored = (
+        _restore_proxy_auto_disabled_accounts()
+        if req.max_accounts_per_proxy is not None and req.max_accounts_per_proxy > prev_limit
+        else []
+    )
+    return {"ok": True, "restored_accounts": restored, **_proxies_payload()}
 
 
 @app.post("/admin/proxies/auto-assign")
@@ -9873,7 +10039,8 @@ def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_fact
         for item in res["assigned"]:
             engine._last_http_renew.pop(item["account_id"], None)
             invalidate_token_cache(item["account_id"])
-        return {"ok": True, **res, **_proxies_payload()}
+    restored = _restore_proxy_auto_disabled_accounts()
+    return {"ok": True, **res, "restored_accounts": restored, **_proxies_payload()}
 
 
 @app.patch("/admin/proxies/{pid}")
@@ -9965,6 +10132,7 @@ async def test_pool_proxy(pid: str, auto_disable: bool = True, _=Depends(auth)):
             "proxy": proxy_pool.public_entry(entry, store.accounts),
             "migrated_accounts": summary["migrated_accounts"],
             "disabled_accounts": summary["disabled_accounts"],
+            "restored_accounts": summary["restored_accounts"],
             "skipped_busy": summary["skipped_busy"],
             **_proxies_payload(),
         }
@@ -11278,6 +11446,7 @@ def _sweep_proxies_sync() -> None:
     for pe in recovered:
         _clear_proxy_region_strikes(pe.get("server"))
     _reconcile_all_disabled_proxies()
+    _restore_proxy_auto_disabled_accounts()
 
 
 async def _proxy_sweep_loop():
@@ -11287,6 +11456,10 @@ async def _proxy_sweep_loop():
     _PROXY_SWEEP_WAKE = (asyncio.get_running_loop(), ev)
     last_run = time.monotonic()
     log.info("[Proxy Pool] Periodic health & recovery sweep started (interval: %dm)", proxy_pool.sweep_interval_minutes)
+    try:
+        await asyncio.to_thread(_restore_proxy_auto_disabled_accounts)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Startup proxy account restore error: %s", e)
     while True:
         ev.clear()
         interval_sec = max(60, proxy_pool.sweep_interval_minutes * 60)

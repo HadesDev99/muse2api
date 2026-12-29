@@ -2406,6 +2406,8 @@ const SERVER_EN_PATTERNS_VI: Array<[RegExp, string]> = [
   [/^Auto-switched from blocked proxy (.+)$/, "Đã tự chuyển khỏi proxy lỗi $1"],
   [/^Auto-switched from removed VPN account (.+)$/, "Đã tự chuyển khỏi tài khoản VPN đã xóa $1"],
   [/^Auto-switched from removed proxy (.+)$/, "Đã tự chuyển khỏi proxy đã xóa $1"],
+  [/^Auto-restored on recovered proxy (.+)$/, "Đã tự bật lại trên proxy vừa hồi $1"],
+  [/^Auto-restored on proxy (.+)$/, "Đã tự bật lại trên proxy $1"],
   [/^Disabled: proxy (.+) failed IP check, no healthy fallback$/, "Đã tắt: proxy $1 lỗi IP, không còn proxy sạch thay thế"],
   [/^Disabled: VPN account (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: tài khoản VPN $1 đã xóa, không còn proxy sạch thay thế"],
   [/^Disabled: proxy (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: proxy $1 đã xóa, không còn proxy sạch thay thế"],
