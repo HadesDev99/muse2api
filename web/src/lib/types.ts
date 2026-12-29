@@ -235,6 +235,8 @@ export interface VpnAccountEntry {
   enabled_proxy_count: number
   healthy_proxy_count: number
   has_profile?: boolean
+  proxy?: AccountProxyInfo | null
+  proxy_issue?: "pool_deleted" | "pool_disabled" | "pool_unreachable" | "proxy_failed" | null
   subscription_expires_at?: number | null
   subscription_renew?: boolean | null
   subscription_delinquent?: number
@@ -259,6 +261,7 @@ export interface VpnConnectStatus {
   message?: string
   error?: string
   login_url?: string
+  proxy?: AccountProxyInfo | null
   vpn_account_id?: string
   vpn_account?: VpnAccountEntry
   added_count?: number

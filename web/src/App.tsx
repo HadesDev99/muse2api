@@ -1318,6 +1318,7 @@ export function App() {
               <div className={activeTab === "vpn" ? "" : "hidden"} data-tab-panel="vpn">
                 <VpnAccountsTab
                   vpnAccounts={vpnAccounts}
+                  proxies={proxies}
                   vpnLoginAvailable={vpnLoginAvailable}
                   lang={lang}
                   api={api}
@@ -1606,6 +1607,7 @@ export function App() {
           open={vpnDialog.open}
           mode={vpnDialog.mode}
           account={vpnDialog.account}
+          proxies={proxies}
           initialProvider={vpnDialog.provider}
           initialCount={vpnDialog.initialCount}
           initialCountries={vpnDialog.initialCountries}

@@ -56,6 +56,25 @@ export function getPickablePoolProxies(
     })
 }
 
+export function getVpnPoolProxies(proxies: ProxyPoolEntry[]): ProxyPoolEntry[] {
+  return proxies
+    .filter((p) => p.enabled !== false && p.status?.reachable !== false)
+    .sort((a, b) => {
+      const okRankA = a.status?.ok === true ? 0 : a.status?.reachable === true ? 1 : 2
+      const okRankB = b.status?.ok === true ? 0 : b.status?.reachable === true ? 1 : 2
+      if (okRankA !== okRankB) return okRankA - okRankB
+      const scoreA = typeof a.status?.quality_score === "number" ? a.status.quality_score : -1
+      const scoreB = typeof b.status?.quality_score === "number" ? b.status.quality_score : -1
+      if (scoreA !== scoreB) return scoreB - scoreA
+      const latA =
+        typeof a.status?.latency_ms === "number" ? a.status.latency_ms : Number.POSITIVE_INFINITY
+      const latB =
+        typeof b.status?.latency_ms === "number" ? b.status.latency_ms : Number.POSITIVE_INFINITY
+      if (latA !== latB) return latA - latB
+      return (a.name || a.server).localeCompare(b.name || b.server)
+    })
+}
+
 export async function copyToClipboard(text: string): Promise<void> {
   if (!text) throw new Error("Empty")
   if (navigator.clipboard && window.isSecureContext) {

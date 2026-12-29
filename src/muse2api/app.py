@@ -116,7 +116,15 @@ from muse2api.store import (
     needs_one_tap_renewal,
 )
 from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
+from muse2api.proxy import (
+    MAX_ACCOUNTS_PER_PROXY,
+    normalize_server,
+    preflight_proxy,
+    proxy_capacity_error,
+    public_proxy,
+    request_proxy_context,
+    split_proxy_url,
+)
 from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
                         guess_timezone, is_proxy_quality_eligible,
                         score_proxy_status)
@@ -2632,6 +2640,10 @@ class VpnAccountConnectRequest(BaseModel):
     keepalive: int | None = None
     timeout: int = Field(default=300, ge=60, le=900)
     headless: bool | None = None
+    proxy_mode: Literal["default", "account", "proxy"] | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str = ""
+    save_proxy: bool = True
 
 
 class VpnAccountGenerateRequest(BaseModel):
@@ -2658,6 +2670,9 @@ class VpnAccountPatchRequest(BaseModel):
     subscription_expires_at: int | str | None = None
     clear_subscription_expires_at: bool = False
     subscription_note: str | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str | None = None
+    clear_proxy: bool = False
 
 
 class ProxyPoolBatchRequest(BaseModel):
@@ -8781,6 +8796,20 @@ def list_vpn_accounts(_=Depends(auth)):
     }
 
 
+def _resolve_vpn_pool_proxy(pool_pid: str) -> dict[str, Any]:
+    pool_entry = proxy_pool.get_entry(pool_pid)
+    if not pool_entry:
+        raise HTTPException(404, "Pool proxy not found")
+    if not pool_entry.get("enabled", True):
+        raise HTTPException(400, "Selected pool proxy is disabled")
+    if (pool_entry.get("status") or {}).get("reachable") is False:
+        raise HTTPException(400, "Selected pool proxy is unreachable")
+    resolved = proxy_pool.resolve_proxy_config(pool_pid)
+    if not resolved:
+        raise HTTPException(404, "Pool proxy not found")
+    return resolved
+
+
 @app.post("/admin/vpn-accounts/connect")
 async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
     if not _vpn_login_available():
@@ -8789,9 +8818,50 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             "In-app VPN browser login is disabled inside Docker without Xvfb. Use Desktop App, run outside Docker, or import WireGuard .conf files.",
         )
     prov = req.provider
-    if req.account_id and not vpn_accounts.get_account(req.account_id):
+    existing_vpn = vpn_accounts.get_account(req.account_id) if req.account_id else None
+    if req.account_id and not existing_vpn:
         raise HTTPException(404, "VPN account not found")
     target_countries = normalize_countries(req.countries)
+
+    mode = req.proxy_mode
+    if mode is None:
+        if req.proxy is not None or str(req.proxy_pool_id or "").strip():
+            mode = "proxy"
+        elif existing_vpn and existing_vpn.get("proxy"):
+            mode = "account"
+        else:
+            mode = "default"
+
+    effective_proxy: dict[str, Any] | None = None
+    effective_pool_id = ""
+    should_set_proxy = False
+    if mode == "account":
+        if not (existing_vpn and existing_vpn.get("proxy")):
+            raise HTTPException(400, "Selected VPN account has no saved proxy")
+        effective_proxy = dict(existing_vpn["proxy"])
+        effective_pool_id = str(existing_vpn.get("proxy_pool_id") or "").strip()
+    elif mode == "proxy":
+        pool_pid = str(req.proxy_pool_id or "").strip()
+        if pool_pid:
+            effective_proxy = _resolve_vpn_pool_proxy(pool_pid)
+            effective_pool_id = pool_pid
+        else:
+            if req.proxy is None:
+                raise HTTPException(400, "Proxy URL is required")
+            effective_proxy = req.proxy.configuration(existing_vpn.get("proxy") if existing_vpn else None)
+            effective_pool_id = ""
+        should_set_proxy = bool(req.save_proxy)
+    elif mode == "default":
+        if req.proxy_mode == "default" and existing_vpn and existing_vpn.get("proxy") and req.save_proxy:
+            should_set_proxy = True
+            effective_proxy = None
+            effective_pool_id = ""
+
+    if effective_proxy:
+        target_host = "my.surfshark.com" if prov == "surfshark" else "account.protonvpn.com"
+        ok_px, px_err = await asyncio.to_thread(preflight_proxy, effective_proxy, target_host, 443, 6.0)
+        if not ok_px:
+            raise HTTPException(400, px_err)
 
     async def _on_connected(
         *,
@@ -8816,6 +8886,9 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
                 subscription_renew=sub_info.get("subscription_renew"),
                 cookies=cookies,
                 meta={},
+                proxy=effective_proxy,
+                proxy_pool_id=effective_pool_id,
+                set_proxy=should_set_proxy,
                 status="connected",
                 last_error="",
             )
@@ -8835,6 +8908,9 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
                 subscription_grace_end=info.get("subscriptionGraceEnd"),
                 cookies=cookies,
                 meta=meta,
+                proxy=effective_proxy,
+                proxy_pool_id=effective_pool_id,
+                set_proxy=should_set_proxy,
                 status="connected",
                 last_error="",
             )
@@ -8863,7 +8939,10 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             if prov == "surfshark":
                 n = max(1, min(SURFSHARK_MAX_BATCH, auto_count))
                 ka = 0 if req.keepalive is None else int(req.keepalive)
-                clusters = await asyncio.to_thread(fetch_surfshark_clusters)
+                clusters = await asyncio.to_thread(
+                    fetch_surfshark_clusters,
+                    **({"proxy": effective_proxy} if effective_proxy else {}),
+                )
                 planned = await asyncio.to_thread(
                     plan_surfshark_endpoints,
                     clusters,
@@ -9050,6 +9129,7 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             headless=req.headless,
             configured_chromium=CFG.chromium,
             vpn_profiles_dir=CFG.vpn_profiles_dir,
+            proxy=effective_proxy,
             on_connected=_on_connected,
         )
     except ValueError as exc:
@@ -9153,10 +9233,27 @@ async def sync_vpn_account(vid: str, _=Depends(auth)):
 
 @app.patch("/admin/vpn-accounts/{vid}")
 async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(auth)):
-    if not vpn_accounts.get_account(vid):
+    existing = vpn_accounts.get_account(vid)
+    if not existing:
         raise HTTPException(404, "VPN account not found")
     set_exp = req.clear_subscription_expires_at or (req.subscription_expires_at is not None)
     exp_val = None if req.clear_subscription_expires_at else req.subscription_expires_at
+    set_proxy = False
+    proxy_val: dict[str, Any] | None = None
+    next_pool_id = ""
+    pool_pid = str(req.proxy_pool_id or "").strip()
+    if req.clear_proxy:
+        set_proxy = True
+        proxy_val = None
+        next_pool_id = ""
+    elif pool_pid:
+        set_proxy = True
+        proxy_val = _resolve_vpn_pool_proxy(pool_pid)
+        next_pool_id = pool_pid
+    elif "proxy" in req.model_fields_set:
+        set_proxy = True
+        proxy_val = req.proxy.configuration(existing.get("proxy")) if req.proxy else None
+        next_pool_id = ""
     try:
         updated = vpn_accounts.patch_account(
             vid,
@@ -9164,6 +9261,9 @@ async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(aut
             subscription_expires_at=exp_val,
             set_subscription_expires_at=set_exp,
             subscription_note=req.subscription_note,
+            proxy=proxy_val,
+            proxy_pool_id=next_pool_id,
+            set_proxy=set_proxy,
         )
     except VpnProviderError as exc:
         raise HTTPException(400, str(exc)) from None

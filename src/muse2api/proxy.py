@@ -133,6 +133,100 @@ def request_proxy_context(proxy: dict | None):
         yield request_proxies(proxy)
 
 
+def preflight_proxy(
+    proxy: dict,
+    target_host: str,
+    target_port: int = 443,
+    timeout: float = 6.0,
+) -> tuple[bool, str]:
+    """Verify HTTP or SOCKS5 proxy reachability, auth, and CONNECT to target_host:target_port.
+
+    Returns (True, "") on success or (False, canonical_error_message) on failure.
+    Never echoes proxy credentials.
+    """
+    parsed = urlsplit(normalize_server(proxy["server"]))
+    host = parsed.hostname
+    port = parsed.port
+    scheme = parsed.scheme
+    user = str(proxy.get("username") or "").encode("latin-1")
+    pw = str(proxy.get("password") or "").encode("latin-1")
+    if scheme in ("socks5", "socks5h") and (len(user) > 255 or len(pw) > 255):
+        return False, "VPN proxy authentication failed (SOCKS5 credentials too long)"
+
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+
+        def _read_exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise OSError("proxy closed connection")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        if scheme in ("socks5", "socks5h"):
+            method = 2 if (user or pw) else 0
+            sock.sendall(bytes((5, 1, method)))
+            ver_rep = _read_exact(2)
+            if ver_rep[0] != 5 or ver_rep[1] != method:
+                return False, "VPN proxy authentication failed (SOCKS5 method rejected)"
+            if method == 2:
+                sock.sendall(bytes((1, len(user))) + user + bytes((len(pw),)) + pw)
+                auth_rep = _read_exact(2)
+                if auth_rep != bytes((1, 0)):
+                    return False, "VPN proxy authentication failed (SOCKS5 credentials rejected)"
+            try:
+                addr = ipaddress.ip_address(target_host)
+            except ValueError:
+                dom = target_host.encode("idna")
+                dest = bytes((3, len(dom))) + dom
+            else:
+                dest = bytes((1 if addr.version == 4 else 4,)) + addr.packed
+            sock.sendall(bytes((5, 1, 0)) + dest + int(target_port).to_bytes(2, "big"))
+            rep = _read_exact(4)
+            if rep[0] != 5 or rep[1] != 0:
+                return False, f"VPN proxy failed to connect to target (SOCKS5 error {rep[1]})"
+            return True, ""
+
+        req_lines = [
+            f"CONNECT {target_host}:{target_port} HTTP/1.1",
+            f"Host: {target_host}:{target_port}",
+        ]
+        if user or pw:
+            auth_b64 = base64.b64encode(user + b":" + pw).decode("ascii")
+            req_lines.append(f"Proxy-Authorization: Basic {auth_b64}")
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+        head = bytearray()
+        while b"\r\n" not in head and len(head) < 4096:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            head.extend(chunk)
+        first = bytes(head).split(b"\r\n", 1)[0].decode("latin-1", errors="replace").strip()
+        parts = first.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if 200 <= code < 300:
+            return True, ""
+        if code == 407:
+            return False, "VPN proxy authentication failed (HTTP 407)"
+        if code > 0:
+            return False, f"VPN proxy rejected connection (HTTP {code})"
+        return False, "VPN proxy returned invalid response"
+    except socket.timeout:
+        return False, "VPN proxy timed out, change or remove proxy"
+    except OSError:
+        return False, "VPN proxy unreachable, check address or switch proxy"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class _RelayServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     block_on_close = False
@@ -147,6 +241,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         relay = self.server.relay
         client = self.request
         upstream = None
+        upstream_ready = False
         try:
             if not relay.track(client):
                 return
@@ -177,6 +272,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 upstream = relay.connect_socks(host, port)
                 if not relay.track(upstream):
                     return
+                upstream_ready = True
                 if method == b"CONNECT":
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 else:
@@ -195,6 +291,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 if method != b"CONNECT":
                     headers.append(b"Connection: close")
                 upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
+                upstream_ready = True
             client.settimeout(30)
             upstream.settimeout(30)
             while not relay.closed:
@@ -205,6 +302,8 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                         return
                     (upstream if source is client else client).sendall(data)
         except (OSError, ValueError, UnicodeError):
+            if not upstream_ready:
+                relay.note_upstream_error()
             # A failed proxy must never trigger a direct connection.
             try:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -232,6 +331,7 @@ class HTTPProxyRelay:
             credentials = (proxy.get("username", "") + ":" + proxy.get("password", "")).encode("latin-1")
             self.authorization = b"Basic " + base64.b64encode(credentials)
         self.closed = False
+        self.upstream_errors = 0
         self._sockets = set()
         self._lock = threading.Lock()
         self.server = _RelayServer(("127.0.0.1", 0), _RelayHandler)
@@ -286,6 +386,10 @@ class HTTPProxyRelay:
         except Exception:
             sock.close()
             raise
+
+    def note_upstream_error(self):
+        with self._lock:
+            self.upstream_errors += 1
 
     def track(self, sock):
         with self._lock:
