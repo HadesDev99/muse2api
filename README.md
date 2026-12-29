@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.3.0-brightgreen" alt="Version 2.3.0" />
+  <img src="https://img.shields.io/badge/Version-2.4.0-brightgreen" alt="Version 2.4.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,8 +22,10 @@ Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối tr�
 
 ---
 
-## Tính năng nổi bật (v2.3.0)
+## Tính năng nổi bật (v2.4.0)
 
+- **Proxy tùy chọn cho đăng nhập VPN, điểm chất lượng proxy 0 đến 100 & tự hồi phục tài khoản (`v2.4.0`)**: Cho phép chọn proxy từ kho hoặc nhập tay HTTP/SOCKS5 khi đăng nhập, đăng nhập lại và tự gia hạn cookie ngầm cho Surfshark/Proton, hỗ trợ đổi hoặc gỡ proxy 1 chạm, kiểm tra nhanh proxy trong 6 giây trước khi mở Chrome, tách rõ lỗi proxy với lỗi phiên và cảnh báo khi proxy nguồn bị xóa/tắt/rớt; tự chấm điểm chất lượng proxy 0 đến 100 (hạng A đến F) và tự động mở lại các tài khoản Muse bị tạm tắt tạm thời do mất proxy ngay khi mạng hồi phục.
+- **Tự nhập / Tự đăng nhập lại song song & ổn định tạo video (`v2.4.0`)**: Nâng cấp Auto-Import và Auto Re-Login chạy song song 1 đến 10 luồng (mặc định 3) có giữ chỗ proxy chống trùng slot; bổ sung dự phòng GeoJS, phân loại lỗi `budget_exhausted` và định dạng video trên cả Rust lẫn Python worker, hạ ưu tiên tự hồi theo `video_fail_streak`, tự xóa tạm nghỉ vùng khi đổi proxy, hỗ trợ trường `seconds` trên `POST /v1/videos` và phân tầng timeout video mặc định theo độ dài clip.
 - **Quản lý tài khoản VPN Surfshark / Proton & tự giữ phiên (`v2.3.0`)**: Đăng nhập 1 chạm ngay trong bảng quản trị (mở Chrome thật trên máy hoặc chạy Xvfb trong Docker) để tự động sinh và kiểm tra IP hàng loạt cấu hình WireGuard; lưu hồ sơ Chromium riêng theo từng tài khoản để tự hồi sinh phiên ngầm khi cookie hết hạn hoặc gặp Cloudflare, tự đọc và theo dõi ngày hết hạn gói (subscription) kèm cảnh báo 7 ngày và ghi chú tay; bổ sung tìm kiếm, lọc theo nguồn/trạng thái, phân trang và thao tác hàng loạt trên tab Proxy (mở dải cổng `18801 đến 18900`).
 - **Tùy chọn bỏ mật khẩu quản trị cục bộ, khôi phục 1 lệnh & nâng cấp an toàn (`v2.3.0`)**: Cho phép chọn bỏ mật khẩu quản trị trên máy cục bộ (API `/v1/*` và truy cập từ xa qua Tunnel vẫn luôn khóa bằng `MUSE2API_KEY`), bổ sung script khôi phục khẩn cấp 1 lệnh chạy 100% cục bộ cho macOS/Linux/Windows, tự đăng nhập lại tài khoản Muse hết phiên nối tiếp theo từng đợt 5 tài khoản, và thêm cổng kiểm tra tác vụ nền (`/admin/update/preflight`) cùng dọn sạch tiến trình trình duyệt và xả SQLite trước khi nâng cấp trên cả Web lẫn Desktop App.
 - **Kiến trúc bất đồng bộ 10.000 luồng & Rust Noise Worker 64 nhánh (`v2.2.0`)**: Toàn bộ luồng tạo ảnh, tạo video và 4 cổng chat SSE đi thẳng qua cầu nối HTTP keep-alive bất đồng bộ trên `uvloop` (không giữ thread Python khi chờ), `NoisePool` chia 64 shard (16.384 kết nối ấm), bộ nhớ đệm ảnh/video tham chiếu đổ đĩa (`ref_spool`) tránh phình RAM, ghi gom lô SQLite nền và khóa tài khoản `O(1)` hỗ trợ chỉnh nóng `max_concurrency` từ `1 đến 10000`.
