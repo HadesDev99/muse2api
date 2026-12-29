@@ -170,4 +170,48 @@ await run("diagnostic sanitizer redacts API keys, cookies, WireGuard keys, and p
   assert.ok(!report.includes("livekey123456"));
 });
 
+const utilsPath = join(here, "..", "web", "src", "lib", "utils.ts");
+const { getPickablePoolProxies } = await import(utilsPath);
+
+await run("getPickablePoolProxies hides full-slot proxies and sorts most free slots first", async () => {
+  const mk = (id, name, boundIds, extra = {}) => ({
+    id,
+    name,
+    kind: "http",
+    server: `http://10.0.0.1:${id}`,
+    enabled: true,
+    status: { ok: true, quality_ok: true, latency_ms: 80 },
+    assigned_accounts: boundIds.map((aid) => ({ id: aid, label: aid })),
+    ...extra,
+  });
+
+  const pool = [
+    mk("1001", "full-px", ["a1", "a2", "a3", "a4", "a5"]),
+    mk("1002", "busy-px", ["a1", "a2", "a3"], { status: { ok: true, quality_ok: true, latency_ms: 20 } }),
+    mk("1003", "empty-slow", [], { status: { ok: true, quality_ok: true, latency_ms: 140 } }),
+    mk("1004", "empty-fast", [], { status: { ok: true, quality_ok: true, latency_ms: 45 } }),
+    mk("1005", "empty-untested", [], { status: null }),
+    mk("1006", "mid-px", ["a1"]),
+    mk("1007", "disabled-px", [], { enabled: false }),
+    mk("1008", "bad-px", [], { status: { ok: false, quality_ok: true } }),
+  ];
+
+  // Adding a new account: full, disabled, and failed proxies are hidden; most free slots appear first
+  const forNew = getPickablePoolProxies(pool, 5);
+  assert.deepEqual(
+    forNew.map((p) => p.name),
+    ["empty-fast", "empty-slow", "empty-untested", "mid-px", "busy-px"]
+  );
+
+  // Editing an account already bound to full-px keeps its own proxy selectable (at the bottom)
+  const forBoundAcc = getPickablePoolProxies(pool, 5, {
+    currentAccountId: "a1",
+    currentServer: "http://10.0.0.1:1001",
+  });
+  assert.deepEqual(
+    forBoundAcc.map((p) => p.name),
+    ["empty-fast", "empty-slow", "empty-untested", "mid-px", "busy-px", "full-px"]
+  );
+});
+
 console.log("ALL PASS");

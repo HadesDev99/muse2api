@@ -1365,6 +1365,209 @@ class LocalMockChromiumTests(unittest.TestCase):
             app._AUTO_RELOGIN_LAST_TRY.update(saved_last_try)
             app._AUTO_RELOGIN_CHAIN_TASK = saved_chain_task
 
+    def test_parallel_concurrency_proxy_reservation_and_per_row_skip_resume(self):
+        saved_accounts = copy.deepcopy(app.store.accounts)
+        saved_entries = copy.deepcopy(app.proxy_pool.entries)
+        saved_conc = app.CFG.auto_relogin_concurrency
+        try:
+            store = Store(app.CFG)
+            store.accounts = []
+            pool = ProxyPoolManager(app.CFG)
+            pool.entries = [
+                {"id": "p1", "name": "us-1", "server": "http://127.0.0.1:18801", "enabled": True, "status": {"ok": True}},
+                {"id": "p2", "name": "us-2", "server": "http://127.0.0.1:18802", "enabled": True, "status": {"ok": True}},
+            ]
+            creds, errs = parse_import_lines(
+                "\n".join([
+                    "w0@example.com|Pass0!",
+                    "w1@example.com|Pass1!",
+                    "w2@example.com|Pass2!",
+                    "w3@example.com|Pass3!",
+                ])
+            )
+            self.assertEqual(errs, [])
+
+            active_now = 0
+            peak_active = 0
+            assigned_proxies: dict[str, str] = {}
+            release_events: dict[str, asyncio.Event] = {}
+            cancelled_sids: set[str] = set()
+            all_two_started = asyncio.Event()
+            started_labels: list[str] = []
+
+            class ParallelFakeGuided:
+                def __init__(self):
+                    self._kwargs: dict[str, dict] = {}
+
+                def get_capabilities(self, _):
+                    return {"available": True, "chrome_path": "/bin/true"}
+
+                async def start_session(self, **kwargs):
+                    nonlocal active_now, peak_active
+                    self.assert_concurrent = kwargs.get("allow_concurrent")
+                    sid = f"par-{len(self._kwargs)}"
+                    self._kwargs[sid] = kwargs
+                    lbl = kwargs["label"]
+                    started_labels.append(lbl)
+                    assigned_proxies[lbl] = (kwargs.get("proxy") or {}).get("server", "")
+                    release_events[sid] = asyncio.Event()
+                    active_now += 1
+                    peak_active = max(peak_active, active_now)
+                    if len(started_labels) >= 2:
+                        all_two_started.set()
+                    return {"session_id": sid, "login_url": f"/guided-login/{sid}?token=tok"}
+
+                async def wait_session(self, sid):
+                    nonlocal active_now
+                    try:
+                        await release_events[sid].wait()
+                    finally:
+                        active_now -= 1
+                    if sid in cancelled_sids:
+                        return {"session_id": sid, "status": "cancelled"}
+                    kw = self._kwargs[sid]
+                    acc, updated = GuidedLoginManager._persist_cookies(
+                        store=kw["store"],
+                        cookies={"hatch_sess": f"sess-{sid}"},
+                        cookies_exp={},
+                        label=kw["label"],
+                        account_id=kw["account_id"],
+                        proxy=kw["proxy"],
+                        save_proxy=kw["save_proxy"],
+                    )
+                    return {
+                        "session_id": sid,
+                        "status": "succeeded",
+                        "account_id": acc["id"],
+                        "updated": updated,
+                        "cookie_count": 1,
+                    }
+
+                async def cancel_session(self, sid):
+                    cancelled_sids.add(sid)
+                    ev = release_events.get(sid)
+                    if ev:
+                        ev.set()
+                    return True
+
+            async def ok_test(_aid):
+                return {"ok": True}
+
+            async def run_parallel_reservation():
+                mgr = AutoImportManager()
+                guided = ParallelFakeGuided()
+                job = await mgr.start_job(
+                    creds=creds,
+                    store=store,
+                    proxy_pool=pool,
+                    guided_manager=guided,
+                    http_test_fn=ok_test,
+                    browser_test_fn=ok_test,
+                    proxy_mode="pool",
+                    allow_proxy_sharing=False,
+                    concurrency=3,
+                )
+                jid = job["job_id"]
+                await asyncio.wait_for(all_two_started.wait(), timeout=2.0)
+                await asyncio.sleep(0.05)
+
+                # Two proxies with sharing=False: rows 0 & 1 get distinct proxies concurrently;
+                # rows 2 & 3 fail cleanly with no free slot instead of colliding on p1/p2.
+                self.assertEqual(peak_active, 2)
+                self.assertEqual(
+                    {assigned_proxies["w0@example.com"], assigned_proxies["w1@example.com"]},
+                    {"http://127.0.0.1:18801", "http://127.0.0.1:18802"},
+                )
+
+                # Per-row resume targets only the specified row's controller.
+                rt = mgr._jobs[jid]
+                rt.active_controllers[0].paused_reason = "captcha"
+                rt.active_controllers[1].paused_reason = "captcha"
+                rt.rows[0]["status"] = "needs_human"
+                rt.rows[1]["status"] = "needs_human"
+                mgr.resume_current(jid, row_index=1)
+                self.assertEqual(rt.active_controllers[0].paused_reason, "captcha")
+                self.assertEqual(rt.active_controllers[1].paused_reason, "")
+
+                # Per-row skip skips only row 1 while row 0 completes successfully.
+                await mgr.skip_current(jid, guided, row_index=1)
+                await asyncio.sleep(0.03)
+                for ev in list(release_events.values()):
+                    ev.set()
+                done = await mgr.wait_job(jid)
+                return done, mgr.get_latest_summary()
+
+            done, summary = asyncio.run(run_parallel_reservation())
+            self.assertEqual(done["status"], "finished")
+            self.assertEqual(done["options"]["concurrency"], 3)
+            self.assertEqual(done["rows"][0]["status"], "succeeded")
+            self.assertEqual(done["rows"][1]["status"], "skipped")
+            self.assertEqual(done["rows"][2]["status"], "failed")
+            self.assertEqual(done["rows"][3]["status"], "failed")
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["concurrency"], 3)
+            self.assertEqual(summary["counts"]["succeeded"], 1)
+            self.assertEqual(summary["counts"]["skipped"], 1)
+            self.assertNotIn("Pass0!", json.dumps(summary))
+
+            # Verify API endpoints forward concurrency, ?index= for skip/resume, and /admin/status auto_import summary.
+            app.CFG.auto_relogin_concurrency = 4
+            app.store.accounts = []
+            acc_re = app.store.add_account({"hatch_sess": "old"}, label="re@example.com")
+            app.store.update_account(
+                acc_re["id"],
+                credentials={"email": "re@example.com", "password": "SecretRelogin!", "totp_secret": ""},
+            )
+            captured_starts: list[dict] = []
+
+            async def fake_start_job(**kw):
+                captured_starts.append(kw)
+                return {"job_id": "j-api", "status": "running", "options": {"concurrency": kw.get("concurrency")}, "counts": {"total": 1, "running": 1}, "rows": []}
+
+            async def run_api_checks():
+                headers = {"Authorization": "Bearer auto-import-test-key"}
+                async with Client(app.app, headers) as client:
+                    with patch.object(app.auto_import_manager, "start_job", side_effect=fake_start_job):
+                        r_imp = await client.post("/admin/auto-import/start", json_data={
+                            "lines": "u@example.com|SecretPass1!",
+                            "proxy_mode": "default",
+                            "concurrency": 5,
+                        })
+                        self.assertEqual(r_imp.status_code, 200, r_imp.body)
+                        r_bad = await client.post("/admin/auto-import/start", json_data={
+                            "lines": "u@example.com|SecretPass1!",
+                            "concurrency": 11,
+                        })
+                        self.assertEqual(r_bad.status_code, 422)
+                        r_re = await client.post("/admin/accounts/auto-relogin", json_data={
+                            "account_ids": [acc_re["id"]],
+                        })
+                        self.assertEqual(r_re.status_code, 200, r_re.body)
+                        r_re_ov = await client.post("/admin/accounts/auto-relogin", json_data={
+                            "account_ids": [acc_re["id"]],
+                            "concurrency": 2,
+                        })
+                        self.assertEqual(r_re_ov.status_code, 200, r_re_ov.body)
+
+                    with patch.object(app.auto_import_manager, "get_latest_summary", return_value={
+                        "job_id": "j-bg",
+                        "status": "running",
+                        "concurrency": 4,
+                        "counts": {"total": 6, "running": 4, "succeeded": 1, "needs_human": 1},
+                    }):
+                        r_st = await client.get("/admin/status")
+                        self.assertEqual(r_st.status_code, 200)
+                        st_body = r_st.json()
+                        self.assertEqual(st_body["auto_import"]["job_id"], "j-bg")
+                        self.assertEqual(st_body["auto_import"]["counts"]["needs_human"], 1)
+
+            asyncio.run(run_api_checks())
+            self.assertEqual([c["concurrency"] for c in captured_starts], [5, 4, 2])
+        finally:
+            app.store.accounts = saved_accounts
+            app.proxy_pool.entries = saved_entries
+            app.CFG.auto_relogin_concurrency = saved_conc
+
 
 if __name__ == "__main__":
     unittest.main()

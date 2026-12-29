@@ -838,6 +838,8 @@ class ProxyPoolManager:
             prev_enabled = entry.get("enabled", True)
             if enabled is not None:
                 entry["enabled"] = bool(enabled)
+                if not enabled and isinstance(entry.get("status"), dict) and entry["status"].get("auto_disabled"):
+                    entry["status"] = {**entry["status"], "auto_disabled": False}
             self._save()
 
         if sync_wiremux and entry.get("kind") == "wireguard" and enabled is not None and bool(enabled) != bool(prev_enabled):
@@ -933,7 +935,7 @@ class ProxyPoolManager:
                         # Keep the original IPv4 error instead of masking it with a v6-only host 502.
                         raise exc from None
                 if resp.status_code != 200:
-                    resp = sess.get("https://api64.ipify.org?format=json", headers=hdrs, timeout=10, **po)
+                    resp = sess.get("https://get.geojs.io/v1/ip/country.json", headers=hdrs, timeout=10, **po)
                 resp.raise_for_status()
                 info = resp.json() if resp.content else {}
                 latency_ms = int(round((time.monotonic() - t0) * 1000))
@@ -967,7 +969,7 @@ class ProxyPoolManager:
                         cf_resp = sess.get(
                             "https://www.cloudflare.com/cdn-cgi/trace",
                             headers=hdrs,
-                            timeout=6,
+                            timeout=8,
                             **po,
                         )
                         if cf_resp.status_code == 200 and isinstance(getattr(cf_resp, "text", None), str):
@@ -1140,16 +1142,26 @@ class ProxyPoolManager:
         return status.get("quality_code") == "muse_blocked" and err == "muse.ai unreachable through proxy"
 
     @classmethod
+    def _is_recoverable_status(cls, status: dict) -> bool:
+        """True for transient network/GeoIP failures or rotating-VPN geo shifts, never auth or Muse /access blocks."""
+        if status.get("ok"):
+            return False
+        code = status.get("quality_code")
+        if code in ("country_unknown", "unsupported_region", "geo_mismatch"):
+            return True
+        if code in ("unreachable", "muse_blocked"):
+            return cls._is_transient_probe_failure(status)
+        return False
+
+    @classmethod
     def _is_recoverable_auto_disabled(cls, entry: dict) -> bool:
-        """True only for proxies auto-disabled by transient network errors, never manual or geo/auth blocks."""
+        """True for auto-disabled proxies eligible for background recovery probing."""
         if entry.get("enabled", True):
             return False
         st = entry.get("status") or {}
         if st.get("auto_disabled") is not True:
             return False
-        if st.get("quality_code") not in ("unreachable", "muse_blocked"):
-            return False
-        return cls._is_transient_probe_failure(st)
+        return cls._is_recoverable_status(st)
 
     def test_entry(
         self,
@@ -1348,10 +1360,7 @@ class ProxyPoolManager:
                         )
                     else:
                         status["auto_disabled"] = True
-                        if (
-                            status.get("quality_code") in ("unreachable", "muse_blocked")
-                            and self._is_transient_probe_failure(status)
-                        ):
+                        if self._is_recoverable_status(status):
                             status["recovery_attempts"] = prev_attempts + 1
                         target["status"] = status
                 if changed:

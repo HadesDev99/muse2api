@@ -183,6 +183,8 @@ class Config:
         default_factory=lambda: max(1, min(1440, int(_env("MUSE2API_KEEPALIVE_INTERVAL_MIN", "15")))))
     auto_relogin_batch_size: int = field(
         default_factory=lambda: max(1, min(50, int(_env("MUSE2API_AUTO_RELOGIN_BATCH_SIZE", "5")))))
+    auto_relogin_concurrency: int = field(
+        default_factory=lambda: max(1, min(10, int(_env("MUSE2API_AUTO_RELOGIN_CONCURRENCY", "3")))))
     auto_relogin_cooldown_hours: int = field(
         default_factory=lambda: max(1, min(168, int(_env("MUSE2API_AUTO_RELOGIN_COOLDOWN_HOURS", "6")))))
 

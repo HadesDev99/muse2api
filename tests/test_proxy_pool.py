@@ -524,6 +524,121 @@ class ProxyPoolManagerTests(unittest.TestCase):
         self.assertEqual(self.mgr._probing_wg_ids, set())
         self.assertEqual(sync_mock3.call_count, 1)
 
+    def test_geojs_fallback_and_geo_unknown_recovery_plus_manual_disable_ack(self):
+        # 1. When ipinfo returns 429, fallback endpoint provides country and keeps proxy healthy even if CF trace fails
+        e_rate = self.mgr.add_http_or_socks("http://10.0.0.41:10001", name="ss-rate-limit")
+        ip_429 = MagicMock(status_code=429, content=b"rate limited")
+        geojs_us = MagicMock(status_code=200, content=b'{"ip":"149.40.50.217","country":"US"}')
+        geojs_us.json.return_value = {"ip": "149.40.50.217", "country": "US"}
+        muse_200 = MagicMock(status_code=200, text="ok")
+        with patch(
+            "muse2api.proxy_pool.requests.Session.get",
+            side_effect=[ip_429, geojs_us, TimeoutError("cf slow"), muse_200],
+        ) as get_mock:
+            res = self.mgr.test_entry(e_rate["id"])
+        self.assertTrue(res["enabled"])
+        self.assertTrue(res["status"]["ok"])
+        self.assertEqual(res["status"]["country"], "US")
+        self.assertIn("geojs.io", get_mock.call_args_list[1].args[0])
+
+        # 2. Both country_unknown and unsupported_region recover on standard 5m sweep and back off on continued failure
+        base_now = 1_800_000_000
+        e_unk = self.mgr.add_http_or_socks("http://10.0.0.42:10002", name="ss-unk")
+        e_unk["enabled"] = False
+        e_unk["status"] = {
+            "ok": False,
+            "reachable": True,
+            "quality_ok": False,
+            "quality_code": "country_unknown",
+            "checked_at": base_now - 300,
+            "error": "Could not determine proxy country",
+            "auto_disabled": True,
+        }
+        e_rot = self.mgr.add_http_or_socks("http://10.0.0.43:10003", name="ss-rot")
+        e_rot["enabled"] = False
+        e_rot["status"] = {
+            "ok": False,
+            "reachable": True,
+            "quality_ok": False,
+            "quality_code": "unsupported_region",
+            "checked_at": base_now - 300,
+            "error": "Unsupported country (SE) for Muse",
+            "auto_disabled": True,
+        }
+        ok_status = {
+            "ok": True,
+            "reachable": True,
+            "quality_ok": True,
+            "quality_code": "ok",
+            "exit_ip": "86.38.100.19",
+            "country": "AU",
+            "cf_country": "AU",
+            "latency_ms": 900,
+            "checked_at": base_now,
+            "error": "",
+            "auto_disabled": False,
+        }
+        still_bad = {
+            "ok": False,
+            "reachable": True,
+            "quality_ok": False,
+            "quality_code": "unsupported_region",
+            "exit_ip": "94.154.124.84",
+            "country": "SE",
+            "checked_at": base_now,
+            "error": "Unsupported country (SE) for Muse",
+            "auto_disabled": False,
+        }
+
+        def _probe_mixed(cfg, **kwargs):
+            return ok_status if cfg["server"] == e_unk["server"] else dict(still_bad)
+
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now),
+            patch.object(self.mgr, "_probe_proxy", side_effect=_probe_mixed),
+        ):
+            rec_fast = self.mgr.recover_auto_disabled()
+        self.assertEqual([e["id"] for e in rec_fast], [e_unk["id"]])
+        self.assertFalse(e_rot["enabled"])
+        self.assertEqual(e_rot["status"]["recovery_attempts"], 1)
+
+        # Too soon at +5m (attempt 1 backs off to 10m), then recovers at +11m
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now + 300),
+            patch.object(self.mgr, "_probe_proxy", return_value=ok_status) as skip_mock,
+        ):
+            self.assertEqual(self.mgr.recover_auto_disabled(), [])
+        skip_mock.assert_not_called()
+
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now + 660),
+            patch.object(self.mgr, "_probe_proxy", return_value=ok_status),
+        ):
+            rec_rot = self.mgr.recover_auto_disabled()
+        self.assertEqual([e["id"] for e in rec_rot], [e_rot["id"]])
+        self.assertTrue(e_rot["enabled"])
+
+        # 3. Manual disable clears auto_disabled so parked proxies stay off and do not auto-recover
+        e_park = self.mgr.add_http_or_socks("http://10.0.0.44:10004", name="ss-park")
+        e_park["enabled"] = False
+        e_park["status"] = {
+            "ok": False,
+            "reachable": False,
+            "quality_ok": False,
+            "quality_code": "unreachable",
+            "checked_at": base_now - 3600,
+            "error": "ReadTimeout",
+            "auto_disabled": True,
+        }
+        self.mgr.update_entry(e_park["id"], enabled=False)
+        self.assertFalse(e_park["status"]["auto_disabled"])
+        with (
+            patch("muse2api.proxy_pool.time.time", return_value=base_now),
+            patch.object(self.mgr, "_probe_proxy", return_value=ok_status) as probe_mock,
+        ):
+            self.assertEqual(self.mgr.recover_auto_disabled(), [])
+        probe_mock.assert_not_called()
+
 
 class ProxyPoolRouteTests(unittest.TestCase):
     def setUp(self):

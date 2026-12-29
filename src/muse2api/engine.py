@@ -3454,6 +3454,10 @@ class MuseEngine:
                             raise MuseQuotaExhaustedError(self._summarize_model_error(cur_txt, kind="quota"))
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(self._summarize_model_error(cur_txt, kind="busy"))
+                        if self._DISPLAY_ERROR_RE.search(cur_txt):
+                            raise MuseGenerationError(
+                                f"Muse display/formatting error: {self._clean_model_text(cur_txt, 160)}"
+                            )
                         raise MuseModelRefusalError(self._summarize_model_error(cur_txt, kind="text_only"))
                 else:
                     txt_stable = 0
@@ -3646,8 +3650,15 @@ class MuseEngine:
         r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|usage|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"(?:video\s*)?(?:quota|usage|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"(?:quota|usage\s*limit)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"\b(?:video|media|image)_(?:daily|weekly)_budget_exhausted\b|\bbudget_exhausted\b|"
         r"out\s*of\s*(?:credits?|quota|usage)|\blimit\s*(?:has\s*been\s*)?reached\b|"
         r"\brate[\s-]*limit(?:ed|s)?\b|(?:http|status|error|code)\s*429\b|too\s+many\s+requests)",
+        re.I,
+    )
+    _DISPLAY_ERROR_RE = re.compile(
+        r"this message couldn['’]t be displayed|"
+        r"message formatting couldn['’]t load|"
+        r"\bscheduled\s+task\b|\bview\s+scheduled\s+task\b",
         re.I,
     )
     _QUOTA_EXHAUSTED_NOUN_RE = re.compile(
@@ -3755,6 +3766,7 @@ class MuseEngine:
             or cls._media_region_blocked(text)
             or cls._media_policy_rejected(text)
             or cls._media_service_busy(text)
+            or bool(cls._DISPLAY_ERROR_RE.search(text or ""))
         ):
             return False
         if re.search(

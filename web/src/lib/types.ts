@@ -120,6 +120,7 @@ export interface RuntimeSettings {
   keepalive_disabled_accounts: boolean
   keepalive_interval_min?: number
   auto_relogin_batch_size?: number
+  auto_relogin_concurrency?: number
   auto_relogin_cooldown_hours?: number
   save_media?: boolean
   media_retention_days: number
@@ -179,6 +180,7 @@ export interface AdminStatusResponse {
   max_concurrency?: number
   base_url?: string
   tunnel?: TunnelStatus
+  auto_import?: AutoImportSummary | null
   config?: StatusConfig
 }
 
@@ -394,17 +396,35 @@ export interface AutoImportRow {
   browser_test?: { ok: boolean; quota_found?: boolean; weekly_used_pct?: number } | null
 }
 
+export interface AutoImportCounts {
+  total?: number
+  pending?: number
+  running?: number
+  needs_human?: number
+  succeeded?: number
+  warning?: number
+  failed?: number
+  skipped?: number
+  cancelled?: number
+}
+
+export interface AutoImportSummary {
+  job_id: string
+  status: string
+  created_at?: number | null
+  finished_at?: number | null
+  concurrency?: number
+  active_indices?: number[]
+  counts?: AutoImportCounts
+}
+
 export interface AutoImportJob {
   job_id: string
   status: string
-  counts?: {
-    total?: number
-    succeeded?: number
-    warning?: number
-    needs_human?: number
-    failed?: number
-    skipped?: number
+  options?: {
+    concurrency?: number
   }
+  counts?: AutoImportCounts
   rows?: AutoImportRow[]
 }
 

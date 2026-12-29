@@ -930,6 +930,10 @@ def _auto_relogin_batch_size() -> int:
     return max(1, min(50, int(getattr(CFG, "auto_relogin_batch_size", 5) or 5)))
 
 
+def _auto_relogin_concurrency() -> int:
+    return max(1, min(10, int(getattr(CFG, "auto_relogin_concurrency", 3) or 3)))
+
+
 def _auto_relogin_cooldown_sec() -> int:
     return max(3600, min(168 * 3600, int(getattr(CFG, "auto_relogin_cooldown_hours", 6) or 6) * 3600))
 
@@ -964,6 +968,7 @@ class RuntimeSettingsPatch(BaseModel):
     keepalive_disabled_accounts: bool | None = None
     keepalive_interval_min: int | None = Field(default=None, ge=1, le=1440)
     auto_relogin_batch_size: int | None = Field(default=None, ge=1, le=50)
+    auto_relogin_concurrency: int | None = Field(default=None, ge=1, le=10)
     auto_relogin_cooldown_hours: int | None = Field(default=None, ge=1, le=168)
     save_media: bool | None = None
     media_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -1016,6 +1021,7 @@ class RuntimeSettingsManager:
         "keepalive_disabled_accounts",
         "keepalive_interval_min",
         "auto_relogin_batch_size",
+        "auto_relogin_concurrency",
         "auto_relogin_cooldown_hours",
         "save_media",
         "media_retention_days",
@@ -1120,6 +1126,7 @@ class RuntimeSettingsManager:
                 "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
                 "keepalive_interval_min": int(getattr(CFG, "keepalive_interval_min", 15)),
                 "auto_relogin_batch_size": int(getattr(CFG, "auto_relogin_batch_size", 5)),
+                "auto_relogin_concurrency": int(getattr(CFG, "auto_relogin_concurrency", 3)),
                 "auto_relogin_cooldown_hours": int(getattr(CFG, "auto_relogin_cooldown_hours", 6)),
                 "save_media": bool(getattr(CFG, "save_media", True)),
                 "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
@@ -2437,6 +2444,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit: modify reference video without continuing it; extend: continue from its last frame; omit to infer from prompt
     video_mode: str | None = None
     size: str | None = None
@@ -2686,6 +2694,7 @@ class AutoImportStartRequest(BaseModel):
     run_http_test: bool = True
     run_browser_test: bool = True
     timeout: int = Field(default=300, ge=30, le=900)
+    concurrency: int = Field(default=3, ge=1, le=10)
 
 
 class AutoReloginRequest(BaseModel):
@@ -2694,6 +2703,7 @@ class AutoReloginRequest(BaseModel):
     run_http_test: bool = True
     run_browser_test: bool = True
     timeout: int = Field(default=300, ge=30, le=900)
+    concurrency: int | None = Field(default=None, ge=1, le=10)
 
 
 # ------------------------- Prompt Construction -------------------------
@@ -2823,8 +2833,9 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
         parts = [f"Generate or edit one image using only the reference assets attached in this message "
                  f"({_describe_kinds(kinds)}; {_reference_legend(kinds, user_prompt)}; "
                  f"do not use past history; follow the description below for each asset's role): {user_prompt}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
-        parts = [f"Generate or edit an image using the reference images attached in this message "
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
+        img_word = "reference image" if len(refs) == 1 else "reference images"
+        parts = [f"Generate or edit an image using the {img_word} attached in this message "
                  f"({_reference_legend(kinds, user_prompt)}): {user_prompt}"]
     elif has_ref:
         parts = [f"Generate or edit an image using the reference image(s) attached in this message: {user_prompt}"]
@@ -2851,6 +2862,8 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("Clean image requirement: completely remove any text, watermarks, signatures, corner badges, or logos from the reference image and output a clean image without any watermark, text, or logo")
+
+    parts.append("Direct output requirement: generate and deliver the finished image immediately in one pass following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, or output layout options waiting for confirmation")
 
     if r.extra:
         parts.append(r.extra)
@@ -3314,6 +3327,28 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """Pick a duration-aware default video timeout when req.timeout is omitted.
+
+    At the default 600s setting, tiers scale automatically: <=12s gets 420s, 13 to 20s
+    gets 600s, and 21 to 30s gets 840s. Raising video_timeout above 600s lifts the floor;
+    lowering it below 600s caps the timeout so explicit fast-fail settings stay effective.
+    """
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    if base <= 0 or base == 600:
+        return tier
+    if base > 600:
+        return max(tier, base)
+    return min(tier, base)
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """Describe how to use a reference video (official guide: state 'Edit @Video1, do not continue it' to prevent extending)."""
     if "video" not in kinds:
@@ -3336,22 +3371,26 @@ def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str
 
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
+    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
     if any(k != "image" for k in kinds):
         # Do not default to "first image as start frame" when non-image refs exist, or the model ignores the reference video
         reference_instruction = (
             f"Generate a video using only the reference assets attached in this message "
             f"({_describe_kinds(kinds)}; {_reference_legend(kinds, user_prompt)}; "
             f"do not use any historical assets; follow the description below for each asset's role)")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif has_ref_token:
+        img_word = "reference image" if len(refs) == 1 else f"{len(refs)} reference images"
         reference_instruction = (
-            f"Generate an image-to-video clip using the {len(refs)} reference images attached in this message "
-            f"({_reference_legend(kinds, user_prompt)}; follow the description below for each image's role, "
-            f"using the first image as the main starting frame if unspecified; do not use any historical or other images)")
+            f"Generate a video using the {img_word} attached in this message "
+            f"({_reference_legend(kinds, user_prompt)}; follow the description below for each image's role "
+            f"and appearance timing, do not force a reference image as frame 0 unless requested, "
+            f"using the first image as the main starting frame if unspecified; "
+            f"do not use any historical or other images)")
     elif len(refs) > 1:
         reference_instruction = (
             f"Generate an image-to-video clip using the {len(refs)} reference images attached in this message "
@@ -3365,7 +3404,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}. {mode_note}"
-    gen_word = "image-to-video clip" if all(k == "image" for k in kinds) else "video"
+    gen_word = "video" if (has_ref_token or not all(k == "image" for k in kinds)) else "image-to-video clip"
     is_vertical = ratio == "9:16"
 
     parts = []
@@ -3395,7 +3434,12 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     # pre-authorize it here to avoid stalling on confirmation (engine also auto-clicks as fallback).
     parts.append("Channel requirement: use Muse's built-in video generation channel directly to produce and deliver "
                  "the finished video file for the brief above without asking for channel or MuseGate confirmation and "
-                 "without only logging a pending task; if generation fails due to a service error, start the text reply "
+                 "without only logging a pending task; "
+                 "Direct execution rule: never pause before generating to question speech rate, dialogue density, "
+                 "or first-frame timing, and never ask for confirmation or reply with revised options; if dialogue is "
+                 "dense or a reference image enters mid-clip, smoothly adjust pacing and transitions yourself and "
+                 "generate and deliver the finished video directly; "
+                 "if generation fails due to a service error, start the text reply "
                  "with the exact code: [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], "
                  "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY]")
     if r.resolution:
@@ -3797,6 +3841,7 @@ def _attempt_timeout(
     account_id: str | None,
     cur_acc_id: str,
     tried_ids: set[str] | None = None,
+    duration_sec: int | None = None,
 ) -> float:
     """Cap non-final attempts so a stuck Muse turn cancels early and retries on another account."""
     if account_id or attempt + 1 >= attempt_limit:
@@ -3810,7 +3855,8 @@ def _attempt_timeout(
     if not has_alt:
         return remaining
     if kind == "video":
-        return min(remaining * 0.5, 300.0) if remaining >= 350.0 else remaining
+        cap = 420.0 if (duration_sec or 0) > 20 else 300.0
+        return min(remaining * 0.5, cap) if remaining >= 350.0 else remaining
     return min(remaining * 0.5, 120.0) if remaining >= 140.0 else remaining
 
 
@@ -4006,7 +4052,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
                 attempt_budget = _attempt_timeout(
-                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids,
+                    duration_sec=duration_sec,
                 )
                 refs = list(reference_images or [])
                 engine_kwargs = {}
@@ -4367,7 +4414,8 @@ async def _arun_generation_locked(
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
                 attempt_budget = _attempt_timeout(
-                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids,
+                    duration_sec=duration_sec,
                 )
                 attempt_deadline = time.monotonic() + attempt_budget
                 refs = list(reference_images or ([] if not reference_image else [reference_image]))
@@ -4492,6 +4540,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                             cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
             else:
                 store.mark(cur_acc["id"], True, f"Timed out during overload: {clean_err}")
+                store.record_video_failure(cur_acc["id"])
         else:
             clean_prefix = (
                 "Muse ",
@@ -4503,6 +4552,8 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                 "Generation timed out",
             )
             store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
+            if kind == "video" and not _is_policy_error(exc):
+                store.record_video_failure(cur_acc["id"])
             if "returned text only" in clean_low:
                 _schedule_quota_refresh(cur_acc["id"], min_interval=60.0)
         try:
@@ -5002,8 +5053,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             spooled_refs, kinds = videos_first(spooled_refs, kinds)
 
         prompt = build_video_prompt(req, kinds)
-        req_dur = video_seconds(req.duration)
-        timeout = req.timeout or CFG.video_timeout
+        req_raw_dur = req.duration if req.duration is not None else req.seconds
+        req_dur = video_seconds(req_raw_dur)
+        timeout = req.timeout or default_video_timeout(req_raw_dur, CFG.video_timeout)
         task = store.create_task(
             "video", req.prompt,
             api_prompt=prompt, duration=req_dur, queue_elapsed=0.0, progress=10,
@@ -7251,6 +7303,7 @@ async def mcp_endpoint(request: Request, _=Depends(auth)):
             prompt=prompt_text,
             model="muse-video",
             duration=args.get("duration"),
+            seconds=args.get("seconds"),
             aspect_ratio=args.get("aspect_ratio"),
             video_mode=args.get("video_mode"),
             reference_images=refs or None,
@@ -7260,9 +7313,11 @@ async def mcp_endpoint(request: Request, _=Depends(auth)):
         if (vid_req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
             prepared_refs, kinds = videos_first(prepared_refs, kinds)
         full_prompt = build_video_prompt(vid_req, kinds)
-        req_dur = video_seconds(vid_req.duration)
+        req_raw_dur = vid_req.duration if vid_req.duration is not None else vid_req.seconds
+        req_dur = video_seconds(req_raw_dur)
+        vid_timeout = default_video_timeout(req_raw_dur, CFG.video_timeout)
         res, _acc = await asyncio.to_thread(
-            _run_generation, full_prompt, "video", int(CFG.video_timeout),
+            _run_generation, full_prompt, "video", vid_timeout,
             reference_images=prepared_refs,
             duration_sec=req_dur,
         )
@@ -7725,6 +7780,7 @@ def admin_status(accounts_limit: int | None = None, accounts_offset: int = 0, _=
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
         "tunnel": tunnel_mgr.status(),
+        "auto_import": auto_import_manager.get_latest_summary(),
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
@@ -8233,6 +8289,11 @@ async def trigger_accounts_auto_relogin(payload: AutoReloginRequest, _=Depends(a
             run_http_test=payload.run_http_test,
             run_browser_test=payload.run_browser_test,
             timeout=payload.timeout,
+            concurrency=(
+                payload.concurrency
+                if payload.concurrency is not None
+                else _auto_relogin_concurrency()
+            ),
         )
     except RuntimeError as exc:
         for c in creds:
@@ -9567,7 +9628,8 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
             wg_changed = False
             for e in targets:
                 was_enabled = bool(e.get("enabled", True))
-                if was_enabled == want_enabled:
+                clear_auto_disabled = (not want_enabled) and bool((e.get("status") or {}).get("auto_disabled"))
+                if was_enabled == want_enabled and not clear_auto_disabled:
                     continue
                 proxy_pool.update_entry(e["id"], enabled=want_enabled, sync_wiremux=False)
                 changed_ids.append(e["id"])
@@ -10614,6 +10676,7 @@ async def auto_import_start(payload: AutoImportStartRequest, _=Depends(auth)):
             run_http_test=payload.run_http_test,
             run_browser_test=payload.run_browser_test,
             timeout=payload.timeout,
+            concurrency=payload.concurrency,
         )
     except RuntimeError as exc:
         for c in creds:
@@ -10647,16 +10710,16 @@ def auto_import_screenshot(job_id: str, index: int, _=Depends(auth)):
 
 
 @app.post("/admin/auto-import/resume/{job_id}")
-def auto_import_resume(job_id: str, _=Depends(auth)):
-    job = auto_import_manager.resume_current(job_id)
+def auto_import_resume(job_id: str, index: int | None = None, _=Depends(auth)):
+    job = auto_import_manager.resume_current(job_id, row_index=index)
     if job is None:
         raise HTTPException(404, "No running job to resume")
     return job
 
 
 @app.post("/admin/auto-import/skip/{job_id}")
-async def auto_import_skip(job_id: str, _=Depends(auth)):
-    job = await auto_import_manager.skip_current(job_id, guided_login_manager)
+async def auto_import_skip(job_id: str, index: int | None = None, _=Depends(auth)):
+    job = await auto_import_manager.skip_current(job_id, guided_login_manager, row_index=index)
     if job is None:
         raise HTTPException(404, "No active account row to skip")
     return job
@@ -10706,6 +10769,7 @@ async def _trigger_auto_relogin_batch(now_ts: int | None = None) -> dict[str, An
             run_http_test=True,
             run_browser_test=False,
             timeout=180,
+            concurrency=_auto_relogin_concurrency(),
         )
         for c in expired_creds:
             _AUTO_RELOGIN_LAST_TRY[c.account_id] = float(now_val)

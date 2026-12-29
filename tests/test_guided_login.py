@@ -510,6 +510,53 @@ class GuidedLoginTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_concurrent_login_sessions_allowed_and_capped(self):
+        async def run():
+            mgr = GuidedLoginManager()
+            store = Store(app.CFG)
+            store.accounts = []
+            gate = asyncio.Event()
+
+            async def fake_run_session(**kwargs):
+                sid = kwargs["session_id"]
+                mgr._sessions[sid]["status"] = "waiting_login"
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    mgr._sessions[sid]["status"] = "cancelled"
+                    raise
+
+            with patch.object(GuidedLoginManager, "get_capabilities", return_value={"available": True, "chrome_path": "/bin/true"}), \
+                 patch.object(mgr, "_run_session", side_effect=fake_run_session):
+                s1 = await mgr.start_session(store=store, label="p1", allow_concurrent=True)
+                s2 = await mgr.start_session(store=store, label="p2", allow_concurrent=True)
+                await asyncio.sleep(0.02)
+                self.assertEqual(mgr.get_status(s1["session_id"])["status"], "waiting_login")
+                self.assertEqual(mgr.get_status(s2["session_id"])["status"], "waiting_login")
+
+                # Manual single-window guided login cancels older manual sessions, not concurrent auto-import sessions.
+                m1 = await mgr.start_session(store=store, label="manual-1", allow_concurrent=False)
+                m2 = await mgr.start_session(store=store, label="manual-2", allow_concurrent=False)
+                await asyncio.sleep(0.02)
+                self.assertEqual(mgr.get_status(m1["session_id"])["status"], "cancelled")
+                self.assertEqual(mgr.get_status(m2["session_id"])["status"], "waiting_login")
+                self.assertEqual(mgr.get_status(s1["session_id"])["status"], "waiting_login")
+                self.assertEqual(mgr.get_status(s2["session_id"])["status"], "waiting_login")
+
+                # Concurrent login cap is enforced cleanly.
+                extra_ids = []
+                while mgr.active_session_count() < 10:
+                    sx = await mgr.start_session(store=store, label=f"px-{len(extra_ids)}", allow_concurrent=True)
+                    extra_ids.append(sx["session_id"])
+                with self.assertRaises(RuntimeError):
+                    await mgr.start_session(store=store, label="overflow", allow_concurrent=True)
+
+                gate.set()
+                for sid in [s1["session_id"], s2["session_id"], m2["session_id"], *extra_ids]:
+                    await mgr.cancel_session(sid)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

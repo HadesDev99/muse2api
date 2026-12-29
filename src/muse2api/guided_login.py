@@ -27,6 +27,7 @@ log = logging.getLogger("muse2api.guided_login")
 
 MUSE_LOGIN_URL = "https://muse.ai/"
 MAX_CONCURRENT_BROWSE_SESSIONS = 4
+MAX_CONCURRENT_LOGIN_SESSIONS = 10
 _EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_native_auth_csrf",
     "hatch_native_auth_state",
@@ -1324,6 +1325,7 @@ class GuidedLoginManager:
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
         max_accounts_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
+        allow_concurrent: bool = False,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
@@ -1368,11 +1370,21 @@ class GuidedLoginManager:
                 raise RuntimeError(
                     f"Too many open browser sessions (max {MAX_CONCURRENT_BROWSE_SESSIONS}), close one first"
                 )
+        elif allow_concurrent:
+            active_login = sum(
+                1 for s in self._sessions.values()
+                if s.get("status") in active_states and s.get("mode", "login") == "login"
+            )
+            if active_login >= MAX_CONCURRENT_LOGIN_SESSIONS:
+                raise RuntimeError(
+                    f"Too many concurrent login sessions (max {MAX_CONCURRENT_LOGIN_SESSIONS})"
+                )
         else:
             for active_id, active_session in list(self._sessions.items()):
                 if (
                     active_session.get("status") in active_states
                     and active_session.get("mode", "login") == "login"
+                    and not active_session.get("concurrent")
                 ):
                     await self.cancel_session(active_id)
 
@@ -1394,6 +1406,7 @@ class GuidedLoginManager:
         self._sessions[session_id] = {
             "session_id": session_id,
             "mode": session_mode,
+            "concurrent": bool(allow_concurrent and session_mode == "login"),
             "status": "starting",
             "message": (
                 f"Opening browser for {effective_label or target_aid}..."

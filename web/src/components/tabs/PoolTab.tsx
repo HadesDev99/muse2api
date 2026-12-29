@@ -1017,7 +1017,7 @@ export function PoolTab({
               <LogIn className="size-3.5" />
               {tr("btn_login_muse")}
             </Button>
-            <Button type="button" variant="outline" size="sm" onClick={onOpenAutoImport}>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenAutoImport} data-testid="btn-auto-import">
               <Sparkles className="size-3.5" />
               {tr("btn_auto_import")}
             </Button>
