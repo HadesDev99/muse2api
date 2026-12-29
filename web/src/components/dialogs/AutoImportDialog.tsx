@@ -132,6 +132,7 @@ export function AutoImportDialog({
     pollRef.current = window.setInterval(async () => {
       try {
         const next = await api<AutoImportJob>(`/admin/auto-import/status/${encodeURIComponent(jobId)}`)
+        if (!openRef.current) return
         updateJob(next)
         const doneNow = (next.counts?.succeeded || 0) + (next.counts?.warning || 0)
         if (doneNow > lastDoneRef.current) {

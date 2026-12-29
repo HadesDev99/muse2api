@@ -8,6 +8,7 @@ import select
 import socket
 import socketserver
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -144,23 +145,33 @@ def preflight_proxy(
     Returns (True, "") on success or (False, canonical_error_message) on failure.
     Never echoes proxy credentials.
     """
-    parsed = urlsplit(normalize_server(proxy["server"]))
-    host = parsed.hostname
-    port = parsed.port
-    scheme = parsed.scheme
-    user = str(proxy.get("username") or "").encode("latin-1")
-    pw = str(proxy.get("password") or "").encode("latin-1")
+    sock: socket.socket | None = None
+    try:
+        parsed = urlsplit(normalize_server(proxy["server"]))
+        host = parsed.hostname
+        port = parsed.port
+        scheme = parsed.scheme
+        user = str(proxy.get("username") or "").encode("latin-1")
+        pw = str(proxy.get("password") or "").encode("latin-1")
+    except (ValueError, UnicodeError, KeyError, TypeError):
+        return False, "VPN proxy unreachable, check address or switch proxy"
     if scheme in ("socks5", "socks5h") and (len(user) > 255 or len(pw) > 255):
         return False, "VPN proxy authentication failed (SOCKS5 credentials too long)"
 
-    sock: socket.socket | None = None
+    deadline = time.monotonic() + max(0.5, float(timeout))
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
+        sock = socket.create_connection((host, port), timeout=max(0.5, deadline - time.monotonic()))
+
+        def _rem() -> float:
+            r = deadline - time.monotonic()
+            if r <= 0:
+                raise socket.timeout("preflight deadline exceeded")
+            return r
 
         def _read_exact(n: int) -> bytes:
             buf = bytearray()
             while len(buf) < n:
+                sock.settimeout(_rem())
                 chunk = sock.recv(n - len(buf))
                 if not chunk:
                     raise OSError("proxy closed connection")
@@ -169,11 +180,13 @@ def preflight_proxy(
 
         if scheme in ("socks5", "socks5h"):
             method = 2 if (user or pw) else 0
+            sock.settimeout(_rem())
             sock.sendall(bytes((5, 1, method)))
             ver_rep = _read_exact(2)
             if ver_rep[0] != 5 or ver_rep[1] != method:
                 return False, "VPN proxy authentication failed (SOCKS5 method rejected)"
             if method == 2:
+                sock.settimeout(_rem())
                 sock.sendall(bytes((1, len(user))) + user + bytes((len(pw),)) + pw)
                 auth_rep = _read_exact(2)
                 if auth_rep != bytes((1, 0)):
@@ -185,6 +198,7 @@ def preflight_proxy(
                 dest = bytes((3, len(dom))) + dom
             else:
                 dest = bytes((1 if addr.version == 4 else 4,)) + addr.packed
+            sock.settimeout(_rem())
             sock.sendall(bytes((5, 1, 0)) + dest + int(target_port).to_bytes(2, "big"))
             rep = _read_exact(4)
             if rep[0] != 5 or rep[1] != 0:
@@ -198,9 +212,11 @@ def preflight_proxy(
         if user or pw:
             auth_b64 = base64.b64encode(user + b":" + pw).decode("ascii")
             req_lines.append(f"Proxy-Authorization: Basic {auth_b64}")
+        sock.settimeout(_rem())
         sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
         head = bytearray()
         while b"\r\n" not in head and len(head) < 4096:
+            sock.settimeout(_rem())
             chunk = sock.recv(512)
             if not chunk:
                 break
@@ -241,7 +257,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         relay = self.server.relay
         client = self.request
         upstream = None
-        upstream_ready = False
+        connecting_upstream = False
         try:
             if not relay.track(client):
                 return
@@ -269,10 +285,11 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                 port = parsed.port or (443 if method == b"CONNECT" else 80)
                 if not host or parsed.username is not None or not 1 <= port <= 65535:
                     return
+                connecting_upstream = True
                 upstream = relay.connect_socks(host, port)
+                connecting_upstream = False
                 if not relay.track(upstream):
                     return
-                upstream_ready = True
                 if method == b"CONNECT":
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 else:
@@ -283,15 +300,17 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     headers.append(b"Connection: close")
                     upstream.sendall(b"\r\n".join([request_line, *headers]) + b"\r\n\r\n")
             else:
+                connecting_upstream = True
                 upstream = socket.create_connection(relay.address, timeout=15)
                 if not relay.track(upstream):
+                    connecting_upstream = False
                     return
                 if relay.authorization:
                     headers.append(b"Proxy-Authorization: " + relay.authorization)
                 if method != b"CONNECT":
                     headers.append(b"Connection: close")
                 upstream.sendall(b"\r\n".join([lines[0], *headers]) + b"\r\n\r\n")
-                upstream_ready = True
+                connecting_upstream = False
             client.settimeout(30)
             upstream.settimeout(30)
             while not relay.closed:
@@ -302,7 +321,7 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                         return
                     (upstream if source is client else client).sendall(data)
         except (OSError, ValueError, UnicodeError):
-            if not upstream_ready:
+            if connecting_upstream:
                 relay.note_upstream_error()
             # A failed proxy must never trigger a direct connection.
             try:

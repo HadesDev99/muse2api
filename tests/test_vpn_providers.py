@@ -1889,16 +1889,51 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
         self.assertEqual(acc_after["status"], "connected")
         self.assertEqual(self.mgr.public_account(acc_after, [])["proxy_issue"], "proxy_failed")
 
-        # Re-auth succeeding via saved proxy (set_proxy=False) clears stale proxy_error flag.
+        # One-off reconnect via a different proxy (save_proxy=False) keeps proxy_error on the unchanged broken saved proxy.
+        one_off = self.mgr.upsert_account(
+            provider="surfshark",
+            account_id=acc["id"],
+            cookies={"ss": "ok_tmp"},
+            proxy={"server": "http://198.51.100.77:8080", "username": "", "password": ""},
+            set_proxy=False,
+            status="connected",
+            last_error="",
+        )
+        self.assertEqual(self.mgr.public_account(one_off, [])["proxy_issue"], "proxy_failed")
+
+        # Re-auth succeeding via the saved proxy itself clears stale proxy_error flag.
         reauthed = self.mgr.upsert_account(
             provider="surfshark",
             account_id=acc["id"],
             cookies={"ss": "ok2"},
+            proxy=acc["proxy"],
             set_proxy=False,
             status="connected",
             last_error="",
         )
         self.assertIsNone(self.mgr.public_account(reauthed, [])["proxy_issue"])
+
+        # Non-JSON HTTP 200 on fetch_surfshark_clusters must NOT be misclassified as proxy_error.
+        from muse2api.vpn_providers import fetch_surfshark_clusters
+
+        bad_json_resp = MagicMock(status_code=200)
+        bad_json_resp.json.side_effect = ValueError("not json")
+        with patch("muse2api.vpn_providers.cffi_requests.get", return_value=bad_json_resp):
+            with self.assertRaises(VpnProviderError) as ctx_json:
+                fetch_surfshark_clusters(proxy=acc["proxy"])
+        self.assertFalse(ctx_json.exception.proxy_error)
+
+        # revoke_remote_keys_best_effort fails fast on first proxy error instead of retrying every key.
+        del_calls = {"n": 0}
+
+        def _fail_del(*_args, **_kwargs):
+            del_calls["n"] += 1
+            raise OSError("proxy dead")
+
+        with patch("muse2api.vpn_providers.cffi_requests.delete", side_effect=_fail_del):
+            revoked = self.mgr.revoke_remote_keys_best_effort(self.mgr.get_account(acc["id"]), ["k1", "k2", "k3", "k4"])
+        self.assertEqual(revoked, 0)
+        self.assertEqual(del_calls["n"], 1)
 
         # 4. Layer 2 silent browser refresh short-circuits on dead proxy without spawning Chrome or marking needs_reauth.
         pdir = self.mgr.profile_dir_for(acc["id"])

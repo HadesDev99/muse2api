@@ -149,6 +149,7 @@ export function VpnAccountsTab({
   const [editProxyUser, setEditProxyUser] = useState("")
   const [editProxyPass, setEditProxyPass] = useState("")
   const [editShowAuth, setEditShowAuth] = useState(false)
+  const [editProxyTouched, setEditProxyTouched] = useState(false)
   const [savingEdit, setSavingEdit] = useState(false)
 
   const [deleteTargets, setDeleteTargets] = useState<VpnAccountEntry[]>([])
@@ -241,6 +242,12 @@ export function VpnAccountsTab({
 
   const availablePoolProxies = useMemo(() => getVpnPoolProxies(proxies), [proxies])
 
+  useEffect(() => {
+    if (savingEdit || editPoolId === "__manual__") return
+    if (availablePoolProxies.some((p) => p.id === editPoolId)) return
+    setEditPoolId("__manual__")
+  }, [availablePoolProxies, editPoolId, savingEdit])
+
   const openEditDialog = (acc: VpnAccountEntry) => {
     setEditTarget(acc)
     setEditLabel(acc.label || "")
@@ -251,6 +258,7 @@ export function VpnAccountsTab({
     setEditProxyUser(acc.proxy?.username || "")
     setEditProxyPass("")
     setEditShowAuth(false)
+    setEditProxyTouched(false)
     const match = acc.proxy?.server
       ? availablePoolProxies.find(
           (p) => p.server === acc.proxy?.server && (p.username || "") === (acc.proxy?.username || "")
@@ -261,6 +269,7 @@ export function VpnAccountsTab({
 
   const handleEditPickPool = (val: string) => {
     setEditPoolId(val)
+    setEditProxyTouched(true)
     if (val === "__manual__") return
     const p = proxies.find((x) => x.id === val)
     if (!p) return
@@ -313,7 +322,11 @@ export function VpnAccountsTab({
         toast.error(tr("label_proxy_server"))
         return
       }
+      const relinkingDeletedPool =
+        editTarget.proxy_issue === "pool_deleted" && editPoolId !== "__manual__"
       const unchangedSavedProxy =
+        !editProxyTouched &&
+        !relinkingDeletedPool &&
         Boolean(editTarget.proxy?.server) &&
         clean === (editTarget.proxy?.server || "") &&
         editProxyUser === (editTarget.proxy?.username || "") &&
@@ -1186,6 +1199,7 @@ export function VpnAccountsTab({
                       onChange={(e) => {
                         setEditProxyServer(e.target.value)
                         setEditPoolId("__manual__")
+                        setEditProxyTouched(true)
                       }}
                       placeholder="socks5://user:pass@host:1080"
                       className="font-mono text-[13px] bg-background"
@@ -1211,6 +1225,7 @@ export function VpnAccountsTab({
                         onChange={(e) => {
                           setEditProxyUser(e.target.value)
                           setEditPoolId("__manual__")
+                          setEditProxyTouched(true)
                         }}
                         placeholder={tr("label_proxy_user")}
                         disabled={savingEdit}
@@ -1223,6 +1238,7 @@ export function VpnAccountsTab({
                         onChange={(e) => {
                           setEditProxyPass(e.target.value)
                           setEditPoolId("__manual__")
+                          setEditProxyTouched(true)
                         }}
                         placeholder={tr("label_proxy_pass")}
                         disabled={savingEdit}

@@ -1012,7 +1012,12 @@ class ProxyPoolManager:
                     exit_ip = str(ipaddress.ip_address(raw_exit_ip)) if raw_exit_ip else ""
                 except ValueError:
                     exit_ip = raw_exit_ip
-                country = str(info.get("country") or "").strip().upper()
+                raw_country = str(info.get("country") or "").strip().upper()
+                country = (
+                    raw_country
+                    if (len(raw_country) == 2 and raw_country.isalpha() and raw_country not in ("XX", "T1"))
+                    else ""
+                )
                 city = str(info.get("city") or "").strip()
                 region = str(info.get("region") or "").strip()
                 org = str(info.get("org") or "").strip()[:60]

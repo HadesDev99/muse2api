@@ -909,7 +909,7 @@ export function ProxiesTab({
                                 className="font-mono text-[10px] cursor-default"
                                 data-testid="proxy-score-badge"
                               >
-                                {`${st.quality_grade || (st.quality_score >= 85 ? "A" : st.quality_score >= 70 ? "B" : st.quality_score >= 50 ? "C" : "D")} ${st.quality_score}`}
+                                {`${st.quality_grade || (st.quality_score >= 85 ? "A" : st.quality_score >= 70 ? "B" : st.quality_score >= 50 ? "C" : st.quality_score > 0 ? "D" : "F")} ${st.quality_score}`}
                               </Badge>
                             </TooltipTrigger>
                             <TooltipContent>

@@ -1754,11 +1754,17 @@ class AutoImportManager:
             (cred.proxy or {}).get("password", ""),
         ]
 
+        sid = ""
         try:
             async with job.proxy_lock:
                 if job.cancelled:
                     row["status"] = "cancelled"
                     row["message"] = "Cancelled"
+                    return
+                if idx in job.skipped_indices:
+                    row["status"] = "skipped"
+                    row["stage"] = "skipped"
+                    row["message"] = "Skipped"
                     return
                 accounts_snap = list(store.accounts)
                 existing = (
@@ -1848,6 +1854,9 @@ class AutoImportManager:
             job.active_sessions[idx] = sid
             row["session_id"] = sid
             row["login_url"] = session.get("login_url")
+
+            if job.cancelled or idx in job.skipped_indices:
+                await guided_manager.cancel_session(sid)
 
             final = await guided_manager.wait_session(sid) or {}
             row["login_url"] = None
@@ -1947,6 +1956,11 @@ class AutoImportManager:
                 row["stage"] = "done_warn"
                 row["message"] = f"{action_word} with warnings"
         except asyncio.CancelledError:
+            if sid:
+                try:
+                    await guided_manager.cancel_session(sid)
+                except Exception:
+                    pass
             row["status"] = "cancelled"
             row["login_url"] = None
             row["message"] = "Cancelled"

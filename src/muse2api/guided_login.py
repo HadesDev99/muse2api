@@ -1957,7 +1957,7 @@ class GuidedLoginManager:
             finally:
                 if relay is not None:
                     try:
-                        relay.close()
+                        await asyncio.to_thread(relay.close)
                     except Exception:
                         pass
                 if locked_vid:

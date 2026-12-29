@@ -373,15 +373,16 @@ def fetch_surfshark_clusters(timeout: int = 15, *, proxy: dict[str, Any] | None 
                 timeout=timeout,
                 **px_kw,
             )
-            if resp.status_code == 407:
-                raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
-            if resp.status_code >= 400:
-                raise VpnProviderError(f"Failed to fetch Surfshark server list (HTTP {resp.status_code})")
-            data = resp.json()
-        except VpnProviderError:
-            raise
         except Exception as exc:  # noqa: BLE001
             raise _wrap_http_error("Failed to fetch Surfshark server list", exc, proxy) from None
+        if resp.status_code == 407:
+            raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
+        if resp.status_code >= 400:
+            raise VpnProviderError(f"Failed to fetch Surfshark server list (HTTP {resp.status_code})")
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            raise VpnProviderError(f"Failed to parse Surfshark server list: {exc}") from None
     else:
         req = urllib.request.Request(SURFSHARK_CLUSTERS_URL, headers={"User-Agent": "Mozilla/5.0"})
         try:
@@ -1006,13 +1007,18 @@ def surfshark_delete_key_http(
 ) -> bool:
     if not key_id:
         return False
-    resp = cffi_requests.delete(
-        f"{SURFSHARK_KEYS_API}/{key_id}",
-        headers=_surfshark_http_headers(cookies),
-        impersonate="chrome",
-        timeout=timeout,
-        **_cffi_proxy_kwargs(proxy),
-    )
+    try:
+        resp = cffi_requests.delete(
+            f"{SURFSHARK_KEYS_API}/{key_id}",
+            headers=_surfshark_http_headers(cookies),
+            impersonate="chrome",
+            timeout=timeout,
+            **_cffi_proxy_kwargs(proxy),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _wrap_http_error("Surfshark delete key failed", exc, proxy) from None
+    if resp.status_code == 407:
+        raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
     if raise_on_auth and resp.status_code in (401, 403):
         raise VpnProviderError(
             "Surfshark session expired, please sign in again"
@@ -2016,7 +2022,10 @@ class VpnAccountManager:
                     target["proxy"] = next_proxy
                     target["proxy_pool_id"] = str(proxy_pool_id or "").strip() if next_proxy else ""
                     target["proxy_error"] = False
-                elif status == "connected":
+                elif status == "connected" and (
+                    not target.get("proxy")
+                    or (isinstance(proxy, dict) and proxy == target.get("proxy"))
+                ):
                     target["proxy_error"] = False
                 target["status"] = status
                 target["last_error"] = last_error
@@ -2820,6 +2829,8 @@ class VpnAccountManager:
                         revoked += 1
                     remaining = uniq_ids[idx + 1:]
                 except VpnProviderError as exc:
+                    if exc.proxy_error:
+                        break
                     if _should_try_browser_refresh(prov, exc):
                         auth_failed = True
                         remaining = uniq_ids[idx:]

@@ -9377,6 +9377,7 @@ async def sync_vpn_account(vid: str, _=Depends(auth)):
         return {
             "ok": bool(res.get("ok")),
             "needs_reauth": bool(res.get("needs_reauth")),
+            "proxy_error": bool(res.get("proxy_error")),
             "refreshed": bool(res.get("refreshed")),
             "error": str(res.get("error") or ""),
             **_proxies_payload(),
