@@ -52,14 +52,29 @@ import uuid
 
 from urllib.parse import urlparse
 
-from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
-                     WebSocket, WebSocketDisconnect)
+from fastapi import (Body, Depends, FastAPI, File, Form, Header, HTTPException, Request,
+                     UploadFile, WebSocket, WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import ConfigDict, ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from muse2api.config import CFG
+from muse2api.backup import (
+    ENC_MIN_PASSWORD_LEN,
+    EXCLUDED_ITEMS,
+    MAX_BACKUP_BYTES,
+    BackupPasswordError,
+    BackupPasswordRequiredError,
+    BackupPayload,
+    BackupValidationError,
+    build_backup_zip,
+    encrypt_backup,
+    list_safety_backups,
+    parse_backup_bytes,
+    resolve_safety_backup_path,
+    save_safety_backup,
+)
 from muse2api.chat_protocol import (
     build_repair_prompt,
     build_structured_output_prompt,
@@ -659,6 +674,7 @@ class AccountPoolManager:
     def __init__(self, store_instance):
         self.store = store_instance
         self.busy_accounts: set[str] = set()
+        self.restore_paused: bool = False
         self.cond = threading.Condition()
         self._targeted_sync_waiters: int = 0
         self._async_waiters: collections.deque[
@@ -712,6 +728,8 @@ class AccountPoolManager:
         kind: str | None,
         extra: set[str],
     ) -> dict | None:
+        if self.restore_paused:
+            return None
         if account_id:
             acc = self.store.get_account(account_id)
             if not acc or not acc.get("enabled", True):
@@ -1042,6 +1060,12 @@ class RuntimeSettingsManager:
         self.path = path
         self.lock = threading.RLock()
         self._overrides: dict[str, Any] = {}
+        self._defaults: dict[str, Any] = {
+            **{f: getattr(CFG, f) for f in self._CFG_FIELDS},
+            "video_hedge": bool(VIDEO_HEDGE),
+            "busy_retries": int(BUSY_RETRIES),
+            "queue_timeout": QueueSettings().queue_timeout,
+        }
         self._load()
 
     def _load(self) -> None:
@@ -1115,6 +1139,38 @@ class RuntimeSettingsManager:
                 self._overrides = next_overrides
             return self.snapshot()
 
+    def validate_overrides(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("runtime settings must be a JSON object")
+        known = {k: v for k, v in raw.items() if k in RuntimeSettingsPatch.model_fields}
+        patch = RuntimeSettingsPatch.model_validate(known)
+        return patch.model_dump(exclude_none=True)
+
+    def export_overrides(self) -> dict[str, Any]:
+        with self.lock:
+            return copy.deepcopy(self._overrides)
+
+    def replace_overrides(
+        self,
+        raw: dict[str, Any],
+        queue_settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean = self.validate_overrides(raw)
+        parsed_queue = (
+            QueueSettings.model_validate(queue_settings)
+            if isinstance(queue_settings, dict) and queue_settings
+            else None
+        )
+        with self.lock:
+            self._apply_dict(self._defaults)
+            self._write_locked(clean)
+            if clean:
+                self._apply_dict(clean)
+            if parsed_queue is not None and "queue_timeout" not in clean:
+                QUEUE_POLICY.save(parsed_queue)
+            self._overrides = clean
+            return self.snapshot()
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             return {
@@ -1175,7 +1231,7 @@ def _account_operation(aid: str):
         account = store.get_account(aid)
         if not account:
             raise HTTPException(404, "Account not found")
-        if aid in ACCOUNT_POOL.busy_accounts:
+        if ACCOUNT_POOL.restore_paused or aid in ACCOUNT_POOL.busy_accounts:
             raise HTTPException(409, "Account is busy, retry later")
         ACCOUNT_POOL.busy_accounts.add(aid)
         account = copy.deepcopy(account)
@@ -10514,6 +10570,278 @@ def _persist_env(key: str, value: str):
     except OSError:
         pass
     os.replace(tmp, path)
+
+
+# ------------------------- Admin: Backup & Restore -------------------------
+_BACKUP_RESTORE_LOCK = threading.Lock()
+
+
+class BackupExportRequest(BaseModel):
+    password: str = Field(default="", max_length=256)
+
+
+def _validate_queue_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    known = {k: v for k, v in raw.items() if k in QueueSettings.model_fields}
+    return QueueSettings.model_validate(known).model_dump()
+
+
+def _parse_uploaded_backup(raw: bytes, password: str) -> tuple[BackupPayload, bool]:
+    return parse_backup_bytes(
+        raw,
+        password,
+        current_app_version=app.version,
+        runtime_validator=RUNTIME_SETTINGS.validate_overrides,
+        known_runtime_fields=frozenset(RuntimeSettingsPatch.model_fields.keys()),
+        queue_validator=_validate_queue_settings_dict,
+        known_queue_fields=frozenset(QueueSettings.model_fields.keys()),
+        proxy_settings_validator=proxy_pool.validate_settings_dict,
+    )
+
+
+def _snapshot_operational_backup() -> tuple[bytes, BackupPayload]:
+    accounts = store.snapshot_accounts()
+    proxies, proxy_settings, wg_files = proxy_pool.export_state()
+    vpn_accs = vpn_accounts.export_accounts()
+    rt_overrides = RUNTIME_SETTINGS.export_overrides()
+    q_settings = QUEUE_POLICY.settings()
+    tunnel_cfg, tunnel_cf = tunnel_mgr.export_state()
+    return build_backup_zip(
+        app_version=app.version,
+        accounts=accounts,
+        proxies=proxies,
+        proxy_settings=proxy_settings,
+        wireguard_files=wg_files,
+        vpn_accounts=vpn_accs,
+        runtime_settings=rt_overrides,
+        queue_settings=q_settings,
+        tunnel_config=tunnel_cfg,
+        tunnel_cf_files=tunnel_cf,
+    )
+
+
+def _apply_backup_payload(
+    payload: BackupPayload,
+    *,
+    allow_stop_tunnel: bool,
+    best_effort: bool = False,
+) -> list[str]:
+    warnings: list[str] = []
+    steps = [
+        ("runtime_settings", lambda: RUNTIME_SETTINGS.replace_overrides(payload.runtime_settings, payload.queue_settings or None)),
+        ("vpn_accounts", lambda: vpn_accounts.replace_all(payload.vpn_accounts)),
+        ("proxy_pool", lambda: warnings.extend(
+            proxy_pool.replace_state(
+                payload.proxies,
+                payload.proxy_settings,
+                payload.wireguard_files,
+                sync_tunnels=True,
+            )
+        )),
+        ("accounts", lambda: store.replace_all_accounts(payload.accounts)),
+        ("tunnel", lambda: warnings.extend(
+            tunnel_mgr.replace_state(
+                payload.tunnel_config,
+                payload.tunnel_cf_files,
+                allow_stop_running=allow_stop_tunnel,
+            )
+        )),
+    ]
+    for step_name, fn in steps:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            if not best_effort:
+                raise
+            log.exception("[Backup] Rollback step '%s' failed: %s", step_name, exc)
+    THREAD_CACHE.clear()
+    invalidate_token_cache()
+    close_warm_connections()
+    _wake_keepalive_loop()
+    return warnings
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int = MAX_BACKUP_BYTES) -> bytes:
+    buf = bytearray()
+    chunk_size = 1024 * 1024
+    try:
+        while True:
+            chunk = await upload.read(chunk_size)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > max_bytes:
+                raise HTTPException(413, "Backup file exceeds 50 MB size limit")
+            buf.extend(chunk)
+    finally:
+        await upload.close()
+    return bytes(buf)
+
+
+@app.get("/admin/backup/info")
+def admin_backup_info(_=Depends(auth)):
+    proxies, _, wg_files = proxy_pool.export_state()
+    tunnel_cfg, tunnel_cf = tunnel_mgr.export_state()
+    rt_overrides = RUNTIME_SETTINGS.export_overrides()
+    q_settings = QUEUE_POLICY.settings()
+    tunnel_configured = bool(
+        tunnel_cfg.get("hostname")
+        or tunnel_cfg.get("tunnel_id")
+        or tunnel_cfg.get("auto_start")
+        or tunnel_cf
+    )
+    return {
+        "counts": {
+            "accounts": len(store.accounts),
+            "proxies": len(proxies),
+            "wireguard_configs": len(wg_files),
+            "vpn_accounts": len(vpn_accounts.export_accounts()),
+            "has_runtime_settings": bool(rt_overrides or q_settings),
+            "has_tunnel_config": tunnel_configured,
+        },
+        "excludes": list(EXCLUDED_ITEMS),
+        "safety_backups": list_safety_backups(CFG.data_dir),
+    }
+
+
+@app.post("/admin/backup/export")
+async def admin_backup_export(req: BackupExportRequest = Body(default_factory=BackupExportRequest), _=Depends(auth)):
+    password = req.password
+    if password and len(password) < ENC_MIN_PASSWORD_LEN:
+        raise HTTPException(400, f"Backup password must be at least {ENC_MIN_PASSWORD_LEN} characters")
+
+    def _build():
+        with _BACKUP_RESTORE_LOCK:
+            zip_bytes, _ = _snapshot_operational_backup()
+        if password:
+            return encrypt_backup(zip_bytes, password), True
+        return zip_bytes, False
+
+    try:
+        payload_bytes, encrypted = await asyncio.to_thread(_build)
+    except BackupValidationError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    ext = "m2abak" if encrypted else "zip"
+    filename = f"muse2api-backup-{stamp}.{ext}"
+    media_type = "application/octet-stream" if encrypted else "application/zip"
+    return Response(
+        content=payload_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Backup-Encrypted": "1" if encrypted else "0",
+        },
+    )
+
+
+@app.post("/admin/backup/inspect")
+async def admin_backup_inspect(
+    file: UploadFile = File(...),
+    password: str = Form(default=""),
+    _=Depends(auth),
+):
+    raw = await _read_upload_bounded(file)
+
+    try:
+        payload, encrypted = await asyncio.to_thread(_parse_uploaded_backup, raw, password)
+    except BackupPasswordRequiredError:
+        return {"ok": True, "encrypted": True, "needs_password": True}
+    except (BackupPasswordError, BackupValidationError) as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    return {
+        "ok": True,
+        "encrypted": encrypted,
+        "needs_password": False,
+        "manifest": payload.manifest,
+        "counts": payload.counts(),
+        "compatibility": payload.compatibility,
+    }
+
+
+@app.post("/admin/backup/restore")
+async def admin_backup_restore(
+    request: Request,
+    file: UploadFile = File(...),
+    password: str = Form(default=""),
+    _=Depends(auth),
+):
+    raw = await _read_upload_bounded(file)
+    allow_stop_tunnel = _is_local_client(request)
+
+    def _restore():
+        if not _BACKUP_RESTORE_LOCK.acquire(blocking=False):
+            raise HTTPException(409, "Another backup or restore operation is already in progress")
+        paused = False
+        try:
+            with ACCOUNT_POOL.cond:
+                if ACCOUNT_POOL.busy_accounts or store.active_task_count() > 0:
+                    raise HTTPException(
+                        409,
+                        "Cannot restore while generation tasks or account operations are active",
+                    )
+                ACCOUNT_POOL.restore_paused = True
+                paused = True
+            try:
+                payload, encrypted = _parse_uploaded_backup(raw, password)
+            except BackupPasswordRequiredError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except (BackupPasswordError, BackupValidationError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+            safety_zip, safety_payload = _snapshot_operational_backup()
+            safety_name = save_safety_backup(CFG.data_dir, safety_zip)
+            try:
+                warnings = _apply_backup_payload(
+                    payload,
+                    allow_stop_tunnel=allow_stop_tunnel,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.exception("[Backup] Restore failed, rolling back to %s: %s", safety_name, exc)
+                _apply_backup_payload(
+                    safety_payload,
+                    allow_stop_tunnel=allow_stop_tunnel,
+                    best_effort=True,
+                )
+                raise HTTPException(500, f"Restore failed and was rolled back: {exc}") from None
+
+            all_warnings = list(payload.compatibility.get("warnings") or []) + warnings
+            return {
+                "ok": True,
+                "encrypted": encrypted,
+                "safety_backup": safety_name,
+                "restored": payload.counts(),
+                "compatibility": payload.compatibility,
+                "warnings": all_warnings,
+                "safety_backups": list_safety_backups(CFG.data_dir),
+            }
+        finally:
+            if paused:
+                with ACCOUNT_POOL.cond:
+                    ACCOUNT_POOL.restore_paused = False
+                    while ACCOUNT_POOL._wake_one_async_locked():
+                        pass
+                    ACCOUNT_POOL.cond.notify_all()
+            _BACKUP_RESTORE_LOCK.release()
+
+    return await asyncio.to_thread(_restore)
+
+
+@app.get("/admin/backup/safety/{name}")
+def admin_backup_download_safety(name: str, _=Depends(auth)):
+    try:
+        path = resolve_safety_backup_path(CFG.data_dir, name)
+    except BackupValidationError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Safety backup not found")
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=os.path.basename(path),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ------------------------- Admin: Tasks / Media -------------------------

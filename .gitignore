@@ -39,6 +39,7 @@ data/vpn-profiles/
 data/ref_spool/
 data/admin_auth.json
 data/wireguard/
+data/backups/
 data/tunnel.json
 data/tunnel-cf/
 data/bin/
@@ -75,6 +76,7 @@ Thumbs.db
 
 # Archives
 *.zip
+*.m2abak
 *.tar.gz
 *.tar
 

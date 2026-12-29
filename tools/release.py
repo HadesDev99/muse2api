@@ -90,6 +90,7 @@ RELEASE_PYTHON_TESTS = (
     "test_tunnel.py",
     "test_reset_vm.py",
     "test_admin_password_auth.py",
+    "test_backup_restore.py",
     "test_recover_admin_script.py",
     "test_auto_import.py",
     "test_thread_cache.py",

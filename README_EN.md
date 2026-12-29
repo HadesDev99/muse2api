@@ -331,7 +331,8 @@ Most operational parameters below can also be updated live and persisted inside 
 
 ### Backup & Restore
 
-All persistent state lives in `.env` and `data/` (including `muse2api.db`, the atomic mirror `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, and `admin_auth.json`). On Desktop, the data folder is `~/Library/Application Support/com.muse2api.desktop` (macOS) or `%APPDATA%\com.muse2api.desktop` (Windows). To restore, stop the service, copy `.env` and `data/` back, and restart.
+- **One-click Backup & Restore in Admin UI (recommended)**: open **Settings > Backup & Restore** (or call `/admin/backup/*`) to export operational state (Muse accounts, proxies, WireGuard `.wg.conf` files, VPN accounts, runtime and queue settings, and Cloudflare Tunnel config/credentials) as a plain `.zip` or an optional password-encrypted `.m2abak` archive (excluding `media`, task history, API key, and admin password). Restoring verifies per-file SHA-256 checksums, validates version compatibility with sequential schema migration, automatically saves a pre-restore safety snapshot to `data/backups/pre-restore-*.zip`, hot-reloads without restarting, and rolls back automatically on failure.
+- **Manual folder backup**: all persistent state lives in `.env` and `data/` (including `muse2api.db`, the atomic mirror `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, and `admin_auth.json`). On Desktop, the data folder is `~/Library/Application Support/com.muse2api.desktop` (macOS) or `%APPDATA%\com.muse2api.desktop` (Windows). To restore manually, stop the service, copy `.env` and `data/` back, and restart.
 
 ### Emergency Admin Password Recovery (1-Command, Local Only)
 

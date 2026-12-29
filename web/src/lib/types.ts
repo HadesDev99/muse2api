@@ -467,3 +467,61 @@ export interface CliToolsResponse {
   local_supported: boolean
   tools: CliToolEntry[]
 }
+
+export interface BackupCounts {
+  accounts: number
+  proxies: number
+  wireguard_configs: number
+  vpn_accounts: number
+  has_runtime_settings: boolean
+  has_tunnel_config: boolean
+}
+
+export interface SafetyBackupItem {
+  name: string
+  size: number
+  created_at: number
+}
+
+export interface BackupInfo {
+  counts: BackupCounts
+  excludes: string[]
+  safety_backups: SafetyBackupItem[]
+}
+
+export interface BackupCompatibility {
+  status: "compatible" | "migrated" | "warning" | string
+  backup_schema_version: number
+  current_schema_version: number
+  migrated_from?: number | null
+  backup_app_version?: string
+  current_app_version?: string
+  integrity_verified: boolean
+  skipped_fields: string[]
+  unknown_files: string[]
+  warnings: string[]
+}
+
+export interface BackupInspectResponse {
+  ok: boolean
+  encrypted: boolean
+  needs_password: boolean
+  manifest?: {
+    format?: string
+    schema_version?: number
+    app_version?: string
+    created_at?: number
+  }
+  counts?: BackupCounts
+  compatibility?: BackupCompatibility
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean
+  encrypted: boolean
+  safety_backup: string
+  restored: BackupCounts
+  compatibility?: BackupCompatibility
+  warnings: string[]
+  safety_backups: SafetyBackupItem[]
+}

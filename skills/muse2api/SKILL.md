@@ -272,6 +272,7 @@ All `/admin/*` endpoints require `Authorization: Bearer $MUSE2API_KEY` (or an au
 - `GET /admin/vpn-accounts`, `POST /admin/vpn-accounts/connect` (supports optional `proxy_mode`, `proxy`, `proxy_pool_id`, `save_proxy`), `PATCH/DELETE /admin/vpn-accounts/{id}` (edit notes, expiry, proxy, or `clear_proxy`), `POST /admin/vpn-accounts/{id}/provision`.
 - `GET /admin/tasks`, `POST /admin/tasks/clear`, `GET /admin/media`, `POST /admin/media/delete`.
 - `GET /admin/tunnel`, `POST /admin/tunnel/start`, `POST /admin/tunnel/stop`, `PUT /admin/tunnel/config`.
+- `GET /admin/backup/info`, `POST /admin/backup/export` (plain `.zip` or password-encrypted `.m2abak`), `POST /admin/backup/inspect`, `POST /admin/backup/restore` (auto safety backup + hot-reload + rollback), `GET /admin/backup/safety/{name}`.
 
 ## 9. Common Troubleshooting
 

@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
+import { BackupRestoreCard } from "@/components/BackupRestoreCard"
 import { InfoHint } from "@/components/InfoHint"
 import { TunnelCard } from "@/components/TunnelCard"
 import { Badge } from "@/components/ui/badge"
@@ -53,10 +54,11 @@ interface SettingsTabProps {
   onQueueSaved: () => Promise<void> | void
   onTunnelChange: (next: TunnelStatus) => void
   onConfirm: (cfg: ConfirmState) => void
+  onRestored: () => Promise<void> | void
   onCopyDiagnostics?: () => Promise<void> | void
 }
 
-type SectionId = "tunnel" | "chat" | "conn" | "auth" | "runtime"
+type SectionId = "tunnel" | "chat" | "conn" | "auth" | "backup" | "runtime"
 
 interface CollapsibleCardProps {
   id: SectionId
@@ -152,6 +154,7 @@ export function SettingsTab({
   onQueueSaved,
   onTunnelChange,
   onConfirm,
+  onRestored,
   onCopyDiagnostics,
 }: SettingsTabProps) {
   const [collapseMap, setCollapseMap] = usePersistedState<Record<string, boolean>>(
@@ -273,6 +276,11 @@ export function SettingsTab({
 
   const handleTunnelOpenChange = useCallback(
     (nextOpen: boolean) => setSectionOpen("tunnel", nextOpen),
+    [setSectionOpen]
+  )
+
+  const handleBackupOpenChange = useCallback(
+    (nextOpen: boolean) => setSectionOpen("backup", nextOpen),
     [setSectionOpen]
   )
 
@@ -570,6 +578,7 @@ export function SettingsTab({
   const chatOpen = isSectionOpen("chat", false)
   const connOpen = isSectionOpen("conn", true)
   const authOpen = isSectionOpen("auth", !passwordConfigured && !noAuth)
+  const backupOpen = isSectionOpen("backup", true)
   const runtimeOpen = isSectionOpen("runtime", false)
 
   return (
@@ -842,6 +851,17 @@ export function SettingsTab({
           </form>
         </div>
       </CollapsibleCard>
+
+      <BackupRestoreCard
+        realApiKey={realApiKey}
+        open={backupOpen}
+        onOpenChange={handleBackupOpenChange}
+        lang={lang}
+        api={api}
+        tr={tr}
+        onConfirm={onConfirm}
+        onRestored={onRestored}
+      />
 
       <CollapsibleCard
         id="runtime"

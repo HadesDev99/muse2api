@@ -1463,6 +1463,7 @@ export function App() {
                   }}
                   onTunnelChange={handleTunnelChange}
                   onConfirm={setConfirmState}
+                  onRestored={refreshAll}
                   onCopyDiagnostics={async () => {
                     try {
                       const report = buildDiagnosticReport({

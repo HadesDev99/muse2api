@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import hashlib
 import ipaddress
 import json
@@ -724,6 +725,134 @@ class ProxyPoolManager:
 
     def stop_all(self) -> None:
         self._stop_wiremux()
+
+    def validate_settings_dict(self, raw: dict | None) -> dict[str, int]:
+        max_acc = MAX_ACCOUNTS_PER_PROXY
+        sweep_min = DEFAULT_SWEEP_INTERVAL_MINUTES
+        if isinstance(raw, dict):
+            if "max_accounts_per_proxy" in raw and raw["max_accounts_per_proxy"] is not None:
+                val = raw["max_accounts_per_proxy"]
+                if isinstance(val, bool) or not isinstance(val, int) or not (
+                    MIN_ACCOUNTS_PER_PROXY <= val <= MAX_ACCOUNTS_PER_PROXY_LIMIT
+                ):
+                    raise ProxyPoolError(
+                        f"max_accounts_per_proxy must be between {MIN_ACCOUNTS_PER_PROXY} and {MAX_ACCOUNTS_PER_PROXY_LIMIT}"
+                    )
+                max_acc = val
+            if "sweep_interval_minutes" in raw and raw["sweep_interval_minutes"] is not None:
+                sw = raw["sweep_interval_minutes"]
+                if isinstance(sw, bool) or not isinstance(sw, int) or not (
+                    MIN_SWEEP_INTERVAL_MINUTES <= sw <= MAX_SWEEP_INTERVAL_MINUTES
+                ):
+                    raise ProxyPoolError(
+                        f"sweep_interval_minutes must be between {MIN_SWEEP_INTERVAL_MINUTES} and {MAX_SWEEP_INTERVAL_MINUTES}"
+                    )
+                sweep_min = sw
+        return {
+            "max_accounts_per_proxy": max_acc,
+            "sweep_interval_minutes": sweep_min,
+        }
+
+    def export_state(self) -> tuple[list[dict], dict[str, int], dict[str, str]]:
+        """Snapshot proxy entries, settings, and WireGuard .wg.conf files for backup."""
+        with self._lock:
+            entries = copy.deepcopy(self.entries)
+            settings = {
+                "max_accounts_per_proxy": self._max_accounts_per_proxy,
+                "sweep_interval_minutes": self._sweep_interval_minutes,
+            }
+            wg_files: dict[str, str] = {}
+            wg_dir = self.cfg.wireguard_dir
+            if os.path.isdir(wg_dir):
+                for name in sorted(os.listdir(wg_dir)):
+                    if not name.endswith(".wg.conf"):
+                        continue
+                    full = os.path.join(wg_dir, name)
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue
+                    try:
+                        with open(full, "r", encoding="utf-8") as fh:
+                            wg_files[name] = fh.read()
+                    except OSError:
+                        continue
+            return entries, settings, wg_files
+
+    def replace_state(
+        self,
+        entries: list[dict],
+        settings: dict | None,
+        wg_files: dict[str, str],
+        *,
+        sync_tunnels: bool = True,
+    ) -> list[str]:
+        """Atomically replace proxy entries, settings, and WireGuard configs, then hot-reload wiremux."""
+        validated_settings = self.validate_settings_dict(settings)
+        safe_wg: dict[str, str] = {}
+        for name, content in (wg_files or {}).items():
+            if not re.fullmatch(r"[A-Za-z0-9._-]+\.wg\.conf", str(name)):
+                raise ProxyPoolError(f"Invalid WireGuard config filename: {name}")
+            safe_wg[str(name)] = str(content)
+
+        warnings: list[str] = []
+        with self._lock:
+            self._stop_wiremux()
+            wg_dir = self.cfg.wireguard_dir
+            os.makedirs(wg_dir, exist_ok=True)
+            try:
+                os.chmod(wg_dir, 0o700)
+            except OSError:
+                pass
+            existing = {
+                name
+                for name in os.listdir(wg_dir)
+                if name.endswith(".wg.conf") and os.path.isfile(os.path.join(wg_dir, name))
+            }
+            for name, content in safe_wg.items():
+                dst = os.path.join(wg_dir, name)
+                fd, tmp = tempfile.mkstemp(prefix=".wg-", dir=wg_dir)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp, dst)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            for stale in existing - set(safe_wg.keys()):
+                try:
+                    os.unlink(os.path.join(wg_dir, stale))
+                except OSError:
+                    pass
+
+            self.entries = copy.deepcopy(entries)
+            self._max_accounts_per_proxy = validated_settings["max_accounts_per_proxy"]
+            self._sweep_interval_minutes = validated_settings["sweep_interval_minutes"]
+            self._save()
+            self._save_settings()
+
+            enabled_wg_ports = [
+                int(e["local_port"])
+                for e in self.entries
+                if e.get("kind") == "wireguard"
+                and e.get("enabled", True)
+                and e.get("local_port")
+                and os.path.isfile(self._wg_file(e["id"]))
+            ]
+
+        if sync_tunnels and enabled_wg_ports:
+            if not self.wiremux_available():
+                warnings.append("wiremux binary not found; WireGuard tunnels were restored but not started")
+            else:
+                try:
+                    self._sync_wiremux(wait_ports=enabled_wg_ports)
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"WireGuard tunnels restored with startup warning: {exc}")
+        return warnings
 
     def restart_entry(self, pid: str) -> None:
         entry = self.get_entry(pid)

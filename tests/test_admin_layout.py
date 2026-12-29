@@ -255,6 +255,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/admin/cli-tools":
             data = {"local_supported": False, "tools": []}
             kind = "application/json"
+        elif path == "/admin/backup/info":
+            data = {
+                "counts": {
+                    "accounts": len(accounts),
+                    "proxies": 0,
+                    "wireguard_configs": 0,
+                    "vpn_accounts": 0,
+                    "has_runtime_settings": True,
+                    "has_tunnel_config": False,
+                },
+                "excludes": ["media", "tasks", "admin_auth", "api_key"],
+                "safety_backups": [],
+            }
+            kind = "application/json"
         elif path == "/admin/tasks":
             data = {
                 "tasks": [
@@ -1018,6 +1032,8 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             check(not re.search(r"[\u3400-\u9fff]", all_settings_text), f"{lang}: CJK leaked into settings tab")
             if lang == "vi":
                 # Smart collapse defaults: tunnel, configured password, advanced chat/agent, and runtime start collapsed
+                check(bool(page.js("!!document.querySelector('[data-testid=\"settings-card-backup\"]')")), "Backup & Restore card should render in Settings")
+                check(bool(page.js("!!document.querySelector('[data-testid=\"btn-backup-export\"]')")), "Backup export button should be visible by default")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-tunnel\"]')?.getAttribute('aria-expanded') === 'false'"), "Stopped tunnel should start collapsed")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'false'"), "Configured password card should start collapsed")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]')?.getAttribute('aria-expanded') === 'false'"), "Chat & Tool Call card should start collapsed")

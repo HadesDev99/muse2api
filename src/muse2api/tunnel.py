@@ -827,6 +827,117 @@ class TunnelManager:
         self.cancel_cf_login()
         self.stop()
 
+    def export_state(self) -> tuple[dict[str, Any], dict[str, bytes]]:
+        """Snapshot tunnel settings and Cloudflare credential files for backup."""
+        with self._lock:
+            cfg = {
+                "mode": self._mode,
+                "hostname": self._hostname,
+                "tunnel_id": self._tunnel_id,
+                "tunnel_name": self._tunnel_name,
+                "allow_remote_admin": self._allow_remote_admin,
+                "auto_start": self._auto_start,
+            }
+            cf_files: dict[str, bytes] = {}
+            for name, path in (("cert.pem", self.cert_path), ("credentials.json", self.cred_path)):
+                if os.path.isfile(path) and not os.path.islink(path):
+                    try:
+                        with open(path, "rb") as fh:
+                            cf_files[name] = fh.read()
+                    except OSError:
+                        continue
+            return cfg, cf_files
+
+    def replace_state(
+        self,
+        config: dict[str, Any] | None,
+        cf_files: dict[str, bytes] | None,
+        *,
+        allow_stop_running: bool = True,
+    ) -> list[str]:
+        """Replace tunnel settings and Cloudflare credential files cleanly."""
+        raw = config if isinstance(config, dict) else {}
+        mode = str(raw.get("mode") or "quick").strip().lower()
+        mode = mode if mode in ("quick", "domain") else "quick"
+        host = str(raw.get("hostname") or "").strip()
+        if host:
+            try:
+                host = normalize_hostname(host)
+            except ValueError:
+                host = ""
+        tunnel_id = str(raw.get("tunnel_id") or "").strip()
+        tunnel_name = str(raw.get("tunnel_name") or "").strip()
+        allow_remote_admin = bool(raw.get("allow_remote_admin", False))
+        auto_start = bool(raw.get("auto_start", False))
+
+        safe_cf: dict[str, bytes] = {}
+        for name, data in (cf_files or {}).items():
+            if name in ("cert.pem", "credentials.json") and isinstance(data, (bytes, bytearray)):
+                safe_cf[name] = bytes(data)
+
+        cur_cfg, cur_cf = self.export_state()
+        next_cfg = {
+            "mode": mode,
+            "hostname": host,
+            "tunnel_id": tunnel_id,
+            "tunnel_name": tunnel_name,
+            "allow_remote_admin": allow_remote_admin,
+            "auto_start": auto_start,
+        }
+        changed = (cur_cfg != next_cfg) or (cur_cf != safe_cf)
+        warnings: list[str] = []
+
+        with self._lock:
+            is_running = self._status not in ("stopped", "error") or self._proc is not None
+        if changed and is_running:
+            if allow_stop_running:
+                self.stop_all()
+            else:
+                warnings.append(
+                    "Tunnel configuration restored while tunnel is active; restart the tunnel to apply changes"
+                )
+
+        with self._lock:
+            if safe_cf:
+                os.makedirs(self.cf_dir, exist_ok=True)
+                try:
+                    os.chmod(self.cf_dir, 0o700)
+                except OSError:
+                    pass
+            for name, target in (("cert.pem", self.cert_path), ("credentials.json", self.cred_path)):
+                if name in safe_cf:
+                    tmp = f"{target}.tmp.{os.getpid()}"
+                    try:
+                        with open(tmp, "wb") as fh:
+                            fh.write(safe_cf[name])
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        try:
+                            os.chmod(tmp, 0o600)
+                        except OSError:
+                            pass
+                        os.replace(tmp, target)
+                    finally:
+                        if os.path.exists(tmp):
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
+                elif os.path.isfile(target):
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
+
+            self._mode = mode
+            self._hostname = host
+            self._tunnel_id = tunnel_id
+            self._tunnel_name = tunnel_name
+            self._allow_remote_admin = allow_remote_admin
+            self._auto_start = auto_start
+            self._save_config_locked()
+        return warnings
+
     def _on_start_timeout(self, gen: int) -> None:
         proc_to_kill: subprocess.Popen | None = None
         with self._lock:

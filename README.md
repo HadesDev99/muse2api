@@ -331,7 +331,8 @@ Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng v�
 
 ### Sao lưu & Khôi phục
 
-Toàn bộ trạng thái cần sao lưu nằm trong `.env` và thư mục `data/` (gồm `muse2api.db`, bản gương nguyên tử `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, `admin_auth.json`). Với Desktop, thư mục dữ liệu nằm tại `~/Library/Application Support/com.muse2api.desktop` (macOS) hoặc `%APPDATA%\com.muse2api.desktop` (Windows). Để khôi phục, dừng dịch vụ, chép lại `.env` cùng thư mục `data/` rồi khởi động lại.
+- **Sao lưu và khôi phục 1 chạm trên trang quản trị (khuyên dùng)**: mở **Cài đặt > Sao lưu & Khôi phục** (hoặc gọi API `/admin/backup/*`) để xuất toàn bộ cấu hình vận hành gồm tài khoản Muse, proxy, tệp WireGuard, tài khoản VPN, cài đặt runtime/hàng đợi và cấu hình/chứng chỉ Cloudflare Tunnel thành một tệp `.zip` chuẩn hoặc tệp `.m2abak` mã hóa tùy chọn bằng mật khẩu (bỏ qua thư mục `media`, lịch sử tác vụ, API Key và mật khẩu quản trị). Khi khôi phục, hệ thống kiểm tra toàn vẹn SHA-256, kiểm tương thích phiên bản và tự nâng cấp cấu trúc (schema migration), tự tạo bản dự phòng tại `data/backups/pre-restore-*.zip`, nạp nóng không cần khởi động lại và tự hoàn tác nếu phát sinh lỗi.
+- **Sao lưu thủ công cấp thư mục**: toàn bộ trạng thái nằm trong `.env` và thư mục `data/` (gồm `muse2api.db`, bản gương nguyên tử `muse2api.accounts.backup.json`, `proxies.json`, `wireguard/`, `vpn-accounts.json`, `vpn-profiles/`, `runtime-settings.json`, `admin_auth.json`). Với Desktop, thư mục dữ liệu nằm tại `~/Library/Application Support/com.muse2api.desktop` (macOS) hoặc `%APPDATA%\com.muse2api.desktop` (Windows). Để khôi phục thủ công, dừng dịch vụ, chép lại `.env` cùng thư mục `data/` rồi khởi động lại.
 
 ### Khôi phục mật khẩu quản trị khẩn cấp (1 lệnh, chạy cục bộ)
 
