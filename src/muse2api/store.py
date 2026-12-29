@@ -295,6 +295,8 @@ class Store:
         self._video_ready_heap: list[tuple] = []
         self._video_expiry_heap: list[tuple[int, str]] = []
         self._video_7d_expiry_heap: list[tuple[int, str]] = []
+        self._video_fail_decay_at: dict[str, int] = {}
+        self._video_fail_decay_heap: list[tuple[int, str]] = []
         self._image_gen: dict[str, int] = {}
         self._video_gen: dict[str, int] = {}
         self._video_ts_deque: dict[str, deque[tuple[int, int]]] = {}
@@ -425,6 +427,8 @@ class Store:
                 int(acc.get("use_count") or 0),
                 int(acc.get("video_cooldown_until") or 0),
                 int(acc.get("video_quota_streak") or 0),
+                int(acc.get("video_fail_streak") or 0),
+                int(acc.get("video_fail_at") or 0),
                 int(acc.get("video_cycle_start") or 0),
                 bool(acc.get("video_cycle_anchored")),
                 int(acc.get("video_cycle_floor_ts") or 0),
@@ -520,16 +524,30 @@ class Store:
         )
 
     @classmethod
-    def _video_heap_key(cls, acc: dict, v24_cnt: int, v24_sec: int, v7d_sec: int, seq: int, gen: int, now: float) -> tuple:
-        """Rank video accounts by current weekly-cycle video seconds first, then 24h video seconds.
+    def _effective_video_fail_streak(cls, acc: dict, now: float) -> int:
+        streak = int(acc.get("video_fail_streak") or 0)
+        if streak <= 0:
+            return 0
+        fail_at = int(acc.get("video_fail_at") or 0)
+        if fail_at <= 0 or (now - fail_at) >= cls.VIDEO_FAIL_DECAY_SEC:
+            return 0
+        return min(streak, 10)
 
+    @classmethod
+    def _video_heap_key(cls, acc: dict, v24_cnt: int, v24_sec: int, v7d_sec: int, seq: int, gen: int, now: float) -> tuple:
+        """Rank video accounts by health/streak first, then weekly-cycle and 24h video seconds.
+
+        Accounts that fail a video turn without hitting cooldown get a short decaying fail_streak
+        so a broken 0-second account cannot sit at the front of the queue indefinitely.
         Completely decoupled from Image/Chat weekly token quota percentage so Image/Chat
         limits never cross-block or penalize Video selection (and vice versa).
         """
         q_streak = cls._effective_video_quota_streak(acc, now)
+        fail_streak = cls._effective_video_fail_streak(acc, now)
         high_24h = 1 if v24_cnt >= cls.VIDEO_24H_EXPIRING_CAP else 0
         return (
             q_streak,
+            fail_streak,
             high_24h,
             v7d_sec,
             v24_sec,
@@ -563,6 +581,8 @@ class Store:
         self._video_expiry_heap = []
         self._video_7d_expiry_at = {}
         self._video_7d_expiry_heap = []
+        self._video_fail_decay_at = {}
+        self._video_fail_decay_heap = []
         self._image_gen = {}
         self._video_gen = {}
         self._video_ts_deque = {}
@@ -605,6 +625,7 @@ class Store:
         self._quota_reset_at.pop(aid, None)
         self._quota_expiring_at.pop(aid, None)
         self._video_7d_expiry_at.pop(aid, None)
+        self._video_fail_decay_at.pop(aid, None)
 
         if acc.get("enabled", True):
             self._enabled_ids.add(aid)
@@ -690,6 +711,11 @@ class Store:
             self._video_cooling_until[aid] = cool_until
             heapq.heappush(self._video_cooling_heap, (cool_until, aid))
         else:
+            if self._effective_video_fail_streak(acc, cur) > 0:
+                decay_at = int(acc.get("video_fail_at") or 0) + self.VIDEO_FAIL_DECAY_SEC
+                if decay_at > cur_int:
+                    self._video_fail_decay_at[aid] = decay_at
+                    heapq.heappush(self._video_fail_decay_heap, (decay_at, aid))
             self._video_ready_ids.add(aid)
             heapq.heappush(
                 self._video_ready_heap,
@@ -832,6 +858,16 @@ class Store:
             if acc is not None:
                 self._index_account(acc, now=now)
 
+        # Expire transient video failure demotions so recovered accounts rejoin the healthy tier.
+        while self._video_fail_decay_heap and self._video_fail_decay_heap[0][0] <= cur_int:
+            decay_ts, aid = heapq.heappop(self._video_fail_decay_heap)
+            if self._video_fail_decay_at.get(aid) != decay_ts:
+                continue
+            self._video_fail_decay_at.pop(aid, None)
+            acc = self._accounts_by_id.get(aid)
+            if acc is not None:
+                self._index_account(acc, now=now)
+
     def _compact_heaps_if_needed(self) -> None:
         limit = max(256, len(self.accounts) * 4)
         if (len(self._image_healthy_heap) > limit
@@ -840,7 +876,8 @@ class Store:
                 or len(self._quota_reset_heap) > limit
                 or len(self._quota_expiring_heap) > limit
                 or len(self._video_expiry_heap) > limit
-                or len(self._video_7d_expiry_heap) > limit):
+                or len(self._video_7d_expiry_heap) > limit
+                or len(self._video_fail_decay_heap) > limit):
             self._rebuild_account_index()
 
     def _is_entry_live(self, aid: str, acc: dict, expected_gen: int, *, need_healthy: bool | None, need_video_ready: bool, now: float) -> bool:
@@ -1462,6 +1499,7 @@ class Store:
     VIDEO_QUOTA_BUFFER_SEC = 300         # 5m buffer past oldest rolling timestamp
     VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 20m cooldown on occasional timeout
     VIDEO_TIMEOUT_HIGH_USAGE = 25        # >=25 videos in 24h before timeout suggests quota exhaustion
+    VIDEO_FAIL_DECAY_SEC = 1800          # demote non-cooldown failing video accounts for 30m so 0s broken accounts cannot hog the queue
     WEEKLY_QUOTA_SOFT_PCT = 90           # >=90% weekly token used: deprioritized tier for image/chat
     WEEKLY_QUOTA_HARD_PCT = 98           # >=98% weekly token used: exhausted last-resort tier
     WEEKLY_EXPIRING_SOON_SEC = 36 * 3600 # <=36h to weekly token reset: drain for image/chat before expiry
@@ -1848,6 +1886,22 @@ class Store:
             a["video_quota_streak"] = 0
             a["video_quota_hit_at"] = 0
             a["video_timeout_streak"] = 0
+            a["video_fail_streak"] = 0
+            a["video_fail_at"] = 0
+            self._index_account(a, now=now)
+            self._mark_account_dirty_locked(aid)
+
+    def record_video_failure(self, aid: str) -> None:
+        """Temporarily demote an account behind healthy video accounts after a non-cooldown failure."""
+        with _LOCK:
+            self._ensure_index()
+            a = self._accounts_by_id.get(aid)
+            if not a:
+                return
+            now = int(time.time())
+            cur_streak = self._effective_video_fail_streak(a, now)
+            a["video_fail_streak"] = min(cur_streak + 1, 10)
+            a["video_fail_at"] = now
             self._index_account(a, now=now)
             self._mark_account_dirty_locked(aid)
 
@@ -1879,7 +1933,7 @@ class Store:
         if re.search(r"滚动\s*24\s*小时|24\s*小时|24[\s-]*h(?:ours?)?|rolling\s*24|daily|24\s*giờ|hàng\s*ngày|24時間|24시간|24\s*horas?|24\s*heures?|24\s*stunden|24\s*час|24\s*ชั่วโมง|24\s*jam", txt, re.I):
             return "24h video limit reached"
         if (
-            any(k in low for k in ("quota", "limit", "credits", "usage", "hạn mức", "giới hạn", "cuota", "kuota"))
+            any(k in low for k in ("quota", "limit", "credits", "usage", "budget_exhausted", "hạn mức", "giới hạn", "cuota", "kuota"))
             or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽", "한도", "クォータ", "квота", "โควต้า"))
         ):
             return "Video quota reached"
@@ -1959,6 +2013,8 @@ class Store:
             a["video_quota_streak"] = 0
             a["video_quota_hit_at"] = 0
             a["video_timeout_streak"] = 0
+            a["video_fail_streak"] = 0
+            a["video_fail_at"] = 0
             a["video_cooldown_cleared_at"] = now
             if (a.get("note") or "").startswith((
                 "⏳ 视频",
@@ -2128,7 +2184,7 @@ class Store:
                     err_txt = str(latest.get("error") or "")
                     if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         err_low = err_txt.lower()
-                        is_quota = any(k in err_low for k in ("quota", "limit reached", "out of credits")) or any(
+                        is_quota = any(k in err_low for k in ("quota", "limit reached", "out of credits", "budget_exhausted")) or any(
                             k in err_txt for k in ("额度", "耗尽", "用完", "限额")
                         )
                         is_hi_timeout = (
@@ -2276,6 +2332,37 @@ class Store:
             self._ensure_index()
             return self._accounts_by_id.get(aid)
 
+    @staticmethod
+    def _is_region_cooldown_reason(reason: str) -> bool:
+        if not reason:
+            return False
+        low = reason.lower()
+        if "region or ip" in low:
+            return True
+        return bool(re.search(
+            r"(?:国家|地区)[^。！？!?\n]{0,24}(?:不支持|不提供|不可用|受限|限制)|"
+            r"\b(?:country|region)\b[^.\n]{0,40}\b(?:not\s+(?:supported|available)|unavailable|unsupported|restricted|blocked)\b",
+            reason,
+            re.I,
+        ))
+
+    @classmethod
+    def _clear_region_cooldown_on_proxy_change(
+        cls, a: dict, old_proxy: dict | None, new_proxy: dict | None, kw: dict, now_ts: int
+    ) -> None:
+        """Clear region-only video cooldown immediately when an account moves to a different proxy."""
+        if "video_cooldown_until" in kw or (old_proxy or {}) == (new_proxy or {}):
+            return
+        if int(a.get("video_cooldown_until") or 0) <= now_ts:
+            return
+        if not cls._is_region_cooldown_reason(str(a.get("video_cooldown_reason") or "")):
+            return
+        a["video_cooldown_until"] = 0
+        a["video_cooldown_reason"] = ""
+        a["video_cooldown_cleared_at"] = now_ts
+        if "note" not in kw and str(a.get("note") or "").startswith("Region cooldown"):
+            a["note"] = ""
+
     def update_account(self, aid: str, *, debounced: bool = False, **kw) -> dict | None:
         """Update label, enabled flag, cookies, expiry, etc.; fields set to None are skipped.
 
@@ -2291,6 +2378,7 @@ class Store:
             if not a:
                 return None
             old_quota = a.get("quota") if "quota" in kw and kw["quota"] is not None else None
+            old_proxy = dict(a.get("proxy") or {}) if "proxy" in kw and kw["proxy"] is not None else None
             if "cookies" in kw and kw["cookies"] is not None:
                 kw["cookies"], _ = clean_auth_cookies(kw["cookies"], None)
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
@@ -2323,6 +2411,8 @@ class Store:
                 a["block_reason"] = ""
             if "quota" in kw and kw["quota"] is not None:
                 self._apply_quota_reset_signals(a, old_quota, kw["quota"], int(time.time()))
+            if "proxy" in kw and kw["proxy"] is not None:
+                self._clear_region_cooldown_on_proxy_change(a, old_proxy, kw["proxy"], kw, int(time.time()))
             if "cookies_exp" in kw and kw["cookies_exp"] is not None:
                 ce = a["cookies_exp"]
                 if _is_pos(ce.get("hatch_vml")):
@@ -2381,11 +2471,14 @@ class Store:
                 if not a:
                     continue
                 old_quota = a.get("quota") if "quota" in kw and kw["quota"] is not None else None
+                old_proxy = dict(a.get("proxy") or {}) if "proxy" in kw and kw["proxy"] is not None else None
                 for k, v in kw.items():
                     if v is not None or k == "ok":
                         a[k] = v
                 if "quota" in kw and kw["quota"] is not None:
                     self._apply_quota_reset_signals(a, old_quota, kw["quota"], now_ts)
+                if "proxy" in kw and kw["proxy"] is not None:
+                    self._clear_region_cooldown_on_proxy_change(a, old_proxy, kw["proxy"], kw, now_ts)
                 self._index_account(a, now=now_ts)
                 dirty.add(aid)
             if dirty:

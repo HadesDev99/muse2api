@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react"
-import { AlertTriangle, Check, Copy, ExternalLink, Loader2, ShieldCheck } from "lucide-react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2, ShieldCheck } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -12,16 +13,18 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { ApiFn } from "@/lib/api"
 import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type {
   Lang,
+  ProxyPoolEntry,
   ProxyPoolResponse,
   VpnAccountEntry,
   VpnConnectStatus,
 } from "@/lib/types"
-import { copyToClipboard } from "@/lib/utils"
+import { copyToClipboard, getVpnPoolProxies } from "@/lib/utils"
 
 const COUNTRY_OPTIONS = ["US", "CA", "GB", "AU", "JP", "SG"] as const
 const ASIA_COUNTRIES = ["JP", "SG"]
@@ -31,6 +34,7 @@ interface VpnAccountDialogProps {
   open: boolean
   mode: "connect" | "generate"
   account?: VpnAccountEntry | null
+  proxies?: ProxyPoolEntry[]
   initialProvider?: "surfshark" | "proton"
   initialCount?: number
   initialCountries?: string[]
@@ -53,6 +57,7 @@ export function VpnAccountDialog({
   open,
   mode,
   account = null,
+  proxies = [],
   initialProvider = "surfshark",
   initialCount,
   initialCountries,
@@ -69,6 +74,13 @@ export function VpnAccountDialog({
   const [label, setLabel] = useState("")
   const [count, setCount] = useState<number>(mode === "generate" ? 5 : 20)
   const [countries, setCountries] = useState<string[]>([...COUNTRY_OPTIONS])
+  const [proxyMode, setProxyMode] = useState<"default" | "account" | "proxy">("default")
+  const [poolId, setPoolId] = useState("__manual__")
+  const [proxyServer, setProxyServer] = useState("")
+  const [proxyUser, setProxyUser] = useState("")
+  const [proxyPass, setProxyPass] = useState("")
+  const [showAuth, setShowAuth] = useState(false)
+  const [saveProxy, setSaveProxy] = useState(true)
   const [busy, setBusy] = useState(false)
   const [needsReauth, setNeedsReauth] = useState(false)
   const [reauthMessage, setReauthMessage] = useState("")
@@ -111,6 +123,13 @@ export function VpnAccountDialog({
     const prov = account?.provider || initialProvider
     setProvider(prov)
     setLabel(account?.label || "")
+    setProxyMode(account?.proxy?.server ? "account" : "default")
+    setPoolId("__manual__")
+    setProxyServer("")
+    setProxyUser("")
+    setProxyPass("")
+    setShowAuth(false)
+    setSaveProxy(true)
     setNeedsReauth(false)
     setReauthMessage("")
     if (typeof initialCount === "number") {
@@ -128,9 +147,27 @@ export function VpnAccountDialog({
       setCountries([...COUNTRY_OPTIONS])
     }
     return undefined
-  }, [open, mode, account?.id, initialProvider, initialCount, initialCountriesKey])
+  }, [open, mode, account?.id, account?.proxy?.server, initialProvider, initialCount, initialCountriesKey])
 
   useEffect(() => () => stopPoll(), [])
+
+  const availablePoolProxies = useMemo(() => getVpnPoolProxies(proxies), [proxies])
+
+  useEffect(() => {
+    if (sessionId || poolId === "__manual__") return
+    if (availablePoolProxies.some((p) => p.id === poolId)) return
+    setPoolId("__manual__")
+  }, [availablePoolProxies, poolId, sessionId])
+
+  const handlePickPool = (val: string) => {
+    setPoolId(val)
+    if (val === "__manual__") return
+    const p = proxies.find((x) => x.id === val)
+    if (!p) return
+    setProxyServer(p.server)
+    setProxyUser(p.username || "")
+    setProxyPass("")
+  }
 
   const effectiveProvider = account?.provider || provider
   const providerName = effectiveProvider === "proton" ? "Proton VPN" : "Surfshark"
@@ -192,16 +229,40 @@ export function VpnAccountDialog({
 
   const handleStartConnect = async (e: React.FormEvent) => {
     e.preventDefault()
+    const body: Record<string, unknown> = {
+      provider: effectiveProvider,
+      label: label.trim(),
+      account_id: account?.id || "",
+      auto_count: Math.max(0, Math.min(maxBatch, Number(count) || 0)),
+      countries,
+      timeout: 300,
+      proxy_mode: proxyMode,
+    }
+    if (proxyMode === "proxy") {
+      const clean = proxyServer.trim()
+      if (!clean) {
+        toast.error(tr("label_proxy_server"))
+        return
+      }
+      const poolItem =
+        poolId !== "__manual__" ? proxies.find((x) => x.id === poolId && x.server === clean) : undefined
+      if (poolItem && !proxyPass) {
+        body.proxy_pool_id = poolId
+      } else {
+        const px: { server: string; username: string; password?: string } = {
+          server: clean,
+          username: proxyUser,
+        }
+        if (proxyPass) px.password = proxyPass
+        body.proxy = px
+      }
+      body.save_proxy = saveProxy
+    } else if (proxyMode === "default" && account?.proxy?.server) {
+      body.save_proxy = true
+    }
+
     setBusy(true)
     try {
-      const body = {
-        provider: effectiveProvider,
-        label: label.trim(),
-        account_id: account?.id || "",
-        auto_count: Math.max(0, Math.min(maxBatch, Number(count) || 0)),
-        countries,
-        timeout: 300,
-      }
       const r = await api<{ session_id: string; login_url?: string; headless?: boolean; message?: string }>(
         "/admin/vpn-accounts/connect",
         { method: "POST", body }
@@ -279,10 +340,16 @@ export function VpnAccountDialog({
         return
       }
       toast.success(
-        tr("toast_vpn_generated", {
-          added: r.added_count || 0,
-          ok: r.ok_count || 0,
-        })
+        typeof r.avg_score === "number"
+          ? tr("toast_vpn_generated_scored", {
+              added: r.added_count || 0,
+              ok: r.ok_count || 0,
+              score: r.avg_score,
+            })
+          : tr("toast_vpn_generated", {
+              added: r.added_count || 0,
+              ok: r.ok_count || 0,
+            })
       )
       onOpenChange(false)
     } catch (err) {
@@ -306,7 +373,7 @@ export function VpnAccountDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl" data-testid="vpn-account-dialog">
+      <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto" data-testid="vpn-account-dialog">
         <form onSubmit={(e) => void (isGenerate ? handleGenerate(e) : handleStartConnect(e))} className="grid gap-4">
           <DialogHeader>
             <DialogTitle className="flex flex-wrap items-center gap-2 pr-6">
@@ -374,6 +441,149 @@ export function VpnAccountDialog({
                     : "Proton Plus 1"
                 }
               />
+            </div>
+          )}
+
+          {!isGenerate && (
+            <div className="grid gap-1.5">
+              <Label>{tr("vpn_login_proxy_label")}</Label>
+              <Select
+                value={proxyMode}
+                onValueChange={(v) => setProxyMode(v as "default" | "account" | "proxy")}
+                disabled={Boolean(sessionId)}
+              >
+                <SelectTrigger className="w-full min-w-0" data-testid="vpn-proxy-mode-select">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">{tr("opt_proxy_default")}</SelectItem>
+                  {account?.proxy?.server && (
+                    <SelectItem value="account">{tr("opt_proxy_account")}</SelectItem>
+                  )}
+                  <SelectItem value="proxy">{tr("opt_proxy_custom")}</SelectItem>
+                </SelectContent>
+              </Select>
+              {proxyMode === "default" && (
+                <span className="text-[11px] text-muted-foreground">
+                  {tr("vpn_login_proxy_hint")}
+                </span>
+              )}
+              {proxyMode === "account" && account?.proxy?.server && (
+                <div className="grid gap-1.5">
+                  <div className="rounded-md border bg-muted/40 px-3 py-1.5 font-mono text-xs text-muted-foreground truncate">
+                    {account.proxy.username
+                      ? `${account.proxy.username}@${account.proxy.server}`
+                      : account.proxy.server}
+                  </div>
+                  {account.proxy_issue && (
+                    <div
+                      data-testid="vpn-connect-proxy-issue-warn"
+                      className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                    >
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                      <span>
+                        {tr(
+                          account.proxy_issue === "pool_deleted"
+                            ? "vpn_proxy_issue_deleted_desc"
+                            : account.proxy_issue === "pool_disabled"
+                              ? "vpn_proxy_issue_disabled_desc"
+                              : account.proxy_issue === "pool_unreachable"
+                                ? "vpn_proxy_issue_unreachable_desc"
+                                : "vpn_proxy_issue_failed_desc"
+                        )}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+              {proxyMode === "proxy" && (
+                <div className="grid gap-2.5 rounded-lg border bg-muted/25 p-3">
+                  {availablePoolProxies.length > 0 && (
+                    <div className="grid gap-1.5">
+                      <Label>{tr("label_pool_pick")}</Label>
+                      <Select value={poolId} onValueChange={handlePickPool} disabled={Boolean(sessionId)}>
+                        <SelectTrigger className="w-full min-w-0 bg-background" data-testid="vpn-pool-select">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__manual__">{tr("opt_manual_input")}</SelectItem>
+                          {availablePoolProxies.map((p) => {
+                            const cc = p.status?.country ? ` [${p.status.country}]` : ""
+                            const ip = p.status?.exit_ip ? `, ${p.status.exit_ip}` : ""
+                            return (
+                              <SelectItem key={p.id} value={p.id}>
+                                {`${p.name} (${p.server}${ip})${cc}`}
+                              </SelectItem>
+                            )
+                          })}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="vpn-proxy-server">{tr("label_proxy_server")}</Label>
+                    <Input
+                      id="vpn-proxy-server"
+                      value={proxyServer}
+                      onChange={(e) => {
+                        setProxyServer(e.target.value)
+                        setPoolId("__manual__")
+                      }}
+                      placeholder="socks5://user:pass@host:1080"
+                      className="font-mono text-[13px] bg-background"
+                      disabled={Boolean(sessionId)}
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAuth((v) => !v)}
+                    className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    {showAuth ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                    {tr("label_proxy_auth_more")}
+                  </button>
+
+                  {showAuth && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <Input
+                        value={proxyUser}
+                        onChange={(e) => {
+                          setProxyUser(e.target.value)
+                          setPoolId("__manual__")
+                        }}
+                        placeholder={tr("label_proxy_user")}
+                        disabled={Boolean(sessionId)}
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                      <Input
+                        type="password"
+                        value={proxyPass}
+                        onChange={(e) => {
+                          setProxyPass(e.target.value)
+                          setPoolId("__manual__")
+                        }}
+                        placeholder={tr("label_proxy_pass")}
+                        disabled={Boolean(sessionId)}
+                        autoComplete="new-password"
+                      />
+                    </div>
+                  )}
+
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <Checkbox
+                      checked={saveProxy}
+                      onCheckedChange={(v) => setSaveProxy(v === true)}
+                      disabled={Boolean(sessionId)}
+                    />
+                    <span>{tr("vpn_save_proxy_after")}</span>
+                  </label>
+                </div>
+              )}
             </div>
           )}
 

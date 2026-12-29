@@ -38,6 +38,8 @@ log = logging.getLogger("muse2api.auto_import")
 DEFAULT_DEMO_LINE = "demo.user@example.com|DemoPass123!|JBSWY3DPEHPK3PXP"
 MAX_IMPORT_ROWS = 200
 MAX_RETAINED_JOBS = 10
+DEFAULT_AUTO_IMPORT_CONCURRENCY = 3
+MAX_AUTO_IMPORT_CONCURRENCY = 10
 MAX_ERROR_SCREENSHOTS = 50
 MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024
 _SAFE_SHOT_RE = re.compile(r"^[0-9]+_[a-f0-9]+_r[0-9]{3}_[a-z0-9_-]+\.jpg$")
@@ -1350,10 +1352,13 @@ class _JobRuntime:
     status: str = "running"
     finished_at: int | None = None
     cancelled: bool = False
-    current_index: int | None = None
-    current_session_id: str | None = None
-    current_controller: AutofillController | None = None
-    skip_index: int | None = None
+    active_indices: set[int] = field(default_factory=set)
+    active_sessions: dict[int, str] = field(default_factory=dict)
+    active_controllers: dict[int, AutofillController] = field(default_factory=dict)
+    skipped_indices: set[int] = field(default_factory=set)
+    reserved_proxies: dict[int, tuple[str, str]] = field(default_factory=dict)
+    proxy_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    worker_tasks: list[asyncio.Task] = field(default_factory=list)
     task: asyncio.Task | None = None
     error: str | None = None
 
@@ -1361,7 +1366,7 @@ class _JobRuntime:
         for cred in self.creds:
             cred.wipe()
 
-    def public_dict(self) -> dict[str, Any]:
+    def counts_dict(self) -> dict[str, int]:
         counts = {
             "total": len(self.rows),
             "pending": 0,
@@ -1379,21 +1384,37 @@ class _JobRuntime:
                 counts["running"] += 1
             elif st in counts:
                 counts[st] += 1
+        return counts
+
+    def summary_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "status": self.status,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
-            "current_index": self.current_index,
+            "concurrency": int(self.options.get("concurrency") or 1),
+            "active_indices": sorted(self.active_indices),
+            "counts": self.counts_dict(),
+        }
+
+    def public_dict(self) -> dict[str, Any]:
+        active = sorted(self.active_indices)
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+            "current_index": active[0] if active else None,
+            "active_indices": active,
             "options": dict(self.options),
-            "counts": counts,
+            "counts": self.counts_dict(),
             "rows": [dict(r) for r in self.rows],
             "error": self.error,
         }
 
 
 class AutoImportManager:
-    """Sequential in-memory queue for bulk credential login and post-import verification."""
+    """In-memory queue for bulk credential login and post-import verification with configurable concurrency."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, _JobRuntime] = {}
@@ -1414,6 +1435,12 @@ class AutoImportManager:
         if not self._order:
             return None
         return self.get_job(self._order[-1])
+
+    def get_latest_summary(self) -> dict[str, Any] | None:
+        if not self._order:
+            return None
+        job = self._jobs.get(self._order[-1])
+        return job.summary_dict() if job else None
 
     def get_screenshot_path(self, job_id: str, index: int, data_dir: str) -> str | None:
         job = self._jobs.get(job_id)
@@ -1454,6 +1481,7 @@ class AutoImportManager:
         run_http_test: bool = True,
         run_browser_test: bool = True,
         timeout: int = 300,
+        concurrency: int = 1,
         start_url: str = MUSE_LOGIN_URL,
         site_host: str = "muse.ai",
         action_cooldown: float = 1.6,
@@ -1501,6 +1529,7 @@ class AutoImportManager:
             "run_http_test": bool(run_http_test),
             "run_browser_test": bool(run_browser_test),
             "timeout": max(30, min(900, int(timeout))),
+            "concurrency": max(1, min(MAX_AUTO_IMPORT_CONCURRENCY, int(concurrency or 1))),
         }
         job = _JobRuntime(
             job_id=job_id,
@@ -1529,22 +1558,48 @@ class AutoImportManager:
         )
         return job.public_dict()
 
-    def resume_current(self, job_id: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _pick_target_row(job: _JobRuntime, candidates: set[int] | list[int], row_index: int | None) -> int | None:
+        if row_index is not None:
+            idx = int(row_index)
+            return idx if idx in candidates else None
+        ordered = sorted(candidates)
+        if not ordered:
+            return None
+        for idx in ordered:
+            if 0 <= idx < len(job.rows) and job.rows[idx].get("status") == "needs_human":
+                return idx
+        return ordered[0]
+
+    def resume_current(self, job_id: str, row_index: int | None = None) -> dict[str, Any] | None:
         job = self._jobs.get(job_id)
         if not job or job.status != "running":
             return None
-        ctrl = job.current_controller
-        if ctrl is not None:
-            ctrl.resume()
+        target = self._pick_target_row(job, set(job.active_controllers.keys()), row_index)
+        if target is not None:
+            ctrl = job.active_controllers.get(target)
+            if ctrl is not None:
+                ctrl.resume()
+        elif row_index is not None:
+            return None
         return job.public_dict()
 
-    async def skip_current(self, job_id: str, guided_manager: GuidedLoginManager) -> dict[str, Any] | None:
+    async def skip_current(
+        self,
+        job_id: str,
+        guided_manager: GuidedLoginManager,
+        row_index: int | None = None,
+    ) -> dict[str, Any] | None:
         job = self._jobs.get(job_id)
-        if not job or job.status != "running" or job.current_index is None:
+        if not job or job.status != "running":
             return None
-        job.skip_index = job.current_index
-        if job.current_session_id:
-            await guided_manager.cancel_session(job.current_session_id)
+        target = self._pick_target_row(job, job.active_indices, row_index)
+        if target is None:
+            return None
+        job.skipped_indices.add(target)
+        sid = job.active_sessions.get(target)
+        if sid:
+            await guided_manager.cancel_session(sid)
         return job.public_dict()
 
     async def cancel_job(self, job_id: str, guided_manager: GuidedLoginManager) -> dict[str, Any] | None:
@@ -1555,14 +1610,19 @@ class AutoImportManager:
         if job.status == "running":
             job.status = "cancelled"
             job.finished_at = int(time.time())
-        if job.current_session_id:
-            await guided_manager.cancel_session(job.current_session_id)
+        for sid in list(job.active_sessions.values()):
+            if sid:
+                await guided_manager.cancel_session(sid)
+        job.reserved_proxies.clear()
         for row in job.rows:
-            if row["status"] in ("pending", "logging_in", "needs_human"):
+            if row["status"] in ("pending", "logging_in", "needs_human", "testing_http", "testing_browser"):
                 row["status"] = "cancelled"
                 row["message"] = "Cancelled"
                 row["login_url"] = None
         job.wipe_all_secrets()
+        for wt in list(job.worker_tasks):
+            if not wt.done():
+                wt.cancel()
         if job.task and not job.task.done():
             job.task.cancel()
         return job.public_dict()
@@ -1577,6 +1637,33 @@ class AutoImportManager:
             except asyncio.CancelledError:
                 pass
         return job.public_dict()
+
+    @staticmethod
+    def _accounts_with_reservations(
+        accounts: list[dict[str, Any]],
+        reserved_proxies: dict[int, tuple[str, str]],
+    ) -> list[dict[str, Any]]:
+        """Combine saved accounts with in-flight proxy reservations without double-counting saved rows."""
+        if not reserved_proxies:
+            return accounts
+        combined = list(accounts)
+        for r_idx, (srv, target_key) in reserved_proxies.items():
+            if not srv:
+                continue
+            already_persisted = False
+            for acc in accounts:
+                ap = acc.get("proxy")
+                if not isinstance(ap, dict) or ap.get("server") != srv:
+                    continue
+                if target_key and (
+                    str(acc.get("id") or "") == target_key
+                    or str(acc.get("label") or "").strip().lower() == target_key
+                ):
+                    already_persisted = True
+                    break
+            if not already_persisted:
+                combined.append({"id": f"__inflight_{r_idx}", "proxy": {"server": srv}})
+        return combined
 
     @staticmethod
     def _resolve_proxy(
@@ -1633,6 +1720,265 @@ class AutoImportManager:
             return dict(picked["config"]), True, f"pool:{picked['name']}", None
         return None, False, "default", None
 
+    async def _run_row(
+        self,
+        *,
+        job: _JobRuntime,
+        idx: int,
+        cred: ParsedCredential,
+        store: Any,
+        proxy_pool: Any,
+        guided_manager: GuidedLoginManager,
+        http_test_fn: Callable[[str], Awaitable[dict[str, Any]]],
+        browser_test_fn: Callable[[str], Awaitable[dict[str, Any]]],
+        configured_chromium: str,
+        start_url: str,
+        site_host: str,
+        action_cooldown: float,
+        stall_seconds: float,
+    ) -> None:
+        opts = job.options
+        row = job.rows[idx]
+        if job.cancelled:
+            row["status"] = "cancelled"
+            row["message"] = "Cancelled"
+            cred.wipe()
+            return
+
+        job.active_indices.add(idx)
+        job.skipped_indices.discard(idx)
+        secrets_for_redact = [
+            cred.password,
+            cred.totp_secret,
+            cred.otp_url,
+            (cred.proxy or {}).get("password", ""),
+        ]
+
+        sid = ""
+        try:
+            async with job.proxy_lock:
+                if job.cancelled:
+                    row["status"] = "cancelled"
+                    row["message"] = "Cancelled"
+                    return
+                if idx in job.skipped_indices:
+                    row["status"] = "skipped"
+                    row["stage"] = "skipped"
+                    row["message"] = "Skipped"
+                    return
+                accounts_snap = list(store.accounts)
+                existing = (
+                    store.get_account(cred.account_id)
+                    if cred.account_id
+                    else (
+                        find_existing_account_by_label(accounts_snap, cred.email)
+                        if opts["upsert_by_label"]
+                        else None
+                    )
+                )
+                target_aid = str(existing["id"]) if existing else str(cred.account_id or "")
+                if existing:
+                    row["account_id"] = target_aid
+
+                effective_accounts = self._accounts_with_reservations(accounts_snap, job.reserved_proxies)
+                proxy_cfg, save_proxy, proxy_source, proxy_err = self._resolve_proxy(
+                    cred=cred,
+                    existing=existing,
+                    proxy_pool=proxy_pool,
+                    accounts=effective_accounts,
+                    proxy_mode=opts["proxy_mode"],
+                    allow_sharing=opts["allow_proxy_sharing"],
+                )
+                if not proxy_err and save_proxy and proxy_cfg and proxy_cfg.get("server"):
+                    target_key = target_aid or str((existing or {}).get("label") or cred.email).strip().lower()
+                    job.reserved_proxies[idx] = (str(proxy_cfg["server"]), target_key)
+
+            if proxy_cfg and proxy_cfg.get("password"):
+                secrets_for_redact.append(proxy_cfg["password"])
+            row["proxy"] = public_proxy(proxy_cfg)
+            row["proxy_source"] = proxy_source
+            if proxy_err:
+                row["status"] = "failed"
+                row["stage"] = "proxy"
+                row["error"] = proxy_err
+                row["message"] = proxy_err
+                return
+
+            row["status"] = "logging_in"
+            row["stage"] = "starting"
+            row["message"] = "Starting temporary browser..."
+
+            def _on_status(st: str, stage: str, msg: str, _row: dict = row) -> None:
+                if _row["status"] in ("skipped", "cancelled", "succeeded", "warning", "failed"):
+                    return
+                _row["status"] = st
+                _row["stage"] = stage
+                _row["message"] = msg
+
+            shot_dir = os.path.join(store.cfg.data_dir, "auto_import_errors")
+
+            def _on_screenshot(stage: str, jpg_bytes: bytes, _row: dict = row, _idx: int = idx) -> None:
+                saved = save_error_screenshot(shot_dir, job.job_id, _idx, stage, jpg_bytes)
+                if saved:
+                    fname, _ = saved
+                    _row["screenshot_file"] = fname
+                    _row["screenshot_url"] = f"/admin/auto-import/screenshot/{job.job_id}/{_idx}"
+
+            ctrl = AutofillController(
+                cred=cred,
+                on_status=_on_status,
+                on_screenshot=_on_screenshot,
+                action_cooldown=action_cooldown,
+                stall_seconds=stall_seconds,
+            )
+            job.active_controllers[idx] = ctrl
+
+            session = await guided_manager.start_session(
+                store=store,
+                label=str((existing or {}).get("label") or cred.email),
+                account_id=target_aid,
+                timeout=opts["timeout"],
+                headless=True,
+                configured_chromium=configured_chromium,
+                proxy=proxy_cfg,
+                save_proxy=save_proxy,
+                start_url=start_url,
+                site_host=site_host,
+                on_tick=ctrl.tick,
+                max_accounts_per_proxy=getattr(
+                    proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY
+                ),
+                allow_concurrent=True,
+            )
+            sid = str(session["session_id"])
+            job.active_sessions[idx] = sid
+            row["session_id"] = sid
+            row["login_url"] = session.get("login_url")
+
+            if job.cancelled or idx in job.skipped_indices:
+                await guided_manager.cancel_session(sid)
+
+            final = await guided_manager.wait_session(sid) or {}
+            row["login_url"] = None
+            job.reserved_proxies.pop(idx, None)
+
+            if job.cancelled:
+                row["status"] = "cancelled"
+                row["message"] = "Cancelled"
+                return
+            if idx in job.skipped_indices:
+                row["status"] = "skipped"
+                row["stage"] = "skipped"
+                row["message"] = "Skipped"
+                return
+            if final.get("status") != "succeeded":
+                if not row.get("screenshot_file") and ctrl.last_frame_b64:
+                    raw = await _capture_jpeg(None, ctrl.last_frame_b64)
+                    if raw:
+                        _on_screenshot("login_failed", raw)
+                err = _redact(final.get("error") or final.get("message") or "Login did not complete", secrets_for_redact)
+                row["status"] = "failed"
+                row["stage"] = "login_failed"
+                row["error"] = err
+                row["message"] = err
+                return
+
+            aid = str(final.get("account_id") or "")
+            row["account_id"] = aid
+            row["updated"] = bool(final.get("updated"))
+            row["cookie_count"] = int(final.get("cookie_count") or 0)
+            if aid and opts.get("save_credentials") and cred.email and (cred.password or cred.otp_url or cred.has_email_otp):
+                saved_creds = {
+                    "email": cred.email,
+                    "password": cred.password,
+                    "totp_secret": cred.totp_secret,
+                }
+                if cred.otp_url:
+                    saved_creds["otp_url"] = cred.otp_url
+                elif cred.has_email_otp:
+                    saved_creds["email_otp"] = True
+                store.update_account(aid, credentials=saved_creds)
+            cred.wipe()
+
+            checks_ok = True
+            blocked_reason = ""
+            blocked_msg = ""
+            if opts["run_http_test"] and aid:
+                row["status"] = "testing_http"
+                row["stage"] = "http_test"
+                row["message"] = "Running HTTP session test..."
+                try:
+                    http_res = await http_test_fn(aid)
+                except Exception as exc:  # noqa: BLE001
+                    http_res = {"ok": False, "message": _redact(str(exc), secrets_for_redact)}
+                row["http_test"] = http_res
+                if not http_res.get("ok"):
+                    checks_ok = False
+                    if http_res.get("block_reason"):
+                        blocked_reason = str(http_res["block_reason"])
+                        blocked_msg = str(http_res.get("message") or "Account blocked on muse.ai")
+
+            if opts["run_browser_test"] and aid and not job.cancelled and not blocked_reason:
+                row["status"] = "testing_browser"
+                row["stage"] = "browser_test"
+                row["message"] = "Running browser and quota test..."
+                try:
+                    br_res = await browser_test_fn(aid)
+                except Exception as exc:  # noqa: BLE001
+                    br_res = {"ok": False, "message": _redact(str(exc), secrets_for_redact)}
+                row["browser_test"] = br_res
+                if not br_res.get("ok"):
+                    checks_ok = False
+                    if br_res.get("block_reason"):
+                        blocked_reason = str(br_res["block_reason"])
+                        blocked_msg = str(br_res.get("message") or "Account blocked on muse.ai")
+
+            if job.cancelled:
+                row["status"] = "cancelled"
+                row["message"] = "Cancelled"
+                return
+
+            if blocked_reason:
+                row["block_reason"] = blocked_reason
+                row["status"] = "failed"
+                row["stage"] = "account_blocked"
+                row["error"] = blocked_msg
+                row["message"] = blocked_msg
+                return
+
+            action_word = "Updated" if row["updated"] else "Imported"
+            if checks_ok:
+                row["status"] = "succeeded"
+                row["stage"] = "done"
+                row["message"] = f"{action_word} and verified" if (opts["run_http_test"] or opts["run_browser_test"]) else action_word
+            else:
+                row["status"] = "warning"
+                row["stage"] = "done_warn"
+                row["message"] = f"{action_word} with warnings"
+        except asyncio.CancelledError:
+            if sid:
+                try:
+                    await guided_manager.cancel_session(sid)
+                except Exception:
+                    pass
+            row["status"] = "cancelled"
+            row["login_url"] = None
+            row["message"] = "Cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            err = _redact(str(exc) or type(exc).__name__, secrets_for_redact)
+            log.warning("[AUTO_IMPORT] Row %d (%s) failed: %s", idx, cred.email, err)
+            row["status"] = "failed"
+            row["login_url"] = None
+            row["error"] = err
+            row["message"] = err
+        finally:
+            cred.wipe()
+            job.reserved_proxies.pop(idx, None)
+            job.active_controllers.pop(idx, None)
+            job.active_sessions.pop(idx, None)
+            job.active_indices.discard(idx)
+
     async def _run_job(
         self,
         *,
@@ -1648,228 +1994,50 @@ class AutoImportManager:
         action_cooldown: float,
         stall_seconds: float,
     ) -> None:
-        opts = job.options
+        concurrency = max(1, min(MAX_AUTO_IMPORT_CONCURRENCY, int(job.options.get("concurrency") or 1)))
+        total = len(job.creds)
+        next_idx = 0
+
+        async def _worker() -> None:
+            nonlocal next_idx
+            while True:
+                if job.cancelled or next_idx >= total:
+                    return
+                idx = next_idx
+                next_idx += 1
+                await self._run_row(
+                    job=job,
+                    idx=idx,
+                    cred=job.creds[idx],
+                    store=store,
+                    proxy_pool=proxy_pool,
+                    guided_manager=guided_manager,
+                    http_test_fn=http_test_fn,
+                    browser_test_fn=browser_test_fn,
+                    configured_chromium=configured_chromium,
+                    start_url=start_url,
+                    site_host=site_host,
+                    action_cooldown=action_cooldown,
+                    stall_seconds=stall_seconds,
+                )
+
         try:
-            for idx, cred in enumerate(job.creds):
-                row = job.rows[idx]
-                if job.cancelled:
-                    row["status"] = "cancelled"
-                    row["message"] = "Cancelled"
-                    cred.wipe()
-                    continue
-
-                job.current_index = idx
-                job.skip_index = None
-                job.current_session_id = None
-                job.current_controller = None
-                secrets_for_redact = [
-                    cred.password,
-                    cred.totp_secret,
-                    cred.otp_url,
-                    (cred.proxy or {}).get("password", ""),
-                ]
-
-                try:
-                    existing = (
-                        store.get_account(cred.account_id)
-                        if cred.account_id
-                        else (
-                            find_existing_account_by_label(store.accounts, cred.email)
-                            if opts["upsert_by_label"]
-                            else None
-                        )
-                    )
-                    target_aid = str(existing["id"]) if existing else str(cred.account_id or "")
-                    if existing:
-                        row["account_id"] = target_aid
-
-                    proxy_cfg, save_proxy, proxy_source, proxy_err = self._resolve_proxy(
-                        cred=cred,
-                        existing=existing,
-                        proxy_pool=proxy_pool,
-                        accounts=list(store.accounts),
-                        proxy_mode=opts["proxy_mode"],
-                        allow_sharing=opts["allow_proxy_sharing"],
-                    )
-                    if proxy_cfg and proxy_cfg.get("password"):
-                        secrets_for_redact.append(proxy_cfg["password"])
-                    row["proxy"] = public_proxy(proxy_cfg)
-                    row["proxy_source"] = proxy_source
-                    if proxy_err:
-                        row["status"] = "failed"
-                        row["stage"] = "proxy"
-                        row["error"] = proxy_err
-                        row["message"] = proxy_err
-                        continue
-
-                    row["status"] = "logging_in"
-                    row["stage"] = "starting"
-                    row["message"] = "Starting temporary browser..."
-
-                    def _on_status(st: str, stage: str, msg: str, _row: dict = row) -> None:
-                        if _row["status"] in ("skipped", "cancelled", "succeeded", "warning", "failed"):
-                            return
-                        _row["status"] = st
-                        _row["stage"] = stage
-                        _row["message"] = msg
-
-                    shot_dir = os.path.join(store.cfg.data_dir, "auto_import_errors")
-
-                    def _on_screenshot(stage: str, jpg_bytes: bytes, _row: dict = row, _idx: int = idx) -> None:
-                        saved = save_error_screenshot(shot_dir, job.job_id, _idx, stage, jpg_bytes)
-                        if saved:
-                            fname, _ = saved
-                            _row["screenshot_file"] = fname
-                            _row["screenshot_url"] = f"/admin/auto-import/screenshot/{job.job_id}/{_idx}"
-
-                    ctrl = AutofillController(
-                        cred=cred,
-                        on_status=_on_status,
-                        on_screenshot=_on_screenshot,
-                        action_cooldown=action_cooldown,
-                        stall_seconds=stall_seconds,
-                    )
-                    job.current_controller = ctrl
-
-                    session = await guided_manager.start_session(
-                        store=store,
-                        label=str((existing or {}).get("label") or cred.email),
-                        account_id=target_aid,
-                        timeout=opts["timeout"],
-                        headless=True,
-                        configured_chromium=configured_chromium,
-                        proxy=proxy_cfg,
-                        save_proxy=save_proxy,
-                        start_url=start_url,
-                        site_host=site_host,
-                        on_tick=ctrl.tick,
-                        max_accounts_per_proxy=getattr(
-                            proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY
-                        ),
-                    )
-                    sid = str(session["session_id"])
-                    job.current_session_id = sid
-                    row["session_id"] = sid
-                    row["login_url"] = session.get("login_url")
-
-                    final = await guided_manager.wait_session(sid) or {}
-                    row["login_url"] = None
-
-                    if job.cancelled:
+            worker_count = min(concurrency, total)
+            job.worker_tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+            await asyncio.gather(*job.worker_tasks)
+            if job.cancelled:
+                for row in job.rows:
+                    if row["status"] == "pending":
                         row["status"] = "cancelled"
                         row["message"] = "Cancelled"
-                        continue
-                    if job.skip_index == idx:
-                        row["status"] = "skipped"
-                        row["stage"] = "skipped"
-                        row["message"] = "Skipped"
-                        continue
-                    if final.get("status") != "succeeded":
-                        if not row.get("screenshot_file") and ctrl.last_frame_b64:
-                            raw = await _capture_jpeg(None, ctrl.last_frame_b64)
-                            if raw:
-                                _on_screenshot("login_failed", raw)
-                        err = _redact(final.get("error") or final.get("message") or "Login did not complete", secrets_for_redact)
-                        row["status"] = "failed"
-                        row["stage"] = "login_failed"
-                        row["error"] = err
-                        row["message"] = err
-                        continue
-
-                    aid = str(final.get("account_id") or "")
-                    row["account_id"] = aid
-                    row["updated"] = bool(final.get("updated"))
-                    row["cookie_count"] = int(final.get("cookie_count") or 0)
-                    if aid and opts.get("save_credentials") and cred.email and (cred.password or cred.otp_url or cred.has_email_otp):
-                        saved_creds = {
-                            "email": cred.email,
-                            "password": cred.password,
-                            "totp_secret": cred.totp_secret,
-                        }
-                        if cred.otp_url:
-                            saved_creds["otp_url"] = cred.otp_url
-                        elif cred.has_email_otp:
-                            saved_creds["email_otp"] = True
-                        store.update_account(aid, credentials=saved_creds)
-                    cred.wipe()
-
-                    checks_ok = True
-                    blocked_reason = ""
-                    blocked_msg = ""
-                    if opts["run_http_test"] and aid:
-                        row["status"] = "testing_http"
-                        row["stage"] = "http_test"
-                        row["message"] = "Running HTTP session test..."
-                        try:
-                            http_res = await http_test_fn(aid)
-                        except Exception as exc:  # noqa: BLE001
-                            http_res = {"ok": False, "message": _redact(str(exc), secrets_for_redact)}
-                        row["http_test"] = http_res
-                        if not http_res.get("ok"):
-                            checks_ok = False
-                            if http_res.get("block_reason"):
-                                blocked_reason = str(http_res["block_reason"])
-                                blocked_msg = str(http_res.get("message") or "Account blocked on muse.ai")
-
-                    if opts["run_browser_test"] and aid and not job.cancelled and not blocked_reason:
-                        row["status"] = "testing_browser"
-                        row["stage"] = "browser_test"
-                        row["message"] = "Running browser and quota test..."
-                        try:
-                            br_res = await browser_test_fn(aid)
-                        except Exception as exc:  # noqa: BLE001
-                            br_res = {"ok": False, "message": _redact(str(exc), secrets_for_redact)}
-                        row["browser_test"] = br_res
-                        if not br_res.get("ok"):
-                            checks_ok = False
-                            if br_res.get("block_reason"):
-                                blocked_reason = str(br_res["block_reason"])
-                                blocked_msg = str(br_res.get("message") or "Account blocked on muse.ai")
-
-                    if job.cancelled:
-                        row["status"] = "cancelled"
-                        row["message"] = "Cancelled"
-                        continue
-
-                    if blocked_reason:
-                        row["block_reason"] = blocked_reason
-                        row["status"] = "failed"
-                        row["stage"] = "account_blocked"
-                        row["error"] = blocked_msg
-                        row["message"] = blocked_msg
-                        continue
-
-                    action_word = "Updated" if row["updated"] else "Imported"
-                    if checks_ok:
-                        row["status"] = "succeeded"
-                        row["stage"] = "done"
-                        row["message"] = f"{action_word} and verified" if (opts["run_http_test"] or opts["run_browser_test"]) else action_word
-                    else:
-                        row["status"] = "warning"
-                        row["stage"] = "done_warn"
-                        row["message"] = f"{action_word} with warnings"
-                except asyncio.CancelledError:
-                    row["status"] = "cancelled"
-                    row["login_url"] = None
-                    row["message"] = "Cancelled"
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    err = _redact(str(exc) or type(exc).__name__, secrets_for_redact)
-                    log.warning("[AUTO_IMPORT] Row %d (%s) failed: %s", idx, cred.email, err)
-                    row["status"] = "failed"
-                    row["login_url"] = None
-                    row["error"] = err
-                    row["message"] = err
-                finally:
-                    cred.wipe()
-                    job.current_controller = None
-                    job.current_session_id = None
-                    job.current_index = None
-
-            if not job.cancelled:
+            else:
                 job.status = "finished"
                 job.finished_at = int(time.time())
         except asyncio.CancelledError:
+            for wt in list(job.worker_tasks):
+                if not wt.done():
+                    wt.cancel()
+            await asyncio.gather(*job.worker_tasks, return_exceptions=True)
             job.status = "cancelled"
             job.finished_at = int(time.time())
             raise
@@ -1879,9 +2047,11 @@ class AutoImportManager:
             job.finished_at = int(time.time())
         finally:
             job.wipe_all_secrets()
-            job.current_controller = None
-            job.current_session_id = None
-            job.current_index = None
+            job.reserved_proxies.clear()
+            job.active_controllers.clear()
+            job.active_sessions.clear()
+            job.active_indices.clear()
+            job.worker_tasks.clear()
 
 
 auto_import_manager = AutoImportManager()

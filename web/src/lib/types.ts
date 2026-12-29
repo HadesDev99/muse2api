@@ -120,6 +120,7 @@ export interface RuntimeSettings {
   keepalive_disabled_accounts: boolean
   keepalive_interval_min?: number
   auto_relogin_batch_size?: number
+  auto_relogin_concurrency?: number
   auto_relogin_cooldown_hours?: number
   save_media?: boolean
   media_retention_days: number
@@ -179,6 +180,7 @@ export interface AdminStatusResponse {
   max_concurrency?: number
   base_url?: string
   tunnel?: TunnelStatus
+  auto_import?: AutoImportSummary | null
   config?: StatusConfig
 }
 
@@ -194,6 +196,9 @@ export interface ProxyPoolStatus {
   muse_reachable?: boolean | null
   muse_geo_ok?: boolean | null
   latency_ms?: number | null
+  quality_score?: number | null
+  quality_grade?: "A" | "B" | "C" | "D" | "F" | string | null
+  recent_fails?: number | null
   error?: string | null
   checked_at?: number | null
   auto_disabled?: boolean | null
@@ -230,6 +235,8 @@ export interface VpnAccountEntry {
   enabled_proxy_count: number
   healthy_proxy_count: number
   has_profile?: boolean
+  proxy?: AccountProxyInfo | null
+  proxy_issue?: "pool_deleted" | "pool_disabled" | "pool_unreachable" | "proxy_failed" | null
   subscription_expires_at?: number | null
   subscription_renew?: boolean | null
   subscription_delinquent?: number
@@ -254,11 +261,14 @@ export interface VpnConnectStatus {
   message?: string
   error?: string
   login_url?: string
+  proxy?: AccountProxyInfo | null
   vpn_account_id?: string
   vpn_account?: VpnAccountEntry
   added_count?: number
   ok_count?: number
   auto_disabled_count?: number
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
   needs_reauth?: boolean
   errors?: string[]
   proxies?: ProxyPoolEntry[]
@@ -287,6 +297,8 @@ export interface ProxyPoolResponse {
   tested_count?: number
   auto_disabled_count?: number
   auto_disabled?: string[]
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
   migrated_accounts?: Array<{
     account_id: string
     label: string
@@ -394,17 +406,35 @@ export interface AutoImportRow {
   browser_test?: { ok: boolean; quota_found?: boolean; weekly_used_pct?: number } | null
 }
 
+export interface AutoImportCounts {
+  total?: number
+  pending?: number
+  running?: number
+  needs_human?: number
+  succeeded?: number
+  warning?: number
+  failed?: number
+  skipped?: number
+  cancelled?: number
+}
+
+export interface AutoImportSummary {
+  job_id: string
+  status: string
+  created_at?: number | null
+  finished_at?: number | null
+  concurrency?: number
+  active_indices?: number[]
+  counts?: AutoImportCounts
+}
+
 export interface AutoImportJob {
   job_id: string
   status: string
-  counts?: {
-    total?: number
-    succeeded?: number
-    warning?: number
-    needs_human?: number
-    failed?: number
-    skipped?: number
+  options?: {
+    concurrency?: number
   }
+  counts?: AutoImportCounts
   rows?: AutoImportRow[]
 }
 

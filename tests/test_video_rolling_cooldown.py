@@ -992,4 +992,86 @@ with tempfile.TemporaryDirectory() as home:
     assert not app.store.is_video_cooling(app.store.get_account(pool10[9]["id"])), "cool_9 must wake on early reset"
     print("PASS: weekly-cycle tracking, offline rollover, early server-reset detection, fair hourly probes, and exact reset cooldowns")
 
+    # 17. Broken 0-second account demotion: non-cooldown video failures push the failing account
+    # behind healthy accounts (even those with >0s usage), stay usable as fallback (no 503 lockout),
+    # reset immediately on success, and auto-decay after VIDEO_FAIL_DECAY_SEC.
+    for acc_x in list(app.store.accounts):
+        if acc_x["id"] not in (a1["id"], a2["id"]):
+            app.store.delete_account(acc_x["id"])
+    for acc_x in (a1, a2):
+        app.store.clear_video_cooldown(acc_x["id"])
+        ref = app.store.get_account(acc_x["id"])
+        ref["enabled"] = True
+        ref["ok"] = True
+        ref["video_timestamps"] = []
+        ref["video_events"] = []
+        ref["video_cycle_start"] = 0
+        ref["video_cycle_anchored"] = False
+        ref["video_cycle_floor_ts"] = 0
+        ref["video_quota_streak"] = 0
+        ref["video_fail_streak"] = 0
+        ref["video_fail_at"] = 0
+        ref["last_used"] = 0.0
+    now = int(time.time())
+    a1_ref = app.store.get_account(a1["id"])
+    a2_ref = app.store.get_account(a2["id"])
+    # a1 has 0s completed, a2 already completed 60s -> a1 is picked first initially.
+    a2_ref["video_timestamps"] = [now - 600]
+    a2_ref["video_events"] = [[now - 600, 60]]
+    app.store._index_account(a1_ref, now=now)
+    app.store._index_account(a2_ref, now=now)
+    assert app.store.pick_account(kind="video", record_use=False)["id"] == a1["id"]
+    # a1 fails with a non-policy text-only error -> demoted behind healthy a2 despite a1 having 0s.
+    app._record_generation_failure(a1_ref, app.MuseModelRefusalError("Muse returned text only: sorry"), kind="video")
+    assert app.store.pick_account(kind="video", record_use=False)["id"] == a2["id"], "failing 0s account must yield to healthy account"
+    # Policy refusal on a2 must NOT penalize a2.
+    app._record_generation_failure(a2_ref, app.MuseModelRefusalError("Prompt rejected by Muse content policy"), kind="video")
+    assert int(a2_ref.get("video_fail_streak") or 0) == 0
+    assert app.store.pick_account(kind="video", record_use=False)["id"] == a2["id"]
+    # a1 is still selectable when a2 is busy (no lockout / 503).
+    assert app.store.pick_account(kind="video", exclude_ids={a2["id"]}, record_use=False)["id"] == a1["id"]
+    # After VIDEO_FAIL_DECAY_SEC elapses, _advance_time restores a1 to the healthy tier automatically.
+    with patch("muse2api.store.time.time", return_value=float(now + app.store.VIDEO_FAIL_DECAY_SEC + 5)):
+        assert app.store.pick_account(kind="video", record_use=False)["id"] == a1["id"]
+    # Immediate recovery on video success also clears fail_streak.
+    app.store.record_video_failure(a1["id"])
+    assert app.store.pick_account(kind="video", record_use=False)["id"] == a2["id"]
+    app.store.record_video_success(a1["id"], duration_sec=10)
+    assert int(a1_ref.get("video_fail_streak") or 0) == 0
+    assert app.store.pick_account(kind="video", record_use=False)["id"] == a1["id"]
+    print("PASS: broken 0-second account demotion, policy exemption, decay, and recovery")
+
+    # 18. Underscore budget_exhausted codes, formatting-load display error, and proxy-change region unlock.
+    assert app.MuseEngine._media_quota_exhausted("video_daily_budget_exhausted")
+    assert app.MuseEngine._summarize_model_error("video_daily_budget_exhausted", kind="quota") == "24h video limit reached"
+    assert app.MuseEngine._summarize_model_error("video_daily_budget_exhausted (past 7 days)", kind="quota") == "7-day video limit reached"
+    assert app.MuseEngine._media_quota_exhausted("video_weekly_budget_exhausted")
+    assert app.MuseEngine._summarize_model_error("video_weekly_budget_exhausted", kind="quota") == "7-day video limit reached"
+    assert not app.MuseEngine._media_status_pending("Generating video... Message formatting couldn't load")
+    assert app.MuseEngine._DISPLAY_ERROR_RE.search("Message formatting couldn't load")
+
+    # Changing proxy clears region cooldown via both update_account and bulk_update_accounts,
+    # while leaving 24h/7d quota cooldowns untouched and ignoring no-op identical proxy updates.
+    app.store.update_account(a1["id"], proxy={"server": "http://bad-region:8080"})
+    app.store.mark_video_cooldown(a1["id"], "Region or IP not supported by Muse", mode="region")
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"]))
+    # Same proxy must NOT clear region cooldown.
+    app.store.update_account(a1["id"], proxy={"server": "http://bad-region:8080"})
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"]))
+    # Different proxy immediately clears region cooldown and restores video readiness.
+    app.store.update_account(a1["id"], proxy={"server": "http://us-clean:8080"})
+    assert not app.store.is_video_cooling(app.store.get_account(a1["id"]))
+    assert a1["id"] in app.store._video_ready_ids
+    # bulk_update_accounts also clears region cooldown on proxy change.
+    app.store.mark_video_cooldown(a1["id"], "Region or IP not supported by Muse", mode="region")
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"]))
+    app.store.bulk_update_accounts([(a1["id"], {"proxy": {"server": "http://jp-clean:8080"}})])
+    assert not app.store.is_video_cooling(app.store.get_account(a1["id"]))
+    # Quota cooldown MUST survive proxy change.
+    app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
+    app.store.update_account(a1["id"], proxy={"server": "http://uk-clean:8080"})
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"])), "proxy change must not clear quota cooldown"
+    app.store.clear_video_cooldown(a1["id"])
+    print("PASS: budget_exhausted detection, formatting-load guard, and auto region unlock on proxy change")
+
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

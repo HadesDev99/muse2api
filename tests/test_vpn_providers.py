@@ -1447,6 +1447,553 @@ class VpnProfileAutoRefreshTests(unittest.TestCase):
         self.assertFalse(sync_res["needs_reauth"])
         self.assertIn("connection reset", sync_res["error"])
 
+    def test_vpn_connect_optional_proxy_modes_persistence_and_http_reuse(self):
+        from unittest.mock import MagicMock
+        from muse2api import guided_login
+        from muse2api.vpn_providers import fetch_surfshark_clusters
+
+        orig_pool = app.proxy_pool
+        orig_vpn = app.vpn_accounts
+        app.proxy_pool = self.pool
+        app.vpn_accounts = self.mgr
+        client = QueryClient(app.app, {"Authorization": "Bearer vpn-test-key"})
+
+        try:
+            # Pool proxies: one enabled DE proxy (not Muse geo, still valid for VPN login), one disabled, one unreachable.
+            px_de = app.proxy_pool.add_http_or_socks("http://198.51.100.61:8080", name="de-vpn-login")
+            px_de["status"] = {"ok": False, "reachable": True, "quality_ok": False, "country": "DE"}
+            px_off = app.proxy_pool.add_http_or_socks("http://198.51.100.62:8080", name="off-px")
+            px_off["enabled"] = False
+            px_dead = app.proxy_pool.add_http_or_socks("http://198.51.100.63:8080", name="dead-px")
+            px_dead["status"] = {"ok": False, "reachable": False}
+
+            captured_calls: list[dict] = []
+
+            async def _fake_start_vpn(**kwargs):
+                captured_calls.append(kwargs)
+                return {
+                    "session_id": f"sess-{len(captured_calls)}",
+                    "mode": "vpn",
+                    "provider": kwargs["provider"],
+                    "status": "starting",
+                    "proxy": app.public_proxy(kwargs.get("proxy")),
+                }
+
+            async def _run():
+                with (
+                    patch("muse2api.app._vpn_login_available", return_value=True),
+                    patch("muse2api.app.preflight_proxy", return_value=(True, "")),
+                    patch.object(app.guided_login_manager, "start_vpn_session", side_effect=_fake_start_vpn),
+                ):
+                    # 1. Default direct connect passes proxy=None.
+                    r1 = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "surfshark", "auto_count": 0},
+                    )
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertIsNone(captured_calls[-1]["proxy"])
+
+                    # 2. Custom SOCKS5 proxy URL splits creds, saves on connect, and redacts password in public API.
+                    r2 = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={
+                            "provider": "proton",
+                            "label": "PT Proxied",
+                            "auto_count": 0,
+                            "proxy_mode": "proxy",
+                            "proxy": {"server": "socks5://alice:s3cr3t@198.51.100.90:1080"},
+                            "save_proxy": True,
+                        },
+                    )
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(
+                        captured_calls[-1]["proxy"],
+                        {"server": "socks5://198.51.100.90:1080", "username": "alice", "password": "s3cr3t"},
+                    )
+                    self.assertEqual(r2.json()["proxy"], {"server": "socks5://198.51.100.90:1080", "username": "alice", "has_password": True})
+                    self.assertNotIn("s3cr3t", str(r2.json()))
+
+                    # Simulate successful login callback persisting account + proxy.
+                    cb_res = await captured_calls[-1]["on_connected"](
+                        bridge=None,
+                        cookies={"AUTH-u9": "tok9"},
+                        info={"username": "prox@proton.me", "planTitle": "VPN Plus", "maxConnect": 10, "maxTier": 2, "certsCount": 1},
+                        meta={"x_pm_uid": "u9", "x_pm_appversion": "web-vpn-settings@5.1", "api_origin": "https://account.protonvpn.com"},
+                        session={},
+                    )
+                    self.assertTrue(cb_res["ok"])
+                    saved_vid = cb_res["vpn_account"]["id"]
+                    self.assertEqual(
+                        cb_res["vpn_account"]["proxy"],
+                        {"server": "socks5://198.51.100.90:1080", "username": "alice", "has_password": True},
+                    )
+                    self.assertNotIn("s3cr3t", str(cb_res["vpn_account"]))
+                    self.assertEqual(app.vpn_accounts.get_account(saved_vid)["proxy"]["password"], "s3cr3t")
+
+                    # 3. Re-auth on saved account defaults to saved proxy when proxy_mode omitted.
+                    r3 = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "proton", "account_id": saved_vid, "auto_count": 0},
+                    )
+                    self.assertEqual(r3.status_code, 200)
+                    self.assertEqual(captured_calls[-1]["proxy"]["server"], "socks5://198.51.100.90:1080")
+
+                    # 4. Pool proxy works even if non-Muse country (DE), while disabled/unreachable pool proxies are rejected.
+                    r_pool_ok = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={
+                            "provider": "surfshark",
+                            "auto_count": 0,
+                            "proxy_mode": "proxy",
+                            "proxy_pool_id": px_de["id"],
+                            "save_proxy": False,
+                        },
+                    )
+                    self.assertEqual(r_pool_ok.status_code, 200)
+                    self.assertEqual(captured_calls[-1]["proxy"]["server"], px_de["server"])
+
+                    r_pool_off = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "surfshark", "proxy_mode": "proxy", "proxy_pool_id": px_off["id"]},
+                    )
+                    self.assertEqual(r_pool_off.status_code, 400)
+
+                    r_pool_dead = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "surfshark", "proxy_mode": "proxy", "proxy_pool_id": px_dead["id"]},
+                    )
+                    self.assertEqual(r_pool_dead.status_code, 400)
+
+                    # 5. Switching an existing proxied VPN account back to default clears saved proxy after login.
+                    r_clear = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "proton", "account_id": saved_vid, "proxy_mode": "default", "save_proxy": True},
+                    )
+                    self.assertEqual(r_clear.status_code, 200)
+                    self.assertIsNone(captured_calls[-1]["proxy"])
+                    cb_clear = await captured_calls[-1]["on_connected"](
+                        bridge=None,
+                        cookies={"AUTH-u9": "tok9"},
+                        info={"username": "prox@proton.me", "planTitle": "VPN Plus", "maxConnect": 10, "maxTier": 2, "certsCount": 1},
+                        meta={"x_pm_uid": "u9", "x_pm_appversion": "web-vpn-settings@5.1", "api_origin": "https://account.protonvpn.com"},
+                        session={},
+                    )
+                    self.assertIsNone(cb_clear["vpn_account"]["proxy"])
+                    self.assertIsNone(app.vpn_accounts.get_account(saved_vid)["proxy"])
+
+                    # Requesting proxy_mode="account" when no proxy is saved returns 400.
+                    r_no_saved = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={"provider": "proton", "account_id": saved_vid, "proxy_mode": "account"},
+                    )
+                    self.assertEqual(r_no_saved.status_code, 400)
+
+                    # 5b. PATCH allows setting, updating (preserving password), switching to pool proxy, and removing proxy directly.
+                    import json as _json
+
+                    def _patch_vpn(path, payload):
+                        return client.request(
+                            "PATCH",
+                            path,
+                            body=_json.dumps(payload).encode("utf-8"),
+                            headers={"content-type": "application/json"},
+                        )
+
+                    # Set custom proxy via PATCH.
+                    rp1 = await _patch_vpn(
+                        f"/admin/vpn-accounts/{saved_vid}",
+                        {"proxy": {"server": "socks5://bob:pw123@198.51.100.95:1080"}},
+                    )
+                    self.assertEqual(rp1.status_code, 200)
+                    self.assertEqual(
+                        rp1.json()["vpn_account"]["proxy"],
+                        {"server": "socks5://198.51.100.95:1080", "username": "bob", "has_password": True},
+                    )
+                    self.assertNotIn("pw123", str(rp1.json()))
+
+                    # Re-saving same server & username without password preserves saved password.
+                    rp2 = await _patch_vpn(
+                        f"/admin/vpn-accounts/{saved_vid}",
+                        {"proxy": {"server": "socks5://198.51.100.95:1080", "username": "bob"}},
+                    )
+                    self.assertEqual(rp2.status_code, 200)
+                    self.assertEqual(app.vpn_accounts.get_account(saved_vid)["proxy"]["password"], "pw123")
+
+                    # Switch to pool proxy via PATCH (and stale last_error is cleared).
+                    app.vpn_accounts.update_account(saved_vid, last_error="Old proxy failed")
+                    rp3 = await _patch_vpn(
+                        f"/admin/vpn-accounts/{saved_vid}",
+                        {"proxy_pool_id": px_de["id"]},
+                    )
+                    self.assertEqual(rp3.status_code, 200)
+                    self.assertEqual(rp3.json()["vpn_account"]["proxy"]["server"], px_de["server"])
+                    self.assertEqual(rp3.json()["vpn_account"]["last_error"], "")
+
+                    # Remove proxy via clear_proxy=True.
+                    rp4 = await _patch_vpn(
+                        f"/admin/vpn-accounts/{saved_vid}",
+                        {"clear_proxy": True},
+                    )
+                    self.assertEqual(rp4.status_code, 200)
+                    self.assertIsNone(rp4.json()["vpn_account"]["proxy"])
+                    self.assertIsNone(app.vpn_accounts.get_account(saved_vid)["proxy"])
+
+                    # Set proxy then remove via proxy=None.
+                    await _patch_vpn(f"/admin/vpn-accounts/{saved_vid}", {"proxy_pool_id": px_de["id"]})
+                    rp5 = await _patch_vpn(f"/admin/vpn-accounts/{saved_vid}", {"proxy": None})
+                    self.assertEqual(rp5.status_code, 200)
+                    self.assertIsNone(rp5.json()["vpn_account"]["proxy"])
+
+            asyncio.run(_run())
+
+            # 6. Saved proxy is routed through cffi_requests on sync_account and fetch_surfshark_clusters.
+            ss_px = self.mgr.upsert_account(
+                provider="surfshark",
+                label="SS Prox",
+                cookies={"ss": "ok"},
+                proxy={"server": "http://198.51.100.70:8080", "username": "u", "password": "p"},
+                set_proxy=True,
+            )
+            seen_proxies: list[dict | None] = []
+
+            def _fake_cffi_get(url, **kwargs):
+                seen_proxies.append(kwargs.get("proxies"))
+                resp = MagicMock(status_code=200)
+                if "clusters" in url:
+                    resp.json.return_value = [
+                        {"countryCode": "US", "connectionName": "us-nyc.prod.surfshark.com", "pubKey": _make_key(1)}
+                    ]
+                elif "public-keys" in url:
+                    resp.json.return_value = [{"id": "k1"}]
+                else:
+                    resp.json.return_value = {}
+                return resp
+
+            with patch("muse2api.vpn_providers.cffi_requests.get", side_effect=_fake_cffi_get):
+                sync_r = self.mgr.sync_account(ss_px["id"])
+                clusters = fetch_surfshark_clusters(proxy=ss_px["proxy"])
+            self.assertTrue(sync_r["ok"])
+            self.assertEqual(len(clusters), 1)
+            self.assertTrue(seen_proxies)
+            for px in seen_proxies:
+                self.assertEqual(px, {"http": "http://u:p@198.51.100.70:8080", "https": "http://u:p@198.51.100.70:8080"})
+
+            # 7. Interactive VPN login and silent VPN profile refresh both pass --proxy-server via HTTPProxyRelay and close it.
+            relay_closed = {"count": 0}
+
+            class FakeRelay:
+                def __init__(self, proxy):
+                    self.proxy = proxy
+                    self.url = "http://127.0.0.1:49152"
+
+                def close(self):
+                    relay_closed["count"] += 1
+
+            class FakeProc:
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            captured_extra_args: list[list[str] | None] = []
+
+            def _fake_launch_fail(chrome_path, port, profile_dir, url, *, headless, extra_args=None):
+                captured_extra_args.append(extra_args)
+                return FakeProc(), None, ""
+
+            pdir = self._make_saved_profile("vpn_prox_ref")
+            with (
+                patch.object(guided_login, "is_running_in_docker", return_value=False),
+                patch.object(guided_login, "detect_chromium", return_value="/usr/bin/chromium"),
+                patch.object(guided_login, "preflight_proxy", return_value=(True, "")),
+                patch.object(guided_login, "HTTPProxyRelay", FakeRelay),
+                patch.object(guided_login, "_launch_interactive_chromium", side_effect=_fake_launch_fail),
+            ):
+                guided_login.refresh_vpn_profile_session(
+                    provider="surfshark",
+                    vid="vpn_prox_ref",
+                    profile_dir=pdir,
+                    proxy={"server": "socks5://198.51.100.90:1080", "username": "", "password": ""},
+                )
+            self.assertIn("--proxy-server=http://127.0.0.1:49152", captured_extra_args[-1] or [])
+            self.assertIn("--proxy-bypass-list=<-loopback>", captured_extra_args[-1] or [])
+            self.assertEqual(relay_closed["count"], 1)
+
+            mgr = guided_login.GuidedLoginManager()
+            sid = "s_vpn_px"
+            mgr._sessions[sid] = {
+                "session_id": sid,
+                "mode": "vpn",
+                "provider": "proton",
+                "status": "starting",
+                "vpn_account_id": None,
+                "auto_count": 0,
+                "cancelled": False,
+                "url": "https://account.protonvpn.com/downloads",
+            }
+            mgr._viewers[sid] = set()
+            with (
+                patch.object(guided_login, "HTTPProxyRelay", FakeRelay),
+                patch.object(guided_login, "_launch_interactive_chromium", side_effect=_fake_launch_fail),
+            ):
+                asyncio.run(
+                    mgr._run_vpn_session(
+                        session_id=sid,
+                        chrome_path="/usr/bin/chromium",
+                        provider="proton",
+                        start_url="https://account.protonvpn.com/downloads",
+                        timeout=60,
+                        headless=True,
+                        vpn_profiles_dir=self.cfg.vpn_profiles_dir,
+                        proxy={"server": "http://198.51.100.91:8080", "username": "", "password": ""},
+                    )
+                )
+            self.assertIn("--proxy-server=http://127.0.0.1:49152", captured_extra_args[-1] or [])
+            self.assertIn("--proxy-bypass-list=<-loopback>", captured_extra_args[-1] or [])
+            self.assertEqual(relay_closed["count"], 2)
+        finally:
+            app.proxy_pool = orig_pool
+            app.vpn_accounts = orig_vpn
+
+    def test_vpn_proxy_failure_preflight_classification_refresh_and_pool_issues(self):
+        import socket
+        import threading
+        from unittest.mock import MagicMock
+        from muse2api import guided_login
+        from muse2api.proxy import preflight_proxy
+
+        def _serve_once(handler):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            port = srv.getsockname()[1]
+
+            def _worker():
+                try:
+                    srv.settimeout(3.0)
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(3.0)
+                        handler(conn)
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            return port, t
+
+        # 1a. HTTP proxy CONNECT 200 succeeds.
+        p_ok, t_ok = _serve_once(lambda c: (c.recv(1024), c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")))
+        ok, err = preflight_proxy({"server": f"http://127.0.0.1:{p_ok}"}, "my.surfshark.com", 443, timeout=3.0)
+        t_ok.join(timeout=2)
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+
+        # 1b. HTTP proxy CONNECT 407 reports auth failure cleanly without leaking creds.
+        p_407, t_407 = _serve_once(lambda c: (c.recv(1024), c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")))
+        ok, err = preflight_proxy(
+            {"server": f"http://127.0.0.1:{p_407}", "username": "alice", "password": "secret-pw"},
+            "my.surfshark.com",
+            443,
+            timeout=3.0,
+        )
+        t_407.join(timeout=2)
+        self.assertFalse(ok)
+        self.assertIn("407", err)
+        self.assertNotIn("secret-pw", err)
+
+        # 1c. SOCKS5 proxy bad credentials fails cleanly.
+        def _socks_bad_auth(conn):
+            conn.recv(3)
+            conn.sendall(b"\x05\x02")
+            conn.recv(64)
+            conn.sendall(b"\x01\x01")
+
+        p_s5, t_s5 = _serve_once(_socks_bad_auth)
+        ok, err = preflight_proxy(
+            {"server": f"socks5://127.0.0.1:{p_s5}", "username": "u", "password": "bad"},
+            "account.protonvpn.com",
+            443,
+            timeout=3.0,
+        )
+        t_s5.join(timeout=2)
+        self.assertFalse(ok)
+        self.assertIn("SOCKS5", err)
+        self.assertNotIn("bad", err)
+
+        # 1d. Unreachable closed port fails cleanly.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
+            tmp_s.bind(("127.0.0.1", 0))
+            closed_port = tmp_s.getsockname()[1]
+        ok, err = preflight_proxy({"server": f"http://127.0.0.1:{closed_port}"}, "my.surfshark.com", 443, timeout=1.5)
+        self.assertFalse(ok)
+        self.assertIn("unreachable", err.lower())
+
+        # 2. Connect route rejects failing proxy before launching browser.
+        orig_pool = app.proxy_pool
+        orig_vpn = app.vpn_accounts
+        app.proxy_pool = self.pool
+        app.vpn_accounts = self.mgr
+        client = QueryClient(app.app, {"Authorization": "Bearer vpn-test-key"})
+        try:
+            async def _check_connect_block():
+                with (
+                    patch("muse2api.app._vpn_login_available", return_value=True),
+                    patch("muse2api.app.preflight_proxy", return_value=(False, "VPN proxy authentication failed (HTTP 407)")),
+                    patch.object(app.guided_login_manager, "start_vpn_session") as start_mock,
+                ):
+                    r = await client.post(
+                        "/admin/vpn-accounts/connect",
+                        json_data={
+                            "provider": "surfshark",
+                            "proxy_mode": "proxy",
+                            "proxy": {"server": "http://u:bad@198.51.100.10:8080"},
+                        },
+                    )
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("407", r.json().get("detail", ""))
+                self.assertEqual(start_mock.call_count, 0)
+
+            asyncio.run(_check_connect_block())
+        finally:
+            app.proxy_pool = orig_pool
+            app.vpn_accounts = orig_vpn
+
+        # 3. Layer 1 HTTP proxy failure marks proxy_error=True, never needs_reauth, and redacts creds.
+        acc = self.mgr.upsert_account(
+            provider="surfshark",
+            label="SS DeadPx",
+            cookies={"ss": "ok"},
+            proxy={"server": "http://198.51.100.88:8080", "username": "u", "password": "top-secret"},
+            set_proxy=True,
+        )
+        self._make_saved_profile(acc["id"])
+        with (
+            patch(
+                "muse2api.vpn_providers.cffi_requests.get",
+                side_effect=OSError("Failed to connect to http://u:top-secret@198.51.100.88:8080"),
+            ),
+            patch.object(self.mgr, "_silent_browser_refresh") as ref_mock,
+        ):
+            r_sync = self.mgr.sync_account(acc["id"])
+        self.assertFalse(r_sync["ok"])
+        self.assertFalse(r_sync["needs_reauth"])
+        self.assertTrue(r_sync.get("proxy_error"))
+        self.assertEqual(ref_mock.call_count, 0)
+        self.assertNotIn("top-secret", r_sync["error"])
+        acc_after = self.mgr.get_account(acc["id"])
+        self.assertEqual(acc_after["status"], "connected")
+        self.assertEqual(self.mgr.public_account(acc_after, [])["proxy_issue"], "proxy_failed")
+
+        # One-off reconnect via a different proxy (save_proxy=False) keeps proxy_error on the unchanged broken saved proxy.
+        one_off = self.mgr.upsert_account(
+            provider="surfshark",
+            account_id=acc["id"],
+            cookies={"ss": "ok_tmp"},
+            proxy={"server": "http://198.51.100.77:8080", "username": "", "password": ""},
+            set_proxy=False,
+            status="connected",
+            last_error="",
+        )
+        self.assertEqual(self.mgr.public_account(one_off, [])["proxy_issue"], "proxy_failed")
+
+        # Re-auth succeeding via the saved proxy itself clears stale proxy_error flag.
+        reauthed = self.mgr.upsert_account(
+            provider="surfshark",
+            account_id=acc["id"],
+            cookies={"ss": "ok2"},
+            proxy=acc["proxy"],
+            set_proxy=False,
+            status="connected",
+            last_error="",
+        )
+        self.assertIsNone(self.mgr.public_account(reauthed, [])["proxy_issue"])
+
+        # Non-JSON HTTP 200 on fetch_surfshark_clusters must NOT be misclassified as proxy_error.
+        from muse2api.vpn_providers import fetch_surfshark_clusters
+
+        bad_json_resp = MagicMock(status_code=200)
+        bad_json_resp.json.side_effect = ValueError("not json")
+        with patch("muse2api.vpn_providers.cffi_requests.get", return_value=bad_json_resp):
+            with self.assertRaises(VpnProviderError) as ctx_json:
+                fetch_surfshark_clusters(proxy=acc["proxy"])
+        self.assertFalse(ctx_json.exception.proxy_error)
+
+        # revoke_remote_keys_best_effort fails fast on first proxy error instead of retrying every key.
+        del_calls = {"n": 0}
+
+        def _fail_del(*_args, **_kwargs):
+            del_calls["n"] += 1
+            raise OSError("proxy dead")
+
+        with patch("muse2api.vpn_providers.cffi_requests.delete", side_effect=_fail_del):
+            revoked = self.mgr.revoke_remote_keys_best_effort(self.mgr.get_account(acc["id"]), ["k1", "k2", "k3", "k4"])
+        self.assertEqual(revoked, 0)
+        self.assertEqual(del_calls["n"], 1)
+
+        # 4. Layer 2 silent browser refresh short-circuits on dead proxy without spawning Chrome or marking needs_reauth.
+        pdir = self.mgr.profile_dir_for(acc["id"])
+        with (
+            patch.object(guided_login, "is_running_in_docker", return_value=False),
+            patch.object(guided_login, "detect_chromium", return_value="/usr/bin/chromium"),
+            patch.object(guided_login, "preflight_proxy", return_value=(False, "VPN proxy unreachable, check address or switch proxy")),
+            patch.object(guided_login, "_launch_interactive_chromium") as launch_mock,
+        ):
+            ref_out = guided_login.refresh_vpn_profile_session(
+                provider="surfshark",
+                vid=acc["id"],
+                profile_dir=pdir,
+                proxy=acc["proxy"],
+            )
+        self.assertFalse(ref_out["ok"])
+        self.assertFalse(ref_out["needs_reauth"])
+        self.assertTrue(ref_out["proxy_error"])
+        self.assertEqual(launch_mock.call_count, 0)
+
+        # Even if Layer 1 got 401 first, a Layer 2 proxy failure must NOT flip account to needs_reauth.
+        with (
+            patch(
+                "muse2api.vpn_providers.surfshark_list_keys_http",
+                side_effect=VpnProviderError("Surfshark session expired", needs_reauth=True, status_code=401),
+            ),
+            patch.object(self.mgr, "_silent_browser_refresh", return_value=ref_out),
+        ):
+            r_l2_px = self.mgr.sync_account(acc["id"])
+        self.assertFalse(r_l2_px["ok"])
+        self.assertFalse(r_l2_px["needs_reauth"])
+        self.assertTrue(r_l2_px.get("proxy_error"))
+        self.assertEqual(self.mgr.get_account(acc["id"])["status"], "connected")
+
+        # 5. Pool proxy lifecycle issues (disabled, unreachable, deleted) surface in public_account().
+        px_pool = self.pool.add_http_or_socks("http://198.51.100.99:8080", name="pool-src")
+        pt_pool = self.mgr.upsert_account(
+            provider="proton",
+            label="PT Pool",
+            cookies={"AUTH-p": "ok"},
+            proxy={"server": px_pool["server"], "username": "", "password": ""},
+            proxy_pool_id=px_pool["id"],
+            set_proxy=True,
+        )
+        self.assertIsNone(self.mgr.public_account(pt_pool, self.pool.entries)["proxy_issue"])
+
+        px_pool["enabled"] = False
+        self.assertEqual(self.mgr.public_account(pt_pool, self.pool.entries)["proxy_issue"], "pool_disabled")
+
+        px_pool["enabled"] = True
+        px_pool["status"] = {"ok": False, "reachable": False}
+        self.assertEqual(self.mgr.public_account(pt_pool, self.pool.entries)["proxy_issue"], "pool_unreachable")
+
+        self.pool.delete_entry(px_pool["id"], sync_wiremux=False)
+        self.assertEqual(self.mgr.public_account(pt_pool, self.pool.entries)["proxy_issue"], "pool_deleted")
+
+        # Clearing proxy clears proxy_issue and proxy_error cleanly.
+        cleared = self.mgr.patch_account(pt_pool["id"], proxy=None, set_proxy=True)
+        self.assertIsNone(self.mgr.public_account(cleared, self.pool.entries)["proxy_issue"])
+
 
 if __name__ == "__main__":
     unittest.main()

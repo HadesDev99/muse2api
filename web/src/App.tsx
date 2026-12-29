@@ -63,6 +63,8 @@ import type {
   AccountsResponse,
   AdminStatusResponse,
   AdminTab,
+  AutoImportJob,
+  AutoImportSummary,
   GenerationQueueSettings,
   Lang,
   MediaItem,
@@ -179,6 +181,7 @@ export function App() {
   const [guidedOpen, setGuidedOpen] = useState(false)
   const [guidedAccountId, setGuidedAccountId] = useState("")
   const [autoImportOpen, setAutoImportOpen] = useState(false)
+  const [autoImportSummary, setAutoImportSummary] = useState<AutoImportSummary | null>(null)
   const [invitesOpen, setInvitesOpen] = useState(false)
   const [proxyEditAccount, setProxyEditAccount] = useState<Account | null>(null)
   const [addProxyOpen, setAddProxyOpen] = useState(false)
@@ -207,11 +210,14 @@ export function App() {
   const activeTabRef = useRef(activeTab)
   const authOkRef = useRef(authOK)
   const upgradingRef = useRef(false)
+  const autoImportOpenRef = useRef(autoImportOpen)
+  const prevAutoImportRef = useRef<{ jobId: string; status: string; done: number } | null>(null)
 
   keyRef.current = apiKey
   langRef.current = lang
   activeTabRef.current = activeTab
   authOkRef.current = authOK
+  autoImportOpenRef.current = autoImportOpen
 
   const tr = useCallback(
     (key: TextKey, vars?: Record<string, string | number>) => translate(lang, key, vars),
@@ -288,6 +294,49 @@ export function App() {
     }
   }, [api, applyProxyPayload])
 
+  const syncAutoImportSummary = useCallback(
+    (next: AutoImportSummary | null) => {
+      const counts = next?.counts || {}
+      const done =
+        (counts.succeeded || 0) +
+        (counts.warning || 0) +
+        (counts.failed || 0) +
+        (counts.skipped || 0) +
+        (counts.cancelled || 0)
+      const prev = prevAutoImportRef.current
+      if (
+        prev &&
+        next &&
+        prev.jobId === next.job_id &&
+        prev.status === "running" &&
+        !autoImportOpenRef.current
+      ) {
+        if (next.status === "running" && done > prev.done) {
+          void loadPool()
+          void loadProxies()
+        } else if (next.status !== "running") {
+          void loadPool()
+          void loadProxies()
+          if (next.status === "finished") {
+            const ok = counts.succeeded || 0
+            const total = counts.total || 0
+            const warn = counts.warning || 0
+            const fail = counts.failed || 0
+            const msg =
+              warn > 0 || fail > 0
+                ? translate(langRef.current, "ai_bg_done_toast_issues", { ok, total, warn, fail })
+                : translate(langRef.current, "ai_bg_done_toast", { ok, total })
+            if (fail > 0 || warn > 0) toast.warning(msg)
+            else toast.success(msg)
+          }
+        }
+      }
+      prevAutoImportRef.current = next ? { jobId: next.job_id, status: next.status, done } : null
+      setAutoImportSummary(next)
+    },
+    [loadPool, loadProxies]
+  )
+
   const loadTasks = useCallback(() => {
     setTasksRefreshTick((n) => n + 1)
   }, [])
@@ -348,6 +397,7 @@ export function App() {
       setMediaCount(d.media_count ?? 0)
       if (typeof d.base_url === "string") setBaseUrl(d.base_url)
       if (d.tunnel && typeof d.tunnel.mode === "string") setTunnelStatus(d.tunnel)
+      if ("auto_import" in d) syncAutoImportSummary(d.auto_import ?? null)
 
       const statusTasks = Array.isArray((d as { tasks?: TaskItem[] }).tasks)
         ? ((d as { tasks?: TaskItem[] }).tasks || []).filter((t) =>
@@ -379,7 +429,7 @@ export function App() {
       setServiceOk(false)
       return false
     }
-  }, [api])
+  }, [api, syncAutoImportSummary])
 
   const loadRepoStatus = useCallback(
     async (force = false) => {
@@ -541,6 +591,8 @@ export function App() {
     setMedia([])
     setRealApiKey("")
     setTunnelStatus(null)
+    prevAutoImportRef.current = null
+    setAutoImportSummary(null)
     setAuthOK(false)
     toast.success(tr("auth_logged_out"))
   }
@@ -696,6 +748,33 @@ export function App() {
       window.clearInterval(repoTimer)
     }
   }, [checkAuthStatus, loadStatus, loadPool, loadTasks, loadProxies, loadRepoStatus])
+
+  const runningAutoImportId =
+    authOK === true && !autoImportOpen && autoImportSummary?.status === "running"
+      ? autoImportSummary.job_id
+      : ""
+
+  useEffect(() => {
+    if (!runningAutoImportId) return
+    const timer = window.setInterval(() => {
+      if (document.hidden || upgradingRef.current) return
+      void api<AutoImportJob>(
+        `/admin/auto-import/status/${encodeURIComponent(runningAutoImportId)}`
+      )
+        .then((job) => {
+          syncAutoImportSummary({
+            job_id: job.job_id,
+            status: job.status,
+            concurrency: job.options?.concurrency,
+            counts: job.counts,
+          })
+        })
+        .catch(() => {
+          // Ignore transient poll errors
+        })
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [runningAutoImportId, api, syncAutoImportSummary])
 
   const switchTab = (tab: AdminTab) => {
     setPreviewItem(null)
@@ -1051,6 +1130,45 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-2">
+              {autoImportSummary?.status === "running" && (() => {
+                const c = autoImportSummary.counts || {}
+                const total = c.total || 0
+                const done =
+                  (c.succeeded || 0) +
+                  (c.warning || 0) +
+                  (c.failed || 0) +
+                  (c.skipped || 0) +
+                  (c.cancelled || 0)
+                const needsHuman = c.needs_human || 0
+                const label =
+                  needsHuman > 0
+                    ? tr("ai_bg_pill_human", { done, total, n: needsHuman })
+                    : tr("ai_bg_pill", { done, total })
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setAutoImportOpen(true)}
+                    data-testid="header-auto-import-pill"
+                    title={label}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] sm:px-2.5 sm:text-xs font-medium transition-colors cursor-pointer tabular-nums shrink-0 ${
+                      needsHuman > 0
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                        : "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300 hover:bg-blue-500/15"
+                    }`}
+                  >
+                    <span
+                      className={`size-2 rounded-full shrink-0 animate-pulse ${
+                        needsHuman > 0 ? "bg-amber-500" : "bg-blue-500"
+                      }`}
+                    />
+                    <span className="sm:hidden">
+                      {needsHuman > 0 ? `${done}/${total} (!${needsHuman})` : `${done}/${total}`}
+                    </span>
+                    <span className="hidden sm:inline whitespace-nowrap">{label}</span>
+                  </button>
+                )
+              })()}
+
               <Select value={lang} onValueChange={(v) => setLangState(v as Lang)}>
                 <SelectTrigger size="sm" className="w-[74px]" data-testid="lang-select">
                   <SelectValue />
@@ -1151,10 +1269,14 @@ export function App() {
                   onOpenGuidedLogin={(aid) => {
                     setGuidedAccountId(aid || "")
                     setGuidedOpen(true)
+                    void loadProxies()
                   }}
                   onOpenAutoImport={() => setAutoImportOpen(true)}
                   onOpenInvites={() => setInvitesOpen(true)}
-                  onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
+                  onOpenAccountProxy={(acc) => {
+                    setProxyEditAccount(acc)
+                    void loadProxies()
+                  }}
                   onOpenProxies={() => switchTab("proxies")}
                   onViewAccountTasks={(q) => {
                     setTasksSearchOverride(q)
@@ -1196,6 +1318,7 @@ export function App() {
               <div className={activeTab === "vpn" ? "" : "hidden"} data-tab-panel="vpn">
                 <VpnAccountsTab
                   vpnAccounts={vpnAccounts}
+                  proxies={proxies}
                   vpnLoginAvailable={vpnLoginAvailable}
                   lang={lang}
                   api={api}
@@ -1398,7 +1521,9 @@ export function App() {
           api={api}
           tr={tr}
           onOpenChange={setGuidedOpen}
-          onCompleted={loadPool}
+          onCompleted={async () => {
+            await Promise.all([loadPool(), loadProxies()])
+          }}
         />
 
         <AutoImportDialog
@@ -1413,6 +1538,18 @@ export function App() {
           onRefreshData={async () => {
             await Promise.all([loadPool(), loadProxies()])
           }}
+          onJobChange={(job) =>
+            syncAutoImportSummary(
+              job
+                ? {
+                    job_id: job.job_id,
+                    status: job.status,
+                    concurrency: job.options?.concurrency,
+                    counts: job.counts,
+                  }
+                : null
+            )
+          }
           onPreviewImage={(title, url) =>
             setPreviewItem({ kind: "image", title, url, revokeOnClose: true })
           }
@@ -1470,6 +1607,7 @@ export function App() {
           open={vpnDialog.open}
           mode={vpnDialog.mode}
           account={vpnDialog.account}
+          proxies={proxies}
           initialProvider={vpnDialog.provider}
           initialCount={vpnDialog.initialCount}
           initialCountries={vpnDialog.initialCountries}

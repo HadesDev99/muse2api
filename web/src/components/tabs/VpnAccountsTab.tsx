@@ -4,6 +4,8 @@ import {
   ArrowUpRight,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Gauge,
   KeyRound,
   Loader2,
@@ -35,10 +37,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { ApiFn } from "@/lib/api"
 import { fmtAgo, translateServerMessage, type TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
-import type { Lang, ProxyPoolResponse, VpnAccountEntry } from "@/lib/types"
+import type { Lang, ProxyPoolEntry, ProxyPoolResponse, VpnAccountEntry } from "@/lib/types"
+import { getVpnPoolProxies } from "@/lib/utils"
 
 interface VpnAccountsTabProps {
   vpnAccounts: VpnAccountEntry[]
+  proxies?: ProxyPoolEntry[]
   vpnLoginAvailable?: boolean
   lang: Lang
   api: ApiFn
@@ -90,8 +94,26 @@ function isExpiringOrExpired(acc: VpnAccountEntry, nowSec: number): boolean {
   return typeof exp === "number" && exp > 0 && exp <= nowSec + EXPIRING_SOON_SECS
 }
 
+function getVpnProxyIssueKeys(
+  issue?: VpnAccountEntry["proxy_issue"]
+): { badge: TextKey; desc: TextKey } | null {
+  switch (issue) {
+    case "pool_deleted":
+      return { badge: "vpn_proxy_issue_deleted", desc: "vpn_proxy_issue_deleted_desc" }
+    case "pool_disabled":
+      return { badge: "vpn_proxy_issue_disabled", desc: "vpn_proxy_issue_disabled_desc" }
+    case "pool_unreachable":
+      return { badge: "vpn_proxy_issue_unreachable", desc: "vpn_proxy_issue_unreachable_desc" }
+    case "proxy_failed":
+      return { badge: "vpn_proxy_issue_failed", desc: "vpn_proxy_issue_failed_desc" }
+    default:
+      return null
+  }
+}
+
 export function VpnAccountsTab({
   vpnAccounts,
+  proxies = [],
   vpnLoginAvailable = true,
   lang,
   api,
@@ -121,6 +143,13 @@ export function VpnAccountsTab({
   const [editLabel, setEditLabel] = useState("")
   const [editExpiryDate, setEditExpiryDate] = useState("")
   const [editNote, setEditNote] = useState("")
+  const [editProxyMode, setEditProxyMode] = useState<"default" | "proxy">("default")
+  const [editPoolId, setEditPoolId] = useState("__manual__")
+  const [editProxyServer, setEditProxyServer] = useState("")
+  const [editProxyUser, setEditProxyUser] = useState("")
+  const [editProxyPass, setEditProxyPass] = useState("")
+  const [editShowAuth, setEditShowAuth] = useState(false)
+  const [editProxyTouched, setEditProxyTouched] = useState(false)
   const [savingEdit, setSavingEdit] = useState(false)
 
   const [deleteTargets, setDeleteTargets] = useState<VpnAccountEntry[]>([])
@@ -211,31 +240,117 @@ export function VpnAccountsTab({
     })
   }
 
+  const availablePoolProxies = useMemo(() => getVpnPoolProxies(proxies), [proxies])
+
+  useEffect(() => {
+    if (savingEdit || editPoolId === "__manual__") return
+    if (availablePoolProxies.some((p) => p.id === editPoolId)) return
+    setEditPoolId("__manual__")
+  }, [availablePoolProxies, editPoolId, savingEdit])
+
   const openEditDialog = (acc: VpnAccountEntry) => {
     setEditTarget(acc)
     setEditLabel(acc.label || "")
     setEditExpiryDate(toDateInputValue(acc.subscription_expires_at))
     setEditNote(acc.subscription_note || "")
+    setEditProxyMode(acc.proxy?.server ? "proxy" : "default")
+    setEditProxyServer(acc.proxy?.server || "")
+    setEditProxyUser(acc.proxy?.username || "")
+    setEditProxyPass("")
+    setEditShowAuth(false)
+    setEditProxyTouched(false)
+    const match = acc.proxy?.server
+      ? availablePoolProxies.find(
+          (p) => p.server === acc.proxy?.server && (p.username || "") === (acc.proxy?.username || "")
+        )
+      : undefined
+    setEditPoolId(match ? match.id : "__manual__")
+  }
+
+  const handleEditPickPool = (val: string) => {
+    setEditPoolId(val)
+    setEditProxyTouched(true)
+    if (val === "__manual__") return
+    const p = proxies.find((x) => x.id === val)
+    if (!p) return
+    setEditProxyServer(p.server)
+    setEditProxyUser(p.username || "")
+    setEditProxyPass("")
+  }
+
+  const handleRemoveEditProxy = async () => {
+    if (!editTarget || savingEdit) return
+    setSavingEdit(true)
+    try {
+      const r = await api<ProxyPoolResponse>(
+        `/admin/vpn-accounts/${encodeURIComponent(editTarget.id)}`,
+        { method: "PATCH", body: { clear_proxy: true } }
+      )
+      onApplied(r)
+      toast.success(tr("toast_proxy_removed"))
+      setEditTarget(null)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setSavingEdit(false)
+    }
   }
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editTarget || savingEdit) return
-    setSavingEdit(true)
-    try {
-      const trimmedDate = editExpiryDate.trim()
-      const prevDate = toDateInputValue(editTarget.subscription_expires_at)
-      const body: Record<string, unknown> = {
-        label: editLabel.trim() || editTarget.label,
-        subscription_note: editNote.trim(),
+    const trimmedDate = editExpiryDate.trim()
+    const prevDate = toDateInputValue(editTarget.subscription_expires_at)
+    const body: Record<string, unknown> = {
+      label: editLabel.trim() || editTarget.label,
+      subscription_note: editNote.trim(),
+    }
+    if (trimmedDate !== prevDate) {
+      if (!trimmedDate) {
+        body.clear_subscription_expires_at = true
+      } else {
+        body.subscription_expires_at = trimmedDate
       }
-      if (trimmedDate !== prevDate) {
-        if (!trimmedDate) {
-          body.clear_subscription_expires_at = true
+    }
+    if (editProxyMode === "default") {
+      if (editTarget.proxy?.server) {
+        body.clear_proxy = true
+      }
+    } else {
+      const clean = editProxyServer.trim()
+      if (!clean) {
+        toast.error(tr("label_proxy_server"))
+        return
+      }
+      const relinkingDeletedPool =
+        editTarget.proxy_issue === "pool_deleted" && editPoolId !== "__manual__"
+      const unchangedSavedProxy =
+        !editProxyTouched &&
+        !relinkingDeletedPool &&
+        Boolean(editTarget.proxy?.server) &&
+        clean === (editTarget.proxy?.server || "") &&
+        editProxyUser === (editTarget.proxy?.username || "") &&
+        !editProxyPass
+      if (!unchangedSavedProxy) {
+        const poolItem =
+          editPoolId !== "__manual__"
+            ? proxies.find((x) => x.id === editPoolId && x.server === clean)
+            : undefined
+        if (poolItem && !editProxyPass) {
+          body.proxy_pool_id = editPoolId
         } else {
-          body.subscription_expires_at = trimmedDate
+          const px: { server: string; username: string; password?: string } = {
+            server: clean,
+            username: editProxyUser,
+          }
+          if (editProxyPass) px.password = editProxyPass
+          body.proxy = px
         }
       }
+    }
+
+    setSavingEdit(true)
+    try {
       const r = await api<ProxyPoolResponse>(
         `/admin/vpn-accounts/${encodeURIComponent(editTarget.id)}`,
         { method: "PATCH", body }
@@ -719,6 +834,33 @@ export function VpnAccountsTab({
                           {acc.account_email}
                         </div>
                       )}
+                      {acc.proxy?.server && (() => {
+                        const pxIssue = getVpnProxyIssueKeys(acc.proxy_issue)
+                        return (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditDialog(acc)}
+                              className="font-mono text-[11px] text-muted-foreground hover:text-foreground hover:underline max-w-[200px] truncate text-left cursor-pointer"
+                              title={acc.proxy.server}
+                            >
+                              {`Proxy: ${acc.proxy.server}`}
+                            </button>
+                            {pxIssue && (
+                              <button
+                                type="button"
+                                onClick={() => openEditDialog(acc)}
+                                className="cursor-pointer"
+                                title={tr(pxIssue.desc)}
+                              >
+                                <Badge variant="destructive" className="text-[10px]">
+                                  {tr(pxIssue.badge)}
+                                </Badge>
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })()}
                       {acc.subscription_note && (
                         <div className="mt-0.5 text-[11px] text-foreground/80 max-w-[260px] truncate" title={acc.subscription_note}>
                           {acc.subscription_note}
@@ -979,7 +1121,7 @@ export function VpnAccountsTab({
           if (!open && !savingEdit) setEditTarget(null)
         }}
       >
-        <DialogContent className="sm:max-w-md" data-testid="vpn-edit-dialog">
+        <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto" data-testid="vpn-edit-dialog">
           <form onSubmit={(e) => void handleSaveEdit(e)} className="grid gap-4">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
@@ -995,6 +1137,117 @@ export function VpnAccountsTab({
                 disabled={savingEdit}
                 onChange={(e) => setEditLabel(e.target.value)}
               />
+            </div>
+            <div className="grid gap-1.5">
+              <Label>{tr("vpn_login_proxy_label")}</Label>
+              {editProxyMode === "proxy" && (() => {
+                const pxIssue = getVpnProxyIssueKeys(editTarget?.proxy_issue)
+                if (!pxIssue) return null
+                return (
+                  <div
+                    data-testid="vpn-edit-proxy-issue-banner"
+                    className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{tr(pxIssue.desc)}</span>
+                  </div>
+                )
+              })()}
+              <Select
+                value={editProxyMode}
+                onValueChange={(v) => setEditProxyMode(v as "default" | "proxy")}
+                disabled={savingEdit}
+              >
+                <SelectTrigger className="w-full min-w-0" data-testid="vpn-edit-proxy-mode-select">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">{tr("opt_proxy_default")}</SelectItem>
+                  <SelectItem value="proxy">{tr("opt_proxy_custom")}</SelectItem>
+                </SelectContent>
+              </Select>
+              {editProxyMode === "proxy" && (
+                <div className="grid gap-2.5 rounded-lg border bg-muted/25 p-3">
+                  {availablePoolProxies.length > 0 && (
+                    <div className="grid gap-1.5">
+                      <Label>{tr("label_pool_pick")}</Label>
+                      <Select value={editPoolId} onValueChange={handleEditPickPool} disabled={savingEdit}>
+                        <SelectTrigger className="w-full min-w-0 bg-background" data-testid="vpn-edit-pool-select">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__manual__">{tr("opt_manual_input")}</SelectItem>
+                          {availablePoolProxies.map((p) => {
+                            const cc = p.status?.country ? ` [${p.status.country}]` : ""
+                            const ip = p.status?.exit_ip ? `, ${p.status.exit_ip}` : ""
+                            return (
+                              <SelectItem key={p.id} value={p.id}>
+                                {`${p.name} (${p.server}${ip})${cc}`}
+                              </SelectItem>
+                            )
+                          })}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="vpn-edit-proxy-server">{tr("label_proxy_server")}</Label>
+                    <Input
+                      id="vpn-edit-proxy-server"
+                      value={editProxyServer}
+                      onChange={(e) => {
+                        setEditProxyServer(e.target.value)
+                        setEditPoolId("__manual__")
+                        setEditProxyTouched(true)
+                      }}
+                      placeholder="socks5://user:pass@host:1080"
+                      className="font-mono text-[13px] bg-background"
+                      disabled={savingEdit}
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setEditShowAuth((v) => !v)}
+                    className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    {editShowAuth ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                    {tr("label_proxy_auth_more")}
+                  </button>
+
+                  {editShowAuth && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <Input
+                        value={editProxyUser}
+                        onChange={(e) => {
+                          setEditProxyUser(e.target.value)
+                          setEditPoolId("__manual__")
+                          setEditProxyTouched(true)
+                        }}
+                        placeholder={tr("label_proxy_user")}
+                        disabled={savingEdit}
+                        spellCheck={false}
+                        autoComplete="off"
+                      />
+                      <Input
+                        type="password"
+                        value={editProxyPass}
+                        onChange={(e) => {
+                          setEditProxyPass(e.target.value)
+                          setEditPoolId("__manual__")
+                          setEditProxyTouched(true)
+                        }}
+                        placeholder={tr("label_proxy_pass")}
+                        disabled={savingEdit}
+                        autoComplete="new-password"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <div className="grid gap-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1035,14 +1288,30 @@ export function VpnAccountsTab({
                 placeholder={tr("vpn_edit_note_placeholder")}
               />
             </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" size="sm" disabled={savingEdit} onClick={() => setEditTarget(null)}>
-                {tr("btn_cancel")}
-              </Button>
-              <Button type="submit" size="sm" disabled={savingEdit}>
-                {savingEdit && <Loader2 className="size-3.5 animate-spin" />}
-                {tr("btn_save")}
-              </Button>
+            <DialogFooter className="gap-2 sm:justify-between">
+              <div>
+                {editTarget?.proxy?.server && (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={savingEdit}
+                    data-testid="vpn-edit-remove-proxy-btn"
+                    onClick={() => void handleRemoveEditProxy()}
+                  >
+                    {tr("btn_remove_proxy")}
+                  </Button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={savingEdit} onClick={() => setEditTarget(null)}>
+                  {tr("btn_cancel")}
+                </Button>
+                <Button type="submit" size="sm" disabled={savingEdit}>
+                  {savingEdit && <Loader2 className="size-3.5 animate-spin" />}
+                  {tr("btn_save")}
+                </Button>
+              </div>
             </DialogFooter>
           </form>
         </DialogContent>

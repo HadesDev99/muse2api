@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
@@ -16,7 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
-import { isProxyEligible } from "@/lib/utils"
+import { getPickablePoolProxies, isProxyEligible } from "@/lib/utils"
 
 interface AccountProxyDialogProps {
   account: Account | null
@@ -80,7 +80,21 @@ export function AccountProxyDialog({
     setPoolId(match ? match.id : "__manual__")
   }, [accountId])
 
-  const enabledProxies = proxies.filter(isProxyEligible)
+  const enabledProxies = useMemo(() => proxies.filter(isProxyEligible), [proxies])
+  const pickableProxies = useMemo(
+    () =>
+      getPickablePoolProxies(proxies, maxAccountsPerProxy, {
+        currentAccountId: account?.id,
+        currentServer: account?.proxy?.server,
+      }),
+    [proxies, maxAccountsPerProxy, account?.id, account?.proxy?.server]
+  )
+
+  useEffect(() => {
+    if (busy || poolId === "__manual__") return
+    if (pickableProxies.some((p) => p.id === poolId)) return
+    setPoolId("__manual__")
+  }, [busy, pickableProxies, poolId])
 
   const handlePickPool = (value: string) => {
     setPoolId(value)
@@ -211,16 +225,16 @@ export function AccountProxyDialog({
 
             {mode === "proxy" && (
               <>
-                {enabledProxies.length > 0 && (
+                {pickableProxies.length > 0 ? (
                   <div className="grid gap-1.5">
                     <Label>{tr("label_pool_pick")}</Label>
                     <Select value={poolId} onValueChange={handlePickPool} disabled={busy}>
-                      <SelectTrigger className="w-full min-w-0">
+                      <SelectTrigger className="w-full min-w-0" data-testid="account-pool-select">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="__manual__">{tr("opt_manual_input")}</SelectItem>
-                        {enabledProxies.map((p) => {
+                        {pickableProxies.map((p) => {
                           const bound = p.assigned_accounts?.length ?? 0
                           const ip = p.status?.exit_ip ? `, ${p.status.exit_ip}` : ""
                           return (
@@ -232,7 +246,14 @@ export function AccountProxyDialog({
                       </SelectContent>
                     </Select>
                   </div>
-                )}
+                ) : enabledProxies.length > 0 ? (
+                  <div
+                    data-testid="pool-pick-all-full"
+                    className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    {tr("pool_pick_all_full", { n: maxAccountsPerProxy })}
+                  </div>
+                ) : null}
 
                 <div className="grid gap-1.5">
                   <Label htmlFor="acc-proxy-server">{tr("label_proxy_server")}</Label>

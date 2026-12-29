@@ -36,6 +36,7 @@ interface AutoImportDialogProps {
   onOpenChange: (open: boolean) => void
   onRefreshData: () => Promise<void> | void
   onPreviewImage: (title: string, blobUrl: string) => void
+  onJobChange?: (job: AutoImportJob | null) => void
 }
 
 interface ParsedItem {
@@ -57,6 +58,7 @@ export function AutoImportDialog({
   onOpenChange,
   onRefreshData,
   onPreviewImage,
+  onJobChange,
 }: AutoImportDialogProps) {
   const [lines, setLines] = useState("")
   const [upsert, setUpsert] = usePersistedState<boolean>(
@@ -94,6 +96,11 @@ export function AutoImportDialog({
     "300",
     (v): v is string => typeof v === "string"
   )
+  const [concurrency, setConcurrency] = usePersistedState<string>(
+    "muse2api_ai_concurrency",
+    "3",
+    (v): v is string => typeof v === "string"
+  )
 
   const [error, setError] = useState("")
   const [parsedPreview, setParsedPreview] = useState<ParsedItem[] | null>(null)
@@ -105,6 +112,13 @@ export function AutoImportDialog({
   const lastDoneRef = useRef(0)
   const openRef = useRef(open)
   openRef.current = open
+  const onJobChangeRef = useRef(onJobChange)
+  onJobChangeRef.current = onJobChange
+
+  const updateJob = (next: AutoImportJob | null) => {
+    setJob(next)
+    onJobChangeRef.current?.(next)
+  }
 
   const stopPoll = () => {
     if (pollRef.current !== null) {
@@ -118,7 +132,8 @@ export function AutoImportDialog({
     pollRef.current = window.setInterval(async () => {
       try {
         const next = await api<AutoImportJob>(`/admin/auto-import/status/${encodeURIComponent(jobId)}`)
-        setJob(next)
+        if (!openRef.current) return
+        updateJob(next)
         const doneNow = (next.counts?.succeeded || 0) + (next.counts?.warning || 0)
         if (doneNow > lastDoneRef.current) {
           lastDoneRef.current = doneNow
@@ -146,7 +161,7 @@ export function AutoImportDialog({
         const r = await api<{ job?: AutoImportJob }>("/admin/auto-import/latest")
         if (!openRef.current) return
         if (r?.job) {
-          setJob(r.job)
+          updateJob(r.job)
           lastDoneRef.current = (r.job.counts?.succeeded || 0) + (r.job.counts?.warning || 0)
           if (r.job.status === "running") startPoll(r.job.job_id)
         }
@@ -212,6 +227,7 @@ export function AutoImportDialog({
     setError("")
     setStarting(true)
     try {
+      const parsedConc = Math.max(1, Math.min(10, Math.round(Number(concurrency) || 3)))
       const started = await api<AutoImportJob>("/admin/auto-import/start", {
         method: "POST",
         body: {
@@ -223,9 +239,10 @@ export function AutoImportDialog({
           run_http_test: httpTest,
           run_browser_test: browserTest,
           timeout: Number(timeoutSec) || 300,
+          concurrency: parsedConc,
         },
       })
-      setJob(started)
+      updateJob(started)
       setParsedPreview(null)
       lastDoneRef.current = 0
       setLines("")
@@ -237,14 +254,18 @@ export function AutoImportDialog({
     }
   }
 
-  const handleJobAction = async (action: "resume" | "skip" | "cancel") => {
+  const handleJobAction = async (action: "resume" | "skip" | "cancel", rowIndex?: number) => {
     if (!job) return
     try {
+      const qs =
+        (action === "resume" || action === "skip") && typeof rowIndex === "number"
+          ? `?index=${encodeURIComponent(rowIndex)}`
+          : ""
       const updated = await api<AutoImportJob>(
-        `/admin/auto-import/${action}/${encodeURIComponent(job.job_id)}`,
+        `/admin/auto-import/${action}/${encodeURIComponent(job.job_id)}${qs}`,
         { method: "POST" }
       )
-      setJob(updated)
+      updateJob(updated)
       if (action === "cancel") stopPoll()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -330,7 +351,10 @@ export function AutoImportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(90dvh,60rem)] max-h-[90dvh] overflow-hidden">
+      <DialogContent
+        data-testid="auto-import-dialog"
+        className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(90dvh,60rem)] max-h-[90dvh] overflow-hidden"
+      >
         <form onSubmit={(e) => void handleStart(e)} className="flex min-h-0 flex-1 flex-col gap-3.5">
           <DialogHeader className="shrink-0">
             <DialogTitle>
@@ -419,7 +443,7 @@ export function AutoImportDialog({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_160px]">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_145px_145px]">
               <div className="grid gap-1.5">
                 <Label>{tr("label_ai_strategy")}</Label>
                 <Select value={proxyMode} onValueChange={(v) => setProxyMode(v as "pool" | "default")}>
@@ -431,6 +455,22 @@ export function AutoImportDialog({
                     <SelectItem value="default">{tr("opt_ai_default")}</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="ai-concurrency">{tr("label_ai_concurrency")}</Label>
+                  <InfoHint text={tr("ai_concurrency_hint")} />
+                </div>
+                <Input
+                  id="ai-concurrency"
+                  data-testid="ai-concurrency-input"
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={concurrency}
+                  onChange={(e) => setConcurrency(e.target.value)}
+                  className="h-8.5 text-[13px] font-mono bg-background"
+                />
               </div>
               <div className="grid gap-1.5">
                 <Label htmlFor="ai-timeout">{tr("label_ai_timeout")}</Label>
@@ -540,13 +580,13 @@ export function AutoImportDialog({
                             </Button>
                           )}
                           {running && row.status === "needs_human" && (
-                            <Button type="button" variant="secondary" size="xs" onClick={() => void handleJobAction("resume")}>
+                            <Button type="button" variant="secondary" size="xs" onClick={() => void handleJobAction("resume", row.index)}>
                               <Play className="size-3" />
                               {tr("btn_ai_resume")}
                             </Button>
                           )}
                           {running && (row.status === "logging_in" || row.status === "needs_human") && (
-                            <Button type="button" variant="outline" size="xs" onClick={() => void handleJobAction("skip")}>
+                            <Button type="button" variant="outline" size="xs" onClick={() => void handleJobAction("skip", row.index)}>
                               <SkipForward className="size-3" />
                               {tr("btn_ai_skip")}
                             </Button>
@@ -601,8 +641,14 @@ export function AutoImportDialog({
                 {tr("btn_ai_stop")}
               </Button>
             )}
-            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
-              {tr("btn_close")}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid={running ? "ai-hide-btn" : "ai-close-btn"}
+              onClick={() => onOpenChange(false)}
+            >
+              {running ? tr("btn_ai_hide") : tr("btn_close")}
             </Button>
             <Button type="submit" size="sm" disabled={running || starting || !lines.trim()}>
               {tr("btn_ai_start")}

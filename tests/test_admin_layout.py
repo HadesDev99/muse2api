@@ -76,6 +76,7 @@ runtime_settings = {
     "keepalive_disabled_accounts": False,
     "keepalive_interval_min": 15,
     "auto_relogin_batch_size": 5,
+    "auto_relogin_concurrency": 3,
     "auto_relogin_cooldown_hours": 6,
     "save_media": True,
     "media_retention_days": 3,
@@ -92,6 +93,7 @@ server_state = {
     "queue_vid_polls": 0,
     "seq_vid_release": False,
     "upgrade_release": False,
+    "auto_import_job": None,
 }
 feature_errors = []
 
@@ -272,6 +274,12 @@ class Handler(BaseHTTPRequestHandler):
                 ]
             }
             kind = "application/json"
+        elif path == "/admin/auto-import/latest":
+            data = {"job": server_state["auto_import_job"]}
+            kind = "application/json"
+        elif path.startswith("/admin/auto-import/status/"):
+            data = server_state["auto_import_job"] or {"job_id": "none", "status": "finished", "counts": {"total": 0}, "rows": []}
+            kind = "application/json"
         elif path.endswith("/thumbnail"):
             data = thumbnail_bytes
             kind = "image/jpeg"
@@ -288,6 +296,16 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "generation_queue": {"queue_timeout": runtime_settings["queue_timeout"]},
                 "runtime_settings": dict(runtime_settings),
+                "auto_import": (
+                    {
+                        "job_id": server_state["auto_import_job"]["job_id"],
+                        "status": server_state["auto_import_job"]["status"],
+                        "concurrency": (server_state["auto_import_job"].get("options") or {}).get("concurrency", 3),
+                        "counts": server_state["auto_import_job"].get("counts") or {},
+                    }
+                    if server_state["auto_import_job"]
+                    else None
+                ),
                 "config": {
                     "image_timeout": runtime_settings["image_timeout"],
                     "video_timeout": runtime_settings["video_timeout"],
@@ -337,6 +355,25 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.dumps(
                     {"id": "fixture-img-1", "status": "completed", "data": [{"b64_json": tiny_png, "bytes": 67}]}
                 ).encode()
+        elif path == "/admin/auto-import/start":
+            conc = int(body.get("concurrency") or 3)
+            job = {
+                "job_id": "ai-fixture-1",
+                "status": "running",
+                "options": {"concurrency": conc},
+                "counts": {"total": 3, "pending": 0, "running": 1, "needs_human": 1, "succeeded": 1, "warning": 0, "failed": 0, "skipped": 0},
+                "rows": [
+                    {"index": 0, "email": "a1@example.com", "has_2fa": True, "status": "succeeded", "message": "Imported and verified"},
+                    {"index": 1, "email": "a2@example.com", "has_2fa": False, "status": "needs_human", "message": "Human verification required (captcha), complete in browser"},
+                    {"index": 2, "email": "a3@example.com", "has_2fa": True, "status": "logging_in", "message": "Entering password..."},
+                ],
+            }
+            server_state["auto_import_job"] = job
+            data = json.dumps(job).encode()
+        elif path.startswith("/admin/auto-import/cancel/"):
+            if server_state["auto_import_job"]:
+                server_state["auto_import_job"]["status"] = "cancelled"
+            data = json.dumps(server_state["auto_import_job"] or {"job_id": "ai-fixture-1", "status": "cancelled", "counts": {"total": 3}, "rows": []}).encode()
         elif path == "/admin/tunnel/start":
             data = json.dumps({
                 "status": "running",
@@ -873,8 +910,80 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 wait("!!document.querySelector('[data-testid=\"import-cookie-no-proxy-warn\"]')")
                 page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
                 wait("!document.querySelector('[data-testid=\"import-cookie-no-proxy-warn\"]')")
+                cap = server_state["max_accounts_per_proxy"]
+                server_state["proxies"] = [
+                    {
+                        "id": "px_full",
+                        "kind": "http",
+                        "name": "us-full",
+                        "server": "http://127.0.0.1:18801",
+                        "enabled": True,
+                        "running": True,
+                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.1", "latency_ms": 20},
+                        "assigned_accounts": [{"id": f"f{i}", "label": f"Full-{i}"} for i in range(cap)],
+                    },
+                    {
+                        "id": "px_busy",
+                        "kind": "http",
+                        "name": "us-busy",
+                        "server": "http://127.0.0.1:18802",
+                        "enabled": True,
+                        "running": True,
+                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.2", "latency_ms": 30},
+                        "assigned_accounts": [{"id": f"b{i}", "label": f"Busy-{i}"} for i in range(3)],
+                    },
+                    {
+                        "id": "px_empty",
+                        "kind": "http",
+                        "name": "us-empty",
+                        "server": "http://127.0.0.1:18803",
+                        "enabled": True,
+                        "running": True,
+                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.3", "latency_ms": 60},
+                        "assigned_accounts": [],
+                    },
+                    {
+                        "id": "px_mid",
+                        "kind": "http",
+                        "name": "us-mid",
+                        "server": "http://127.0.0.1:18804",
+                        "enabled": True,
+                        "running": True,
+                        "status": {"ok": True, "quality_ok": True, "country": "US", "exit_ip": "198.51.100.4", "latency_ms": 40},
+                        "assigned_accounts": [{"id": "m0", "label": "Mid-0"}],
+                    },
+                ]
                 page.js("document.querySelector('[data-testid=\"btn-guided-login\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"guided-default-proxy-warn\"]')")
+                # Verify target account picker supports search filtering and selecting an account
+                page.js("document.querySelector('[data-testid=\"guided-account-select\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"guided-account-search\"]')")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"guided-account-search\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, 'Fixture-5'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("document.querySelectorAll('[data-testid=\"guided-account-dropdown\"] [role=\"option\"]').length === 1")
+                acc_opts = page.js("[...document.querySelectorAll('[data-testid=\"guided-account-dropdown\"] [role=\"option\"]')].map(el => el.innerText.trim())")
+                check(acc_opts == ["Fixture-5"], f"GuidedLogin account search mismatch: {acc_opts}")
+                page.js("document.querySelector('[data-testid=\"guided-account-dropdown\"] [role=\"option\"]').click()")
+                wait("!document.querySelector('[data-testid=\"guided-account-dropdown\"]')")
+                check("Fixture-5" in (page.js("document.querySelector('[data-testid=\"guided-account-select\"]')?.innerText") or ""), "Selected searched account not shown on trigger")
+                # Switch back to Add new account so subsequent draft checks find #guided-label
+                page.js("document.querySelector('[data-testid=\"guided-account-select\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"guided-account-dropdown\"] [role=\"option\"]')")
+                page.js("document.querySelector('[data-testid=\"guided-account-dropdown\"] [role=\"option\"]').click()")
+                wait("!document.querySelector('[data-testid=\"guided-account-dropdown\"]')")
+                # Switch to Custom proxy and verify full-slot proxies are hidden and most-free come first
+                page.js("document.querySelector('[data-testid=\"guided-proxy-mode-select\"]').click()")
+                wait("document.querySelectorAll('[role=\"option\"]').length >= 2")
+                page.js("(() => { const opts = [...document.querySelectorAll('[role=\"option\"]')]; opts[opts.length - 1].click(); })()")
+                wait("!!document.querySelector('[data-testid=\"guided-pool-select\"]')")
+                page.js("document.querySelector('[data-testid=\"guided-pool-select\"]').click()")
+                wait("document.querySelectorAll('[role=\"option\"]').length >= 4")
+                pool_opts = page.js("[...document.querySelectorAll('[role=\"option\"]')].map(el => el.innerText.trim())")
+                check(not any("us-full" in o for o in pool_opts), f"Full-slot proxy leaked into GuidedLogin picker: {pool_opts}")
+                names_order = [next((n for n in ("us-empty", "us-mid", "us-busy") if n in o), None) for o in pool_opts]
+                names_order = [n for n in names_order if n]
+                check(names_order == ["us-empty", "us-mid", "us-busy"], f"GuidedLogin pool picker not sorted by most free slots first: {pool_opts}")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                time.sleep(0.05)
                 page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
                 wait("!document.querySelector('[data-testid=\"guided-login-dialog\"]')")
                 server_state["proxies"] = []
@@ -938,7 +1047,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 check(len(conc_puts) == 1 and conc_puts[0]["body"] == {"max_concurrency": 6}, f"Max concurrency PUT mismatch: {conc_puts}")
 
                 # Verify auto-renewal timing inputs save live and reflect on Pool badge
-                for tid in ("input-keepalive-interval", "input-relogin-batch", "input-relogin-cooldown"):
+                for tid in ("input-keepalive-interval", "input-relogin-batch", "input-relogin-concurrency", "input-relogin-cooldown"):
                     check(bool(page.js(f"!!document.querySelector('[data-testid=\"{tid}\"]')")), f"Missing runtime input {tid}")
                 events.clear()
                 page.js("(() => { const el = document.querySelector('[data-testid=\"input-keepalive-interval\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '10'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
@@ -1070,6 +1179,44 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             wait("!!document.querySelector('[data-testid=\"invite-dialog\"]') && document.querySelector('[data-testid=\"invite-dialog\"]').innerText.includes('Fixture-0')")
             page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
             wait("!document.querySelector('[data-testid=\"invite-dialog\"]')")
+
+            if lang == "vi":
+                # Auto-import concurrency picker, run-in-background hide button, and persistent header progress pill
+                events.clear()
+                page.js("document.querySelector('[data-testid=\"btn-auto-import\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"auto-import-dialog\"]') && !!document.querySelector('[data-testid=\"ai-concurrency-input\"]')")
+                check(page.js("document.querySelector('[data-testid=\"ai-concurrency-input\"]').value") == "3", "AutoImport default concurrency should be 3")
+                page.js("(() => { const el = document.querySelector('[data-testid=\"ai-concurrency-input\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '4'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("(() => { const el = document.querySelector('#ai-lines'); const s = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; s.call(el, 'a1@example.com|Pass1!\\na2@example.com|Pass2!\\na3@example.com|Pass3!'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"auto-import-dialog\"] button[type=\"submit\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"ai-hide-btn\"]')")
+                ai_starts = [e for e in events if e["method"] == "POST" and e["path"] == "/admin/auto-import/start"]
+                check(len(ai_starts) == 1 and ai_starts[0]["body"].get("concurrency") == 4, f"AutoImport start concurrency mismatch: {ai_starts}")
+                page.js("document.querySelector('[data-testid=\"ai-hide-btn\"]').click()")
+                wait("!document.querySelector('[data-testid=\"auto-import-dialog\"]') && !!document.querySelector('[data-testid=\"header-auto-import-pill\"]')")
+                # Check desktop pill text at 1440px and compact mobile pill + zero overflow at 390px
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.1)
+                pill_text = page.js("document.querySelector('[data-testid=\"header-auto-import-pill\"]').innerText")
+                check("1/3" in pill_text and "cần tay" in pill_text, f"Background auto-import desktop pill text unexpected: {pill_text}")
+                page.js("document.querySelector('[data-nav=\"settings\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"header-auto-import-pill\"]')")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.1)
+                mob_pill_text = page.js("document.querySelector('[data-testid=\"header-auto-import-pill\"]').innerText")
+                check("1/3" in mob_pill_text and "!1" in mob_pill_text, f"Background auto-import mobile pill text unexpected: {mob_pill_text}")
+                check(page.js("document.documentElement.scrollWidth") <= 391, "Header background pill caused 390px overflow")
+                page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                # Clicking header pill re-opens AutoImportDialog; stopping clears the pill
+                page.js("document.querySelector('[data-testid=\"header-auto-import-pill\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"auto-import-dialog\"]')")
+                page.js("document.querySelector('[data-testid=\"auto-import-dialog\"] [data-slot=\"dialog-footer\"] button').click()")
+                wait("!document.querySelector('[data-testid=\"header-auto-import-pill\"]')")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                wait("!document.querySelector('[data-testid=\"auto-import-dialog\"]')")
+                page.js("document.querySelector('[data-nav=\"pool\"]').click()")
+                wait("document.querySelectorAll('[data-testid=\"pool-tbody\"] tr[data-account-id]').length===8")
+                server_state["auto_import_job"] = None
 
             # Update dialog readability, zero horizontal overflow, badge vs close separation, and collapsible history
             page.js("document.querySelector('[data-testid=\"update-banner\"] button:nth-of-type(2)').click()")

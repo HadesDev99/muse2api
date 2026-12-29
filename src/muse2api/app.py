@@ -116,9 +116,18 @@ from muse2api.store import (
     needs_one_tap_renewal,
 )
 from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
+from muse2api.proxy import (
+    MAX_ACCOUNTS_PER_PROXY,
+    normalize_server,
+    preflight_proxy,
+    proxy_capacity_error,
+    public_proxy,
+    request_proxy_context,
+    split_proxy_url,
+)
 from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
-                        guess_timezone, is_proxy_quality_eligible)
+                        guess_timezone, is_proxy_quality_eligible,
+                        score_proxy_status)
 from muse2api.vpn_providers import (
     PROTON_DEFAULT_PLUS_MAX,
     PROTON_MAX_BATCH,
@@ -930,6 +939,10 @@ def _auto_relogin_batch_size() -> int:
     return max(1, min(50, int(getattr(CFG, "auto_relogin_batch_size", 5) or 5)))
 
 
+def _auto_relogin_concurrency() -> int:
+    return max(1, min(10, int(getattr(CFG, "auto_relogin_concurrency", 3) or 3)))
+
+
 def _auto_relogin_cooldown_sec() -> int:
     return max(3600, min(168 * 3600, int(getattr(CFG, "auto_relogin_cooldown_hours", 6) or 6) * 3600))
 
@@ -964,6 +977,7 @@ class RuntimeSettingsPatch(BaseModel):
     keepalive_disabled_accounts: bool | None = None
     keepalive_interval_min: int | None = Field(default=None, ge=1, le=1440)
     auto_relogin_batch_size: int | None = Field(default=None, ge=1, le=50)
+    auto_relogin_concurrency: int | None = Field(default=None, ge=1, le=10)
     auto_relogin_cooldown_hours: int | None = Field(default=None, ge=1, le=168)
     save_media: bool | None = None
     media_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -1016,6 +1030,7 @@ class RuntimeSettingsManager:
         "keepalive_disabled_accounts",
         "keepalive_interval_min",
         "auto_relogin_batch_size",
+        "auto_relogin_concurrency",
         "auto_relogin_cooldown_hours",
         "save_media",
         "media_retention_days",
@@ -1120,6 +1135,7 @@ class RuntimeSettingsManager:
                 "keepalive_disabled_accounts": bool(getattr(CFG, "keepalive_disabled_accounts", False)),
                 "keepalive_interval_min": int(getattr(CFG, "keepalive_interval_min", 15)),
                 "auto_relogin_batch_size": int(getattr(CFG, "auto_relogin_batch_size", 5)),
+                "auto_relogin_concurrency": int(getattr(CFG, "auto_relogin_concurrency", 3)),
                 "auto_relogin_cooldown_hours": int(getattr(CFG, "auto_relogin_cooldown_hours", 6)),
                 "save_media": bool(getattr(CFG, "save_media", True)),
                 "media_retention_days": int(getattr(CFG, "media_retention_days", 0)),
@@ -2437,6 +2453,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit: modify reference video without continuing it; extend: continue from its last frame; omit to infer from prompt
     video_mode: str | None = None
     size: str | None = None
@@ -2623,6 +2640,10 @@ class VpnAccountConnectRequest(BaseModel):
     keepalive: int | None = None
     timeout: int = Field(default=300, ge=60, le=900)
     headless: bool | None = None
+    proxy_mode: Literal["default", "account", "proxy"] | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str = ""
+    save_proxy: bool = True
 
 
 class VpnAccountGenerateRequest(BaseModel):
@@ -2649,6 +2670,9 @@ class VpnAccountPatchRequest(BaseModel):
     subscription_expires_at: int | str | None = None
     clear_subscription_expires_at: bool = False
     subscription_note: str | None = None
+    proxy: AccountProxy | None = None
+    proxy_pool_id: str | None = None
+    clear_proxy: bool = False
 
 
 class ProxyPoolBatchRequest(BaseModel):
@@ -2686,6 +2710,7 @@ class AutoImportStartRequest(BaseModel):
     run_http_test: bool = True
     run_browser_test: bool = True
     timeout: int = Field(default=300, ge=30, le=900)
+    concurrency: int = Field(default=3, ge=1, le=10)
 
 
 class AutoReloginRequest(BaseModel):
@@ -2694,6 +2719,7 @@ class AutoReloginRequest(BaseModel):
     run_http_test: bool = True
     run_browser_test: bool = True
     timeout: int = Field(default=300, ge=30, le=900)
+    concurrency: int | None = Field(default=None, ge=1, le=10)
 
 
 # ------------------------- Prompt Construction -------------------------
@@ -2823,8 +2849,9 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
         parts = [f"Generate or edit one image using only the reference assets attached in this message "
                  f"({_describe_kinds(kinds)}; {_reference_legend(kinds, user_prompt)}; "
                  f"do not use past history; follow the description below for each asset's role): {user_prompt}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
-        parts = [f"Generate or edit an image using the reference images attached in this message "
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
+        img_word = "reference image" if len(refs) == 1 else "reference images"
+        parts = [f"Generate or edit an image using the {img_word} attached in this message "
                  f"({_reference_legend(kinds, user_prompt)}): {user_prompt}"]
     elif has_ref:
         parts = [f"Generate or edit an image using the reference image(s) attached in this message: {user_prompt}"]
@@ -2851,6 +2878,8 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("Clean image requirement: completely remove any text, watermarks, signatures, corner badges, or logos from the reference image and output a clean image without any watermark, text, or logo")
+
+    parts.append("Direct output requirement: generate and deliver the finished image immediately in one pass following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, or output layout options waiting for confirmation")
 
     if r.extra:
         parts.append(r.extra)
@@ -3314,6 +3343,28 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """Pick a duration-aware default video timeout when req.timeout is omitted.
+
+    At the default 600s setting, tiers scale automatically: <=12s gets 420s, 13 to 20s
+    gets 600s, and 21 to 30s gets 840s. Raising video_timeout above 600s lifts the floor;
+    lowering it below 600s caps the timeout so explicit fast-fail settings stay effective.
+    """
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    if base <= 0 or base == 600:
+        return tier
+    if base > 600:
+        return max(tier, base)
+    return min(tier, base)
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """Describe how to use a reference video (official guide: state 'Edit @Video1, do not continue it' to prevent extending)."""
     if "video" not in kinds:
@@ -3336,22 +3387,26 @@ def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str
 
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
+    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
     if any(k != "image" for k in kinds):
         # Do not default to "first image as start frame" when non-image refs exist, or the model ignores the reference video
         reference_instruction = (
             f"Generate a video using only the reference assets attached in this message "
             f"({_describe_kinds(kinds)}; {_reference_legend(kinds, user_prompt)}; "
             f"do not use any historical assets; follow the description below for each asset's role)")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif has_ref_token:
+        img_word = "reference image" if len(refs) == 1 else f"{len(refs)} reference images"
         reference_instruction = (
-            f"Generate an image-to-video clip using the {len(refs)} reference images attached in this message "
-            f"({_reference_legend(kinds, user_prompt)}; follow the description below for each image's role, "
-            f"using the first image as the main starting frame if unspecified; do not use any historical or other images)")
+            f"Generate a video using the {img_word} attached in this message "
+            f"({_reference_legend(kinds, user_prompt)}; follow the description below for each image's role "
+            f"and appearance timing, do not force a reference image as frame 0 unless requested, "
+            f"using the first image as the main starting frame if unspecified; "
+            f"do not use any historical or other images)")
     elif len(refs) > 1:
         reference_instruction = (
             f"Generate an image-to-video clip using the {len(refs)} reference images attached in this message "
@@ -3365,7 +3420,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}. {mode_note}"
-    gen_word = "image-to-video clip" if all(k == "image" for k in kinds) else "video"
+    gen_word = "video" if (has_ref_token or not all(k == "image" for k in kinds)) else "image-to-video clip"
     is_vertical = ratio == "9:16"
 
     parts = []
@@ -3395,7 +3450,12 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     # pre-authorize it here to avoid stalling on confirmation (engine also auto-clicks as fallback).
     parts.append("Channel requirement: use Muse's built-in video generation channel directly to produce and deliver "
                  "the finished video file for the brief above without asking for channel or MuseGate confirmation and "
-                 "without only logging a pending task; if generation fails due to a service error, start the text reply "
+                 "without only logging a pending task; "
+                 "Direct execution rule: never pause before generating to question speech rate, dialogue density, "
+                 "or first-frame timing, and never ask for confirmation or reply with revised options; if dialogue is "
+                 "dense or a reference image enters mid-clip, smoothly adjust pacing and transitions yourself and "
+                 "generate and deliver the finished video directly; "
+                 "if generation fails due to a service error, start the text reply "
                  "with the exact code: [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], "
                  "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY]")
     if r.resolution:
@@ -3797,6 +3857,7 @@ def _attempt_timeout(
     account_id: str | None,
     cur_acc_id: str,
     tried_ids: set[str] | None = None,
+    duration_sec: int | None = None,
 ) -> float:
     """Cap non-final attempts so a stuck Muse turn cancels early and retries on another account."""
     if account_id or attempt + 1 >= attempt_limit:
@@ -3810,7 +3871,8 @@ def _attempt_timeout(
     if not has_alt:
         return remaining
     if kind == "video":
-        return min(remaining * 0.5, 300.0) if remaining >= 350.0 else remaining
+        cap = 420.0 if (duration_sec or 0) > 20 else 300.0
+        return min(remaining * 0.5, cap) if remaining >= 350.0 else remaining
     return min(remaining * 0.5, 120.0) if remaining >= 140.0 else remaining
 
 
@@ -4006,7 +4068,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
                 attempt_budget = _attempt_timeout(
-                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids,
+                    duration_sec=duration_sec,
                 )
                 refs = list(reference_images or [])
                 engine_kwargs = {}
@@ -4367,7 +4430,8 @@ async def _arun_generation_locked(
                 if remaining <= 0:
                     raise MuseGenerationError("Preparation timed out before sending prompt")
                 attempt_budget = _attempt_timeout(
-                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids
+                    remaining, kind, attempt, attempt_limit, account_id, cur_acc["id"], tried_ids,
+                    duration_sec=duration_sec,
                 )
                 attempt_deadline = time.monotonic() + attempt_budget
                 refs = list(reference_images or ([] if not reference_image else [reference_image]))
@@ -4492,6 +4556,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                             cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
             else:
                 store.mark(cur_acc["id"], True, f"Timed out during overload: {clean_err}")
+                store.record_video_failure(cur_acc["id"])
         else:
             clean_prefix = (
                 "Muse ",
@@ -4503,6 +4568,8 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                 "Generation timed out",
             )
             store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
+            if kind == "video" and not _is_policy_error(exc):
+                store.record_video_failure(cur_acc["id"])
             if "returned text only" in clean_low:
                 _schedule_quota_refresh(cur_acc["id"], min_interval=60.0)
         try:
@@ -5002,8 +5069,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             spooled_refs, kinds = videos_first(spooled_refs, kinds)
 
         prompt = build_video_prompt(req, kinds)
-        req_dur = video_seconds(req.duration)
-        timeout = req.timeout or CFG.video_timeout
+        req_raw_dur = req.duration if req.duration is not None else req.seconds
+        req_dur = video_seconds(req_raw_dur)
+        timeout = req.timeout or default_video_timeout(req_raw_dur, CFG.video_timeout)
         task = store.create_task(
             "video", req.prompt,
             api_prompt=prompt, duration=req_dur, queue_elapsed=0.0, progress=10,
@@ -7251,6 +7319,7 @@ async def mcp_endpoint(request: Request, _=Depends(auth)):
             prompt=prompt_text,
             model="muse-video",
             duration=args.get("duration"),
+            seconds=args.get("seconds"),
             aspect_ratio=args.get("aspect_ratio"),
             video_mode=args.get("video_mode"),
             reference_images=refs or None,
@@ -7260,9 +7329,11 @@ async def mcp_endpoint(request: Request, _=Depends(auth)):
         if (vid_req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
             prepared_refs, kinds = videos_first(prepared_refs, kinds)
         full_prompt = build_video_prompt(vid_req, kinds)
-        req_dur = video_seconds(vid_req.duration)
+        req_raw_dur = vid_req.duration if vid_req.duration is not None else vid_req.seconds
+        req_dur = video_seconds(req_raw_dur)
+        vid_timeout = default_video_timeout(req_raw_dur, CFG.video_timeout)
         res, _acc = await asyncio.to_thread(
-            _run_generation, full_prompt, "video", int(CFG.video_timeout),
+            _run_generation, full_prompt, "video", vid_timeout,
             reference_images=prepared_refs,
             duration_sec=req_dur,
         )
@@ -7725,6 +7796,7 @@ def admin_status(accounts_limit: int | None = None, accounts_offset: int = 0, _=
         "essential_cookies": list(ESSENTIAL_COOKIES),
         "base_url": f"{base}/v1" if base else "",
         "tunnel": tunnel_mgr.status(),
+        "auto_import": auto_import_manager.get_latest_summary(),
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
@@ -7873,6 +7945,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
         if not existing:
             raise HTTPException(404, "Account not found")
         changes = {"label": req.label, "enabled": req.enabled, "video_enabled": req.video_enabled}
+        if req.enabled is not None:
+            changes["proxy_auto_disabled"] = False
         has_pool_pick = bool(req.proxy_pool_id)
         if has_pool_pick or "proxy" in req.model_fields_set:
             if aid in ACCOUNT_POOL.busy_accounts:
@@ -7900,6 +7974,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 )
                 if cap_err:
                     raise HTTPException(409, cap_err)
+            if not proxy:
+                changes["proxy_auto_disabled"] = False
             if proxy != (existing.get("proxy") or {}):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
@@ -8233,6 +8309,11 @@ async def trigger_accounts_auto_relogin(payload: AutoReloginRequest, _=Depends(a
             run_http_test=payload.run_http_test,
             run_browser_test=payload.run_browser_test,
             timeout=payload.timeout,
+            concurrency=(
+                payload.concurrency
+                if payload.concurrency is not None
+                else _auto_relogin_concurrency()
+            ),
         )
     except RuntimeError as exc:
         for c in creds:
@@ -8539,6 +8620,18 @@ def _reconcile_all_disabled_proxies() -> dict:
     }
 
 
+def _is_proxy_auto_disabled(acc: dict) -> bool:
+    """Return True when an account was auto-disabled solely due to proxy unavailability."""
+    if "proxy_auto_disabled" in acc:
+        return bool(acc.get("proxy_auto_disabled"))
+    # Backward compatibility for accounts auto-disabled before proxy_auto_disabled was persisted.
+    note = str(acc.get("note") or "")
+    return (
+        "no healthy fallback" in note
+        and (note.startswith("Disabled: proxy ") or note.startswith("Disabled: VPN account "))
+    )
+
+
 def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
     """Migrate accounts off auto-disabled proxies onto healthy pool proxies, never falling back to direct IP."""
     if not disabled_ids:
@@ -8556,7 +8649,9 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
     with ACCOUNT_POOL.cond:
         affected = [
             a for a in list(store.accounts)
-            if isinstance(a.get("proxy"), dict) and a["proxy"].get("server") in bad_servers
+            if a.get("enabled", True)
+            and isinstance(a.get("proxy"), dict)
+            and a["proxy"].get("server") in bad_servers
         ]
         for acc in affected:
             aid = acc["id"]
@@ -8576,6 +8671,7 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                 store.update_account(
                     aid,
                     proxy=cfg,
+                    proxy_auto_disabled=False,
                     synced_at=0,
                     last_keepalive=0,
                     checked_at=0,
@@ -8596,6 +8692,7 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                 store.update_account(
                     aid,
                     enabled=False,
+                    proxy_auto_disabled=True,
                     synced_at=0,
                     last_keepalive=0,
                     checked_at=0,
@@ -8619,6 +8716,140 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
         "disabled_accounts": disabled_accs,
         "skipped_busy": skipped_busy,
     }
+
+
+def _restore_proxy_auto_disabled_accounts() -> list[dict]:
+    """Re-attach and re-enable accounts that were auto-disabled solely due to proxy unavailability."""
+    cap = max(1, int(getattr(proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY)))
+    restored: list[dict] = []
+    batch_updates: list[tuple[str, dict]] = []
+    with ACCOUNT_POOL.cond:
+        accounts_snap = list(store.accounts)
+        candidates = [
+            a for a in accounts_snap
+            if a.get("enabled", True) is False
+            and a.get("id") not in ACCOUNT_POOL.busy_accounts
+            and not str(a.get("block_reason") or "").strip()
+            and _is_proxy_auto_disabled(a)
+        ]
+        if not candidates:
+            return []
+
+        usage: dict[str, int] = {}
+        for acc in accounts_snap:
+            ap = acc.get("proxy")
+            if isinstance(ap, dict):
+                srv = str(ap.get("server") or "").strip()
+                if srv:
+                    usage[srv] = usage.get(srv, 0) + 1
+
+        healthy_by_server: dict[str, tuple[dict, dict]] = {}
+        healthy_ranked: list[tuple[dict, dict, int, int, int]] = []
+        with proxy_pool._lock:
+            for e in proxy_pool.entries:
+                if not is_proxy_quality_eligible(e):
+                    continue
+                st = e.get("status") or {}
+                if st.get("ok") is not True:
+                    continue
+                srv = str(e.get("server") or "").strip()
+                if not srv:
+                    continue
+                cfg = proxy_pool.resolve_proxy_config(e["id"])
+                if not cfg:
+                    continue
+                q_score = (
+                    int(st["quality_score"])
+                    if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
+                    else score_proxy_status(st)[0]
+                )
+                lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
+                created_at = int(e.get("created_at") or 0)
+                healthy_by_server[srv] = (e, cfg)
+                healthy_ranked.append((e, cfg, -q_score, lat, created_at))
+
+        if not healthy_ranked:
+            return []
+
+        def _queue_restore(acc: dict, entry: dict, cfg: dict, same_proxy: bool) -> None:
+            aid = acc["id"]
+            px_name = str(entry.get("name") or cfg["server"])
+            batch_updates.append((
+                aid,
+                {
+                    "enabled": True,
+                    "proxy_auto_disabled": False,
+                    "proxy": cfg,
+                    "synced_at": 0,
+                    "last_keepalive": 0,
+                    "checked_at": 0,
+                    "proxy_status": {},
+                    "note": (
+                        f"Auto-restored on recovered proxy {px_name}"
+                        if same_proxy
+                        else f"Auto-restored on proxy {px_name}"
+                    ),
+                },
+            ))
+            restored.append({
+                "account_id": aid,
+                "label": acc.get("label") or aid,
+                "proxy": px_name,
+                "same_proxy": same_proxy,
+            })
+
+        # Pass 1: keep accounts on their own recovered proxy when under capacity (preserves IP stickiness).
+        remaining: list[dict] = []
+        for acc in candidates:
+            cur_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+            own = healthy_by_server.get(cur_srv) if cur_srv else None
+            if own is not None and usage.get(cur_srv, 0) <= cap:
+                _queue_restore(acc, own[0], own[1], True)
+            else:
+                remaining.append(acc)
+
+        # Pass 2: re-attach remaining paused accounts onto the least-loaded, highest-scoring healthy proxy.
+        for acc in remaining:
+            old_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
+            best_entry = None
+            best_cfg = None
+            best_key = None
+            for entry, cfg, neg_score, lat, created_at in healthy_ranked:
+                srv = cfg["server"]
+                eff_used = usage.get(srv, 0) - (1 if srv == old_srv else 0)
+                if eff_used >= cap:
+                    continue
+                key = (eff_used, neg_score, lat, created_at)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_entry = entry
+                    best_cfg = cfg
+            if best_cfg is None or best_entry is None:
+                break
+            new_srv = best_cfg["server"]
+            if old_srv:
+                usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
+            usage[new_srv] = usage.get(new_srv, 0) + 1
+            _queue_restore(acc, best_entry, best_cfg, new_srv == old_srv)
+
+        if batch_updates:
+            if callable(getattr(type(store), "bulk_update_accounts", None)):
+                store.bulk_update_accounts(batch_updates)
+            else:
+                for aid, fields in batch_updates:
+                    store.update_account(aid, **fields)
+            for aid, _ in batch_updates:
+                engine._last_http_renew.pop(aid, None)
+                invalidate_token_cache(aid)
+                ACCOUNT_POOL._wake_one_async_locked(aid)
+            ACCOUNT_POOL.cond.notify_all()
+
+    if restored:
+        log.info(
+            "Proxy recovery restored %d auto-disabled account(s)",
+            len(restored),
+        )
+    return restored
 
 
 def _record_proxy_region_strike(cur_acc: dict) -> None:
@@ -8719,6 +8950,20 @@ def list_vpn_accounts(_=Depends(auth)):
     }
 
 
+def _resolve_vpn_pool_proxy(pool_pid: str) -> dict[str, Any]:
+    pool_entry = proxy_pool.get_entry(pool_pid)
+    if not pool_entry:
+        raise HTTPException(404, "Pool proxy not found")
+    if not pool_entry.get("enabled", True):
+        raise HTTPException(400, "Selected pool proxy is disabled")
+    if (pool_entry.get("status") or {}).get("reachable") is False:
+        raise HTTPException(400, "Selected pool proxy is unreachable")
+    resolved = proxy_pool.resolve_proxy_config(pool_pid)
+    if not resolved:
+        raise HTTPException(404, "Pool proxy not found")
+    return resolved
+
+
 @app.post("/admin/vpn-accounts/connect")
 async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
     if not _vpn_login_available():
@@ -8727,9 +8972,50 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             "In-app VPN browser login is disabled inside Docker without Xvfb. Use Desktop App, run outside Docker, or import WireGuard .conf files.",
         )
     prov = req.provider
-    if req.account_id and not vpn_accounts.get_account(req.account_id):
+    existing_vpn = vpn_accounts.get_account(req.account_id) if req.account_id else None
+    if req.account_id and not existing_vpn:
         raise HTTPException(404, "VPN account not found")
     target_countries = normalize_countries(req.countries)
+
+    mode = req.proxy_mode
+    if mode is None:
+        if req.proxy is not None or str(req.proxy_pool_id or "").strip():
+            mode = "proxy"
+        elif existing_vpn and existing_vpn.get("proxy"):
+            mode = "account"
+        else:
+            mode = "default"
+
+    effective_proxy: dict[str, Any] | None = None
+    effective_pool_id = ""
+    should_set_proxy = False
+    if mode == "account":
+        if not (existing_vpn and existing_vpn.get("proxy")):
+            raise HTTPException(400, "Selected VPN account has no saved proxy")
+        effective_proxy = dict(existing_vpn["proxy"])
+        effective_pool_id = str(existing_vpn.get("proxy_pool_id") or "").strip()
+    elif mode == "proxy":
+        pool_pid = str(req.proxy_pool_id or "").strip()
+        if pool_pid:
+            effective_proxy = _resolve_vpn_pool_proxy(pool_pid)
+            effective_pool_id = pool_pid
+        else:
+            if req.proxy is None:
+                raise HTTPException(400, "Proxy URL is required")
+            effective_proxy = req.proxy.configuration(existing_vpn.get("proxy") if existing_vpn else None)
+            effective_pool_id = ""
+        should_set_proxy = bool(req.save_proxy)
+    elif mode == "default":
+        if req.proxy_mode == "default" and existing_vpn and existing_vpn.get("proxy") and req.save_proxy:
+            should_set_proxy = True
+            effective_proxy = None
+            effective_pool_id = ""
+
+    if effective_proxy:
+        target_host = "my.surfshark.com" if prov == "surfshark" else "account.protonvpn.com"
+        ok_px, px_err = await asyncio.to_thread(preflight_proxy, effective_proxy, target_host, 443, 6.0)
+        if not ok_px:
+            raise HTTPException(400, px_err)
 
     async def _on_connected(
         *,
@@ -8754,6 +9040,9 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
                 subscription_renew=sub_info.get("subscription_renew"),
                 cookies=cookies,
                 meta={},
+                proxy=effective_proxy,
+                proxy_pool_id=effective_pool_id,
+                set_proxy=should_set_proxy,
                 status="connected",
                 last_error="",
             )
@@ -8773,6 +9062,9 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
                 subscription_grace_end=info.get("subscriptionGraceEnd"),
                 cookies=cookies,
                 meta=meta,
+                proxy=effective_proxy,
+                proxy_pool_id=effective_pool_id,
+                set_proxy=should_set_proxy,
                 status="connected",
                 last_error="",
             )
@@ -8801,7 +9093,10 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             if prov == "surfshark":
                 n = max(1, min(SURFSHARK_MAX_BATCH, auto_count))
                 ka = 0 if req.keepalive is None else int(req.keepalive)
-                clusters = await asyncio.to_thread(fetch_surfshark_clusters)
+                clusters = await asyncio.to_thread(
+                    fetch_surfshark_clusters,
+                    **({"proxy": effective_proxy} if effective_proxy else {}),
+                )
                 planned = await asyncio.to_thread(
                     plan_surfshark_endpoints,
                     clusters,
@@ -8959,14 +9254,19 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             _, verify_meta = await asyncio.to_thread(_verify_added_proxies, added)
         ok_count = int(verify_meta.get("ok_count") or 0)
         disabled_count = int(verify_meta.get("auto_disabled_count") or 0)
+        avg_score = verify_meta.get("avg_score")
+        grade_counts = verify_meta.get("grade_counts") or {}
         pub = vpn_accounts.public_account(saved, proxy_pool.entries)
-        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP)"
+        score_note = f", điểm TB {avg_score}/100" if avg_score is not None else ""
+        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP{score_note})"
         return {
             "ok": True,
             "vpn_account": pub,
             "added_count": len(added),
             "ok_count": ok_count,
             "auto_disabled_count": disabled_count,
+            "avg_score": avg_score,
+            "grade_counts": grade_counts,
             "errors": errors,
             "message": msg,
         }
@@ -8983,6 +9283,7 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             headless=req.headless,
             configured_chromium=CFG.chromium,
             vpn_profiles_dir=CFG.vpn_profiles_dir,
+            proxy=effective_proxy,
             on_connected=_on_connected,
         )
     except ValueError as exc:
@@ -9076,6 +9377,7 @@ async def sync_vpn_account(vid: str, _=Depends(auth)):
         return {
             "ok": bool(res.get("ok")),
             "needs_reauth": bool(res.get("needs_reauth")),
+            "proxy_error": bool(res.get("proxy_error")),
             "refreshed": bool(res.get("refreshed")),
             "error": str(res.get("error") or ""),
             **_proxies_payload(),
@@ -9086,10 +9388,27 @@ async def sync_vpn_account(vid: str, _=Depends(auth)):
 
 @app.patch("/admin/vpn-accounts/{vid}")
 async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(auth)):
-    if not vpn_accounts.get_account(vid):
+    existing = vpn_accounts.get_account(vid)
+    if not existing:
         raise HTTPException(404, "VPN account not found")
     set_exp = req.clear_subscription_expires_at or (req.subscription_expires_at is not None)
     exp_val = None if req.clear_subscription_expires_at else req.subscription_expires_at
+    set_proxy = False
+    proxy_val: dict[str, Any] | None = None
+    next_pool_id = ""
+    pool_pid = str(req.proxy_pool_id or "").strip()
+    if req.clear_proxy:
+        set_proxy = True
+        proxy_val = None
+        next_pool_id = ""
+    elif pool_pid:
+        set_proxy = True
+        proxy_val = _resolve_vpn_pool_proxy(pool_pid)
+        next_pool_id = pool_pid
+    elif "proxy" in req.model_fields_set:
+        set_proxy = True
+        proxy_val = req.proxy.configuration(existing.get("proxy")) if req.proxy else None
+        next_pool_id = ""
     try:
         updated = vpn_accounts.patch_account(
             vid,
@@ -9097,6 +9416,9 @@ async def patch_vpn_account(vid: str, req: VpnAccountPatchRequest, _=Depends(aut
             subscription_expires_at=exp_val,
             set_subscription_expires_at=set_exp,
             subscription_note=req.subscription_note,
+            proxy=proxy_val,
+            proxy_pool_id=next_pool_id,
+            set_proxy=set_proxy,
         )
     except VpnProviderError as exc:
         raise HTTPException(400, str(exc)) from None
@@ -9177,27 +9499,29 @@ def _migrate_or_disable_bound_accounts(
             if old_srv:
                 usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             usage[new_srv] = usage.get(new_srv, 0) + 1
-            batch_updates.append((
-                aid,
-                {
-                    "proxy": chosen_cfg,
-                    "synced_at": 0,
-                    "last_keepalive": 0,
-                    "checked_at": 0,
-                    "proxy_status": {},
-                    "note": switched_note,
-                },
-            ))
+            upd_mig = {
+                "proxy": chosen_cfg,
+                "synced_at": 0,
+                "last_keepalive": 0,
+                "checked_at": 0,
+                "proxy_status": {},
+                "note": switched_note,
+            }
+            if a.get("enabled", True):
+                upd_mig["proxy_auto_disabled"] = False
+            batch_updates.append((aid, upd_mig))
             migrated_count += 1
         else:
             if old_srv:
                 usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             was_enabled = bool(a.get("enabled", True))
+            keep_auto_disabled = bool(was_enabled or _is_proxy_auto_disabled(a))
             batch_updates.append((
                 aid,
                 {
                     "proxy": {},
                     "enabled": False,
+                    "proxy_auto_disabled": keep_auto_disabled,
                     "synced_at": 0,
                     "last_keepalive": 0,
                     "checked_at": 0,
@@ -9385,17 +9709,31 @@ async def delete_vpn_account(
 
 
 def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
-    """Build test counts and optionally reconcile accounts off auto-disabled proxies."""
+    """Build test counts, quality score summary, and optionally reconcile accounts off bad proxies."""
     ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
     disabled_ids = [
         e["id"] for e in tested
         if (e.get("status") or {}).get("auto_disabled") is True
     ]
+    scores: list[int] = []
+    grade_counts: dict[str, int] = {}
+    for e in tested:
+        st = e.get("status") or {}
+        if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool):
+            sc = int(st["quality_score"])
+            gr = str(st.get("quality_grade") or score_proxy_status(st)[1])
+        else:
+            sc, gr = score_proxy_status(st)
+        scores.append(sc)
+        grade_counts[gr] = grade_counts.get(gr, 0) + 1
+    avg_score = int(round(sum(scores) / len(scores))) if scores else None
     out: dict = {
         "tested_count": len(tested),
         "ok_count": ok_count,
         "auto_disabled_count": len(disabled_ids),
         "auto_disabled": disabled_ids,
+        "avg_score": avg_score,
+        "grade_counts": grade_counts,
     }
     if reconcile:
         reconciled = _reconcile_disabled_proxies(disabled_ids) if disabled_ids else {
@@ -9404,6 +9742,10 @@ def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> di
             "skipped_busy": [],
         }
         out.update(reconciled)
+    if ok_count > 0:
+        out["restored_accounts"] = _restore_proxy_auto_disabled_accounts()
+    elif reconcile:
+        out["restored_accounts"] = []
     return out
 
 
@@ -9567,7 +9909,8 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
             wg_changed = False
             for e in targets:
                 was_enabled = bool(e.get("enabled", True))
-                if was_enabled == want_enabled:
+                clear_auto_disabled = (not want_enabled) and bool((e.get("status") or {}).get("auto_disabled"))
+                if was_enabled == want_enabled and not clear_auto_disabled:
                     continue
                 proxy_pool.update_entry(e["id"], enabled=want_enabled, sync_wiremux=False)
                 changed_ids.append(e["id"])
@@ -9668,6 +10011,7 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
 def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
     if req.max_accounts_per_proxy is None and req.sweep_interval_minutes is None:
         raise HTTPException(400, "No proxy pool settings provided")
+    prev_limit = proxy_pool.max_accounts_per_proxy
     try:
         if req.max_accounts_per_proxy is not None:
             proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
@@ -9676,7 +10020,12 @@ def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
             _wake_proxy_sweep_loop()
     except ProxyPoolError as exc:
         raise HTTPException(400, str(exc)) from None
-    return {"ok": True, **_proxies_payload()}
+    restored = (
+        _restore_proxy_auto_disabled_accounts()
+        if req.max_accounts_per_proxy is not None and req.max_accounts_per_proxy > prev_limit
+        else []
+    )
+    return {"ok": True, "restored_accounts": restored, **_proxies_payload()}
 
 
 @app.post("/admin/proxies/auto-assign")
@@ -9691,7 +10040,8 @@ def auto_assign_pool_proxies(req: ProxyPoolAutoAssignRequest = Body(default_fact
         for item in res["assigned"]:
             engine._last_http_renew.pop(item["account_id"], None)
             invalidate_token_cache(item["account_id"])
-        return {"ok": True, **res, **_proxies_payload()}
+    restored = _restore_proxy_auto_disabled_accounts()
+    return {"ok": True, **res, "restored_accounts": restored, **_proxies_payload()}
 
 
 @app.patch("/admin/proxies/{pid}")
@@ -9783,6 +10133,7 @@ async def test_pool_proxy(pid: str, auto_disable: bool = True, _=Depends(auth)):
             "proxy": proxy_pool.public_entry(entry, store.accounts),
             "migrated_accounts": summary["migrated_accounts"],
             "disabled_accounts": summary["disabled_accounts"],
+            "restored_accounts": summary["restored_accounts"],
             "skipped_busy": summary["skipped_busy"],
             **_proxies_payload(),
         }
@@ -10614,6 +10965,7 @@ async def auto_import_start(payload: AutoImportStartRequest, _=Depends(auth)):
             run_http_test=payload.run_http_test,
             run_browser_test=payload.run_browser_test,
             timeout=payload.timeout,
+            concurrency=payload.concurrency,
         )
     except RuntimeError as exc:
         for c in creds:
@@ -10647,16 +10999,16 @@ def auto_import_screenshot(job_id: str, index: int, _=Depends(auth)):
 
 
 @app.post("/admin/auto-import/resume/{job_id}")
-def auto_import_resume(job_id: str, _=Depends(auth)):
-    job = auto_import_manager.resume_current(job_id)
+def auto_import_resume(job_id: str, index: int | None = None, _=Depends(auth)):
+    job = auto_import_manager.resume_current(job_id, row_index=index)
     if job is None:
         raise HTTPException(404, "No running job to resume")
     return job
 
 
 @app.post("/admin/auto-import/skip/{job_id}")
-async def auto_import_skip(job_id: str, _=Depends(auth)):
-    job = await auto_import_manager.skip_current(job_id, guided_login_manager)
+async def auto_import_skip(job_id: str, index: int | None = None, _=Depends(auth)):
+    job = await auto_import_manager.skip_current(job_id, guided_login_manager, row_index=index)
     if job is None:
         raise HTTPException(404, "No active account row to skip")
     return job
@@ -10706,6 +11058,7 @@ async def _trigger_auto_relogin_batch(now_ts: int | None = None) -> dict[str, An
             run_http_test=True,
             run_browser_test=False,
             timeout=180,
+            concurrency=_auto_relogin_concurrency(),
         )
         for c in expired_creds:
             _AUTO_RELOGIN_LAST_TRY[c.account_id] = float(now_val)
@@ -11094,6 +11447,7 @@ def _sweep_proxies_sync() -> None:
     for pe in recovered:
         _clear_proxy_region_strikes(pe.get("server"))
     _reconcile_all_disabled_proxies()
+    _restore_proxy_auto_disabled_accounts()
 
 
 async def _proxy_sweep_loop():
@@ -11103,6 +11457,10 @@ async def _proxy_sweep_loop():
     _PROXY_SWEEP_WAKE = (asyncio.get_running_loop(), ev)
     last_run = time.monotonic()
     log.info("[Proxy Pool] Periodic health & recovery sweep started (interval: %dm)", proxy_pool.sweep_interval_minutes)
+    try:
+        await asyncio.to_thread(_restore_proxy_auto_disabled_accounts)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Startup proxy account restore error: %s", e)
     while True:
         ev.clear()
         interval_sec = max(60, proxy_pool.sweep_interval_minutes * 60)

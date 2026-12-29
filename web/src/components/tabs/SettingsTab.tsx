@@ -182,6 +182,7 @@ export function SettingsTab({
     keepalive_disabled_accounts: runtimeSettings?.keepalive_disabled_accounts ?? false,
     keepalive_interval_min: runtimeSettings?.keepalive_interval_min ?? 15,
     auto_relogin_batch_size: runtimeSettings?.auto_relogin_batch_size ?? 5,
+    auto_relogin_concurrency: runtimeSettings?.auto_relogin_concurrency ?? 3,
     auto_relogin_cooldown_hours: runtimeSettings?.auto_relogin_cooldown_hours ?? 6,
     save_media: runtimeSettings?.save_media ?? true,
     media_retention_days: runtimeSettings?.media_retention_days ?? 0,
@@ -203,6 +204,9 @@ export function SettingsTab({
   )
   const [reloginBatchInput, setReloginBatchInput] = useState(
     String(eff.auto_relogin_batch_size ?? 5)
+  )
+  const [reloginConcurrencyInput, setReloginConcurrencyInput] = useState(
+    String(eff.auto_relogin_concurrency ?? 3)
   )
   const [reloginCooldownInput, setReloginCooldownInput] = useState(
     String(eff.auto_relogin_cooldown_hours ?? 6)
@@ -232,6 +236,7 @@ export function SettingsTab({
     setBusyRetriesInput(String(eff.busy_retries))
     setKeepaliveIntervalInput(String(eff.keepalive_interval_min ?? 15))
     setReloginBatchInput(String(eff.auto_relogin_batch_size ?? 5))
+    setReloginConcurrencyInput(String(eff.auto_relogin_concurrency ?? 3))
     setReloginCooldownInput(String(eff.auto_relogin_cooldown_hours ?? 6))
   }, [
     eff.max_concurrency,
@@ -243,6 +248,7 @@ export function SettingsTab({
     eff.busy_retries,
     eff.keepalive_interval_min,
     eff.auto_relogin_batch_size,
+    eff.auto_relogin_concurrency,
     eff.auto_relogin_cooldown_hours,
   ])
 
@@ -346,6 +352,9 @@ export function SettingsTab({
         }
         if (Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5)) {
           body.auto_relogin_batch_size = Number(reloginBatchInput)
+        }
+        if (Number(reloginConcurrencyInput) !== (eff.auto_relogin_concurrency ?? 3)) {
+          body.auto_relogin_concurrency = Number(reloginConcurrencyInput)
         }
         if (Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)) {
           body.auto_relogin_cooldown_hours = Number(reloginCooldownInput)
@@ -495,6 +504,7 @@ export function SettingsTab({
     Number(busyRetriesInput) !== eff.busy_retries ||
     Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15) ||
     Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5) ||
+    Number(reloginConcurrencyInput) !== (eff.auto_relogin_concurrency ?? 3) ||
     Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)
 
   const chatSwitches: Array<{
@@ -1022,6 +1032,26 @@ export function SettingsTab({
                   required
                   value={reloginBatchInput}
                   onChange={(e) => setReloginBatchInput(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="settings-relogin-concurrency">
+                    {tr("label_relogin_concurrency")}
+                  </Label>
+                  <InfoHint text={tr("relogin_concurrency_hint")} />
+                </div>
+                <Input
+                  id="settings-relogin-concurrency"
+                  data-testid="input-relogin-concurrency"
+                  type="number"
+                  min={1}
+                  max={10}
+                  required
+                  value={reloginConcurrencyInput}
+                  onChange={(e) => setReloginConcurrencyInput(e.target.value)}
                   className="font-mono"
                 />
               </div>

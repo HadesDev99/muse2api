@@ -21,12 +21,19 @@ import urllib.request
 from urllib.parse import urlparse
 import uuid
 
-from muse2api.proxy import HTTPProxyRelay, MAX_ACCOUNTS_PER_PROXY, proxy_capacity_error, public_proxy
+from muse2api.proxy import (
+    HTTPProxyRelay,
+    MAX_ACCOUNTS_PER_PROXY,
+    preflight_proxy,
+    proxy_capacity_error,
+    public_proxy,
+)
 
 log = logging.getLogger("muse2api.guided_login")
 
 MUSE_LOGIN_URL = "https://muse.ai/"
 MAX_CONCURRENT_BROWSE_SESSIONS = 4
+MAX_CONCURRENT_LOGIN_SESSIONS = 10
 _EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_native_auth_csrf",
     "hatch_native_auth_state",
@@ -816,6 +823,7 @@ def refresh_vpn_profile_session(
     configured_chromium: str = "",
     timeout: float = 25.0,
     in_page_fn: Callable[..., Any] | None = None,
+    proxy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Silently reopen a persisted VPN Chromium profile so the site auto-renews its session."""
     from muse2api.vpn_providers import (
@@ -862,24 +870,36 @@ def refresh_vpn_profile_session(
     xvfb_proc: subprocess.Popen | None = None
     browser_cdp: SimpleCDPClient | None = None
     page_cdp: SimpleCDPClient | None = None
+    relay: HTTPProxyRelay | None = None
     current_page_ws = ""
 
-    def _pick_page_ws(port: int) -> str | None:
+    def _pick_page_info(port: int) -> tuple[str | None, str]:
         targets = _http_get_json(f"http://127.0.0.1:{port}/json/list", 1.5)
         pages = [
             tgt for tgt in (targets if isinstance(targets, list) else [])
             if isinstance(tgt, dict) and tgt.get("type") == "page" and tgt.get("webSocketDebuggerUrl")
         ]
         if not pages:
-            return None
+            return None, ""
         for tgt in pages:
             url = str(tgt.get("url") or "")
             if any(is_muse_page_url(url, h) for h in home_hosts):
-                return str(tgt["webSocketDebuggerUrl"])
-        return str(pages[0]["webSocketDebuggerUrl"])
+                return str(tgt["webSocketDebuggerUrl"]), url
+        return str(pages[0]["webSocketDebuggerUrl"]), str(pages[0].get("url") or "")
 
     try:
         clear_chromium_locks(profile_dir)
+        extra_args: list[str] = []
+        if isinstance(proxy, dict) and proxy.get("server"):
+            target_host = urlparse(start_url).hostname or ("my.surfshark.com" if prov == "surfshark" else "account.protonvpn.com")
+            ok_px, px_err = preflight_proxy(proxy, target_host, 443, timeout=6.0)
+            if not ok_px:
+                return {"ok": False, "needs_reauth": False, "proxy_error": True, "error": px_err}
+            relay = HTTPProxyRelay(proxy)
+            extra_args.extend([
+                f"--proxy-server={relay.url}",
+                "--proxy-bypass-list=<-loopback>",
+            ])
         port = allocate_ephemeral_port()
         proc, xvfb_proc, _ = _launch_interactive_chromium(
             chrome_path,
@@ -887,6 +907,7 @@ def refresh_vpn_profile_session(
             profile_dir,
             start_url,
             headless=True,
+            **({"extra_args": extra_args} if extra_args else {}),
         )
 
         started = time.monotonic()
@@ -901,7 +922,7 @@ def refresh_vpn_profile_session(
                     ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", 1.5)
                     ws_url = ver.get("webSocketDebuggerUrl")
                 if ws_url and not page_ws_url:
-                    page_ws_url = _pick_page_ws(port)
+                    page_ws_url, _ = _pick_page_info(port)
                 if ws_url and page_ws_url:
                     break
             except Exception:
@@ -923,6 +944,7 @@ def refresh_vpn_profile_session(
         fresh_cookies: dict[str, str] = {}
         fresh_meta: dict[str, Any] = dict(saved_meta)
         redirected_to_login = False
+        proxy_failed = False
         login_page_hits = 0
 
         while time.monotonic() < deadline:
@@ -930,7 +952,13 @@ def refresh_vpn_profile_session(
                 break
             elapsed = time.monotonic() - poll_started
             try:
-                next_ws = _pick_page_ws(port)
+                next_ws, next_url = _pick_page_info(port)
+                if relay is not None and (
+                    next_url.startswith("chrome-error://")
+                    or (relay.upstream_errors >= 2 and elapsed >= 2.0)
+                ):
+                    proxy_failed = True
+                    break
                 if next_ws and next_ws != current_page_ws:
                     page_cdp.close()
                     page_cdp = SimpleCDPClient(next_ws, timeout=15.0)
@@ -992,7 +1020,7 @@ def refresh_vpn_profile_session(
             except Exception as exc:
                 log.debug("[VPN_REFRESH] %s (%s) transient poll error: %s", vid, prov, exc)
                 try:
-                    next_ws = _pick_page_ws(port)
+                    next_ws, _ = _pick_page_info(port)
                     if next_ws:
                         page_cdp.close()
                         page_cdp = SimpleCDPClient(next_ws, timeout=15.0)
@@ -1002,6 +1030,13 @@ def refresh_vpn_profile_session(
                     pass
             time.sleep(1.0)
 
+        if proxy_failed:
+            return {
+                "ok": False,
+                "needs_reauth": False,
+                "proxy_error": True,
+                "error": "VPN proxy connection failed during session refresh, change or remove proxy",
+            }
         if not login_info:
             if proc.poll() is not None and not redirected_to_login:
                 return {"ok": False, "needs_reauth": False, "error": "Chromium exited during silent VPN refresh"}
@@ -1046,6 +1081,11 @@ def refresh_vpn_profile_session(
         _graceful_close_chromium(browser_cdp, proc)
         if xvfb_proc is not None:
             _terminate_process(xvfb_proc)
+        if relay is not None:
+            try:
+                relay.close()
+            except Exception:
+                pass
         prune_vpn_profile_dir(profile_dir)
         with _LIVE_CHILD_PROCS_LOCK:
             _ACTIVE_VPN_REFRESHES = max(0, _ACTIVE_VPN_REFRESHES - 1)
@@ -1324,6 +1364,7 @@ class GuidedLoginManager:
         initial_cookies: dict[str, str] | None = None,
         initial_cookies_exp: dict[str, int] | None = None,
         max_accounts_per_proxy: int = MAX_ACCOUNTS_PER_PROXY,
+        allow_concurrent: bool = False,
     ) -> dict[str, Any]:
         caps = self.get_capabilities(configured_chromium)
         if not caps["available"]:
@@ -1368,11 +1409,21 @@ class GuidedLoginManager:
                 raise RuntimeError(
                     f"Too many open browser sessions (max {MAX_CONCURRENT_BROWSE_SESSIONS}), close one first"
                 )
+        elif allow_concurrent:
+            active_login = sum(
+                1 for s in self._sessions.values()
+                if s.get("status") in active_states and s.get("mode", "login") == "login"
+            )
+            if active_login >= MAX_CONCURRENT_LOGIN_SESSIONS:
+                raise RuntimeError(
+                    f"Too many concurrent login sessions (max {MAX_CONCURRENT_LOGIN_SESSIONS})"
+                )
         else:
             for active_id, active_session in list(self._sessions.items()):
                 if (
                     active_session.get("status") in active_states
                     and active_session.get("mode", "login") == "login"
+                    and not active_session.get("concurrent")
                 ):
                     await self.cancel_session(active_id)
 
@@ -1394,6 +1445,7 @@ class GuidedLoginManager:
         self._sessions[session_id] = {
             "session_id": session_id,
             "mode": session_mode,
+            "concurrent": bool(allow_concurrent and session_mode == "login"),
             "status": "starting",
             "message": (
                 f"Opening browser for {effective_label or target_aid}..."
@@ -1451,6 +1503,7 @@ class GuidedLoginManager:
         headless: bool | None = None,
         configured_chromium: str = "",
         vpn_profiles_dir: str = "",
+        proxy: dict[str, Any] | None = None,
         on_connected: Callable[..., Coroutine[Any, Any, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Open an isolated Chromium session to authenticate Surfshark or Proton VPN in-app."""
@@ -1502,6 +1555,7 @@ class GuidedLoginManager:
             "url": start_url,
             "login_url": f"/guided-login/{session_id}?token={access_token}" if effective_headless else "",
             "headless": effective_headless,
+            "proxy": public_proxy(proxy),
             "vpn_account": None,
             "added_count": 0,
             "ok_count": 0,
@@ -1517,6 +1571,7 @@ class GuidedLoginManager:
                 timeout=clamped_timeout,
                 headless=effective_headless,
                 vpn_profiles_dir=vpn_profiles_dir,
+                proxy=proxy,
                 on_connected=on_connected,
             )
         )
@@ -1549,6 +1604,7 @@ class GuidedLoginManager:
         timeout: int,
         headless: bool,
         vpn_profiles_dir: str = "",
+        proxy: dict[str, Any] | None = None,
         on_connected: Callable[..., Coroutine[Any, Any, dict[str, Any]]] | None = None,
     ) -> None:
         from muse2api.vpn_providers import (
@@ -1598,6 +1654,7 @@ class GuidedLoginManager:
         xvfb_proc: subprocess.Popen | None = None
         client: SimpleCDPClient | None = None
         bridge: CDPPageBridge | None = None
+        relay: HTTPProxyRelay | None = None
         current_page_ws: str | None = None
         captured_meta: dict[str, str] = {
             "x_pm_uid": "",
@@ -1653,6 +1710,13 @@ class GuidedLoginManager:
             return any(is_muse_page_url(url, h) for h in home_hosts)
 
         try:
+            extra_args: list[str] = []
+            if isinstance(proxy, dict) and proxy.get("server"):
+                relay = HTTPProxyRelay(proxy)
+                extra_args.extend([
+                    f"--proxy-server={relay.url}",
+                    "--proxy-bypass-list=<-loopback>",
+                ])
             proc, xvfb_proc, xvfb_display = await asyncio.to_thread(
                 _launch_interactive_chromium,
                 chrome_path,
@@ -1660,6 +1724,7 @@ class GuidedLoginManager:
                 profile_dir,
                 start_url,
                 headless=headless,
+                extra_args=extra_args or None,
             )
 
             deadline = time.monotonic() + max(60, int(timeout))
@@ -1855,7 +1920,7 @@ class GuidedLoginManager:
                     await asyncio.sleep(1.5)
                     return
                 if isinstance(res, dict):
-                    for key in ("vpn_account", "added_count", "ok_count", "auto_disabled_count", "errors"):
+                    for key in ("vpn_account", "added_count", "ok_count", "auto_disabled_count", "avg_score", "grade_counts", "errors"):
                         if key in res:
                             session[key] = res[key]
                     if res.get("vpn_account") and isinstance(res["vpn_account"], dict):
@@ -1890,6 +1955,11 @@ class GuidedLoginManager:
                 elif not profile_saved:
                     shutil.rmtree(profile_dir, ignore_errors=True)
             finally:
+                if relay is not None:
+                    try:
+                        await asyncio.to_thread(relay.close)
+                    except Exception:
+                        pass
                 if locked_vid:
                     release_vpn_profile(locked_vid)
                 self._cancel_disconnect_timer(session_id)

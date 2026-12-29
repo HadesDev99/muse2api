@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react"
-import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2, Search, X } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
 import { Button } from "@/components/ui/button"
@@ -18,7 +18,7 @@ import type { ApiFn } from "@/lib/api"
 import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
-import { copyToClipboard, isProxyEligible } from "@/lib/utils"
+import { cn, copyToClipboard, getPickablePoolProxies, isProxyEligible } from "@/lib/utils"
 
 interface GuidedLoginDialogProps {
   open: boolean
@@ -46,6 +46,9 @@ export function GuidedLoginDialog({
   onCompleted,
 }: GuidedLoginDialogProps) {
   const [accountId, setAccountId] = useState("__new__")
+  const [accountPickerOpen, setAccountPickerOpen] = useState(false)
+  const [accountQuery, setAccountQuery] = useState("")
+  const [activeAccountIdx, setActiveAccountIdx] = useState(0)
   const [label, setLabel] = useState("")
   const [proxyMode, setProxyMode] = useState<"default" | "account" | "proxy">("default")
   const [poolId, setPoolId] = useState("__manual__")
@@ -60,6 +63,9 @@ export function GuidedLoginDialog({
   const [loginUrl, setLoginUrl] = useState("")
   const [statusLine, setStatusLine] = useState("")
   const pollRef = useRef<number | null>(null)
+  const accountPickerRef = useRef<HTMLDivElement | null>(null)
+  const accountTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const accountSearchRef = useRef<HTMLInputElement | null>(null)
 
   const stopPoll = () => {
     if (pollRef.current !== null) {
@@ -101,10 +107,81 @@ export function GuidedLoginDialog({
   useEffect(() => () => stopPoll(), [])
 
   const selectedAccount = accountId === "__new__" ? null : accounts.find((a) => a.id === accountId) || null
-  const enabledProxies = proxies.filter(isProxyEligible)
+  const accountOptions = useMemo(() => {
+    const q = accountQuery.trim().toLowerCase()
+    const newLabel = tr("opt_new_account")
+    const items: Array<{ id: string; label: string; sub?: string }> = []
+    if (!q || newLabel.toLowerCase().includes(q)) {
+      items.push({ id: "__new__", label: newLabel })
+    }
+    for (const a of accounts) {
+      const lbl = a.label || ""
+      const email = a.cred_email || ""
+      if (!q || lbl.toLowerCase().includes(q) || email.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)) {
+        items.push({
+          id: a.id,
+          label: lbl || a.id,
+          sub: email && email !== lbl ? email : undefined,
+        })
+      }
+    }
+    return items
+  }, [accounts, accountQuery, tr])
+
+  useEffect(() => {
+    if (!open || sessionId) {
+      setAccountPickerOpen(false)
+      setAccountQuery("")
+    }
+  }, [open, sessionId])
+
+  useEffect(() => {
+    if (!accountPickerOpen) return
+    const idx = accountOptions.findIndex((o) => o.id === accountId)
+    setActiveAccountIdx(idx >= 0 ? idx : 0)
+    const raf = window.requestAnimationFrame(() => accountSearchRef.current?.focus())
+    const onPointerDown = (ev: MouseEvent) => {
+      if (accountPickerRef.current && !accountPickerRef.current.contains(ev.target as Node)) {
+        setAccountPickerOpen(false)
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown)
+    return () => {
+      window.cancelAnimationFrame(raf)
+      document.removeEventListener("mousedown", onPointerDown)
+    }
+  }, [accountPickerOpen])
+
+  useEffect(() => {
+    setActiveAccountIdx(0)
+  }, [accountQuery])
+
+  const enabledProxies = useMemo(() => proxies.filter(isProxyEligible), [proxies])
+  const pickableProxies = useMemo(
+    () =>
+      getPickablePoolProxies(proxies, maxAccountsPerProxy, {
+        currentAccountId: selectedAccount?.id,
+        currentServer: selectedAccount?.proxy?.server,
+      }),
+    [proxies, maxAccountsPerProxy, selectedAccount?.id, selectedAccount?.proxy?.server]
+  )
+
+  useEffect(() => {
+    if (sessionId || poolId === "__manual__") return
+    if (pickableProxies.some((p) => p.id === poolId)) return
+    const prev = proxies.find((p) => p.id === poolId)
+    setPoolId("__manual__")
+    if (prev && proxyServer === prev.server) {
+      setProxyServer("")
+      setProxyUser("")
+      setProxyPass("")
+    }
+  }, [pickableProxies, poolId, proxies, proxyServer, sessionId])
 
   const handleAccountChange = (val: string) => {
     setAccountId(val)
+    setAccountPickerOpen(false)
+    setAccountQuery("")
     const acc = accounts.find((a) => a.id === val)
     setProxyMode(acc?.proxy?.server ? "account" : "default")
   }
@@ -222,7 +299,17 @@ export function GuidedLoginDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl" data-testid="guided-login-dialog">
+      <DialogContent
+        className="sm:max-w-2xl"
+        data-testid="guided-login-dialog"
+        onEscapeKeyDown={(e) => {
+          if (accountPickerOpen) {
+            e.preventDefault()
+            setAccountPickerOpen(false)
+            accountTriggerRef.current?.focus()
+          }
+        }}
+      >
         <form onSubmit={(e) => void handleStart(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>
@@ -232,21 +319,131 @@ export function GuidedLoginDialog({
           </DialogHeader>
 
           <div className="grid gap-3.5">
-            <div className="grid gap-1.5">
+            <div className="grid gap-1.5" ref={accountPickerRef}>
               <Label>{tr("label_target_account")}</Label>
-              <Select value={accountId} onValueChange={handleAccountChange} disabled={Boolean(sessionId)}>
-                <SelectTrigger className="w-full min-w-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__new__">{tr("opt_new_account")}</SelectItem>
-                  {accounts.map((a) => (
-                    <SelectItem key={a.id} value={a.id}>
-                      {a.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <button
+                ref={accountTriggerRef}
+                type="button"
+                role="combobox"
+                aria-expanded={accountPickerOpen}
+                data-testid="guided-account-select"
+                disabled={Boolean(sessionId)}
+                onClick={() => {
+                  setAccountPickerOpen((prev) => {
+                    if (!prev) setAccountQuery("")
+                    return !prev
+                  })
+                }}
+                className="flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 py-1.5 text-sm shadow-xs transition-[color,box-shadow] outline-none cursor-pointer focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span className="truncate">
+                  {selectedAccount ? selectedAccount.label : tr("opt_new_account")}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "size-3.5 shrink-0 opacity-60 transition-transform",
+                    accountPickerOpen && "rotate-180"
+                  )}
+                />
+              </button>
+
+              {accountPickerOpen && (
+                <div
+                  data-testid="guided-account-dropdown"
+                  className="overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md"
+                >
+                  <div className="flex items-center gap-2 border-b px-2.5 py-2">
+                    <Search className="size-3.5 shrink-0 text-muted-foreground" />
+                    <input
+                      ref={accountSearchRef}
+                      type="text"
+                      value={accountQuery}
+                      onChange={(e) => setAccountQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault()
+                          setActiveAccountIdx((i) =>
+                            accountOptions.length ? Math.min(accountOptions.length - 1, i + 1) : 0
+                          )
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault()
+                          setActiveAccountIdx((i) => Math.max(0, i - 1))
+                        } else if (e.key === "Enter") {
+                          e.preventDefault()
+                          const picked = accountOptions[activeAccountIdx]
+                          if (picked) {
+                            handleAccountChange(picked.id)
+                            accountTriggerRef.current?.focus()
+                          }
+                        } else if (e.key === "Escape") {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setAccountPickerOpen(false)
+                          accountTriggerRef.current?.focus()
+                        }
+                      }}
+                      placeholder={tr("search_target_account")}
+                      data-testid="guided-account-search"
+                      className="w-full min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    {accountQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountQuery("")
+                          accountSearchRef.current?.focus()
+                        }}
+                        className="rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                        aria-label={tr("btn_clear")}
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div role="listbox" className="max-h-60 overflow-y-auto p-1">
+                    {accountOptions.length > 0 ? (
+                      accountOptions.map((opt, idx) => {
+                        const selected = opt.id === accountId
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onMouseEnter={() => setActiveAccountIdx(idx)}
+                            onClick={() => {
+                              handleAccountChange(opt.id)
+                              accountTriggerRef.current?.focus()
+                            }}
+                            className={cn(
+                              "relative flex w-full cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-left text-xs outline-none select-none transition-colors",
+                              idx === activeAccountIdx && "bg-accent text-accent-foreground"
+                            )}
+                          >
+                            <span className="truncate" title={opt.label}>
+                              {opt.label}
+                              {opt.sub && (
+                                <span className="ml-1.5 text-muted-foreground">({opt.sub})</span>
+                              )}
+                            </span>
+                            {selected && (
+                              <span className="absolute right-2 flex size-3.5 items-center justify-center">
+                                <Check className="size-3.5" />
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })
+                    ) : (
+                      <div className="py-4 text-center text-xs text-muted-foreground">
+                        {tr("empty_filtered")}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {accountId === "__new__" && (
@@ -269,7 +466,7 @@ export function GuidedLoginDialog({
                 onValueChange={(v) => setProxyMode(v as "default" | "account" | "proxy")}
                 disabled={Boolean(sessionId)}
               >
-                <SelectTrigger className="w-full min-w-0">
+                <SelectTrigger className="w-full min-w-0" data-testid="guided-proxy-mode-select">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -301,16 +498,16 @@ export function GuidedLoginDialog({
 
             {proxyMode === "proxy" && (
               <div className="grid gap-3 rounded-lg border bg-muted/25 p-3.5">
-                {enabledProxies.length > 0 && (
+                {pickableProxies.length > 0 ? (
                   <div className="grid gap-1.5">
                     <Label>{tr("label_pool_pick")}</Label>
                     <Select value={poolId} onValueChange={handlePickPool} disabled={Boolean(sessionId)}>
-                      <SelectTrigger className="w-full min-w-0 bg-background">
+                      <SelectTrigger className="w-full min-w-0 bg-background" data-testid="guided-pool-select">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="__manual__">{tr("opt_manual_input")}</SelectItem>
-                        {enabledProxies.map((p) => {
+                        {pickableProxies.map((p) => {
                           const bound = p.assigned_accounts?.length ?? 0
                           return (
                             <SelectItem key={p.id} value={p.id}>
@@ -321,7 +518,14 @@ export function GuidedLoginDialog({
                       </SelectContent>
                     </Select>
                   </div>
-                )}
+                ) : enabledProxies.length > 0 ? (
+                  <div
+                    data-testid="pool-pick-all-full"
+                    className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    {tr("pool_pick_all_full", { n: maxAccountsPerProxy })}
+                  </div>
+                ) : null}
 
                 <div className="grid gap-1.5">
                   <Label htmlFor="guided-proxy-server">{tr("label_proxy_server")}</Label>

@@ -29,6 +29,8 @@ import uuid
 
 from curl_cffi import requests as cffi_requests
 
+from muse2api.proxy import cffi_request_proxies, public_proxy
+
 log = logging.getLogger("muse2api.vpn_providers")
 
 SUPPORTED_VPN_PROVIDERS = ("surfshark", "proton")
@@ -73,10 +75,18 @@ _ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _P)
 class VpnProviderError(ValueError):
     """Domain error for VPN account management or WireGuard provisioning."""
 
-    def __init__(self, message: str, *, needs_reauth: bool = False, status_code: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        needs_reauth: bool = False,
+        status_code: int = 0,
+        proxy_error: bool = False,
+    ) -> None:
         super().__init__(message)
         self.needs_reauth = bool(needs_reauth)
         self.status_code = int(status_code)
+        self.proxy_error = bool(proxy_error)
 
 
 def _clamp_scalar(raw32: bytes) -> bytes:
@@ -318,13 +328,68 @@ def _write_json(path: str, obj: Any) -> None:
 # -------------------- Surfshark helpers --------------------
 
 
-def fetch_surfshark_clusters(timeout: int = 15) -> list[dict]:
-    req = urllib.request.Request(SURFSHARK_CLUSTERS_URL, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        raise VpnProviderError(f"Failed to fetch Surfshark server list: {exc}") from None
+def _cffi_proxy_kwargs(proxy: dict[str, Any] | None) -> dict[str, Any]:
+    proxies = cffi_request_proxies(proxy) if (isinstance(proxy, dict) and proxy.get("server")) else None
+    return {"proxies": proxies} if proxies else {}
+
+
+def _vpn_account_proxy(acc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(acc, dict):
+        return None
+    pr = acc.get("proxy")
+    if isinstance(pr, dict) and str(pr.get("server") or "").strip():
+        return dict(pr)
+    return None
+
+
+def _proxy_kw(proxy: dict[str, Any] | None) -> dict[str, Any]:
+    return {"proxy": proxy} if (isinstance(proxy, dict) and proxy.get("server")) else {}
+
+
+def _redact_proxy_creds(text: str) -> str:
+    return re.sub(r"(://)[^/\s@]+@", r"\1***@", str(text or ""))
+
+
+def _wrap_http_error(prefix: str, exc: Exception, proxy: dict[str, Any] | None) -> VpnProviderError:
+    clean = _redact_proxy_creds(str(exc))
+    if isinstance(proxy, dict) and proxy.get("server"):
+        low = clean.lower()
+        if "407" in low or "proxy authentication" in low or "authentication failed" in low:
+            return VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
+        if "timed out" in low or "timeout" in low:
+            return VpnProviderError("VPN proxy timed out, change or remove proxy", proxy_error=True)
+        return VpnProviderError("VPN proxy connection failed, change or remove proxy", proxy_error=True)
+    return VpnProviderError(f"{prefix}: {clean}")
+
+
+def fetch_surfshark_clusters(timeout: int = 15, *, proxy: dict[str, Any] | None = None) -> list[dict]:
+    px_kw = _cffi_proxy_kwargs(proxy)
+    if px_kw:
+        try:
+            resp = cffi_requests.get(
+                SURFSHARK_CLUSTERS_URL,
+                headers={"User-Agent": "Mozilla/5.0"},
+                impersonate="chrome",
+                timeout=timeout,
+                **px_kw,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _wrap_http_error("Failed to fetch Surfshark server list", exc, proxy) from None
+        if resp.status_code == 407:
+            raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
+        if resp.status_code >= 400:
+            raise VpnProviderError(f"Failed to fetch Surfshark server list (HTTP {resp.status_code})")
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            raise VpnProviderError(f"Failed to parse Surfshark server list: {exc}") from None
+    else:
+        req = urllib.request.Request(SURFSHARK_CLUSTERS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise VpnProviderError(f"Failed to fetch Surfshark server list: {exc}") from None
     if not isinstance(data, list):
         raise VpnProviderError("Unexpected Surfshark server list response")
     return [c for c in data if isinstance(c, dict) and c.get("pubKey") and c.get("connectionName") and c.get("countryCode")]
@@ -800,16 +865,24 @@ def _surfshark_http_headers(cookies: dict[str, str]) -> dict[str, str]:
     }
 
 
-def surfshark_list_keys_http(cookies: dict[str, str], timeout: int = 15) -> list[dict]:
+def surfshark_list_keys_http(
+    cookies: dict[str, str],
+    timeout: int = 15,
+    *,
+    proxy: dict[str, Any] | None = None,
+) -> list[dict]:
     try:
         resp = cffi_requests.get(
             SURFSHARK_KEYS_API,
             headers=_surfshark_http_headers(cookies),
             impersonate="chrome",
             timeout=timeout,
+            **_cffi_proxy_kwargs(proxy),
         )
     except Exception as exc:  # noqa: BLE001
-        raise VpnProviderError(f"Surfshark request failed: {exc}") from None
+        raise _wrap_http_error("Surfshark request failed", exc, proxy) from None
+    if resp.status_code == 407:
+        raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
     if resp.status_code == 401:
         raise VpnProviderError("Surfshark session expired, please sign in again", needs_reauth=True, status_code=401)
     if resp.status_code >= 400:
@@ -823,13 +896,19 @@ def surfshark_list_keys_http(cookies: dict[str, str], timeout: int = 15) -> list
     return data
 
 
-def surfshark_get_subscription_http(cookies: dict[str, str], timeout: int = 10) -> dict[str, Any]:
+def surfshark_get_subscription_http(
+    cookies: dict[str, str],
+    timeout: int = 10,
+    *,
+    proxy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Best-effort fetch of Surfshark subscription expiration and plan; never raises."""
     sub_payload: Any = None
     me_payload: Any = None
     hdrs = _surfshark_http_headers(cookies)
+    px_kw = _cffi_proxy_kwargs(proxy)
     try:
-        resp = cffi_requests.get(SURFSHARK_SUB_API, headers=hdrs, impersonate="chrome", timeout=timeout)
+        resp = cffi_requests.get(SURFSHARK_SUB_API, headers=hdrs, impersonate="chrome", timeout=timeout, **px_kw)
         if resp.status_code == 200:
             sub_payload = resp.json()
     except Exception:  # noqa: BLE001
@@ -837,7 +916,7 @@ def surfshark_get_subscription_http(cookies: dict[str, str], timeout: int = 10) 
     parsed = extract_surfshark_subscription(sub_payload)
     if parsed.get("subscription_expires_at") is None or not parsed.get("email"):
         try:
-            mresp = cffi_requests.get(SURFSHARK_ME_API, headers=hdrs, impersonate="chrome", timeout=timeout)
+            mresp = cffi_requests.get(SURFSHARK_ME_API, headers=hdrs, impersonate="chrome", timeout=timeout, **px_kw)
             if mresp.status_code == 200:
                 me_payload = mresp.json()
                 parsed = extract_surfshark_subscription(sub_payload, me_payload)
@@ -850,8 +929,10 @@ def surfshark_register_keys_http(
     cookies: dict[str, str],
     public_keys: list[dict],
     timeout: int = 15,
+    *,
+    proxy: dict[str, Any] | None = None,
 ) -> dict:
-    existing = surfshark_list_keys_http(cookies, timeout=timeout)
+    existing = surfshark_list_keys_http(cookies, timeout=timeout, **_proxy_kw(proxy))
     have_by_pub = {str(x.get("pubKey") or ""): x for x in existing}
     missing = [k for k in public_keys if k["pubKey"] not in have_by_pub]
     if len(existing) + len(missing) > SURFSHARK_MAX_KEYS:
@@ -859,6 +940,7 @@ def surfshark_register_keys_http(
             f"Surfshark key limit exceeded ({len(existing)}/{SURFSHARK_MAX_KEYS})"
         )
     hdrs = {**_surfshark_http_headers(cookies), "Content-Type": "application/json"}
+    px_kw = _cffi_proxy_kwargs(proxy)
     results: list[dict] = []
     posted = 0
     for k in public_keys:
@@ -881,10 +963,13 @@ def surfshark_register_keys_http(
                 json={"name": k["name"], "pubKey": k["pubKey"], "manual": True},
                 impersonate="chrome",
                 timeout=timeout,
+                **px_kw,
             )
         except Exception as exc:  # noqa: BLE001
-            raise VpnProviderError(f"Surfshark key registration request failed: {exc}") from None
+            raise _wrap_http_error("Surfshark key registration request failed", exc, proxy) from None
         posted += 1
+        if resp.status_code == 407:
+            raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
         if resp.status_code == 401:
             raise VpnProviderError("Surfshark session expired, please sign in again", needs_reauth=True, status_code=401)
         if resp.status_code in (403, 429):
@@ -918,15 +1003,22 @@ def surfshark_delete_key_http(
     timeout: int = 12,
     *,
     raise_on_auth: bool = False,
+    proxy: dict[str, Any] | None = None,
 ) -> bool:
     if not key_id:
         return False
-    resp = cffi_requests.delete(
-        f"{SURFSHARK_KEYS_API}/{key_id}",
-        headers=_surfshark_http_headers(cookies),
-        impersonate="chrome",
-        timeout=timeout,
-    )
+    try:
+        resp = cffi_requests.delete(
+            f"{SURFSHARK_KEYS_API}/{key_id}",
+            headers=_surfshark_http_headers(cookies),
+            impersonate="chrome",
+            timeout=timeout,
+            **_cffi_proxy_kwargs(proxy),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _wrap_http_error("Surfshark delete key failed", exc, proxy) from None
+    if resp.status_code == 407:
+        raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
     if raise_on_auth and resp.status_code in (401, 403):
         raise VpnProviderError(
             "Surfshark session expired, please sign in again"
@@ -1312,11 +1404,21 @@ def _proton_http_headers(cookies: dict[str, str], meta: dict[str, Any]) -> dict[
     return hdrs
 
 
-def _refresh_proton_appversion(meta: dict[str, Any], timeout: int = 8) -> str:
+def _refresh_proton_appversion(
+    meta: dict[str, Any],
+    timeout: int = 8,
+    *,
+    proxy: dict[str, Any] | None = None,
+) -> str:
     """Fetch live web-vpn-settings version.json so HTTP calls survive Proton frontend updates."""
     api_origin = str(meta.get("api_origin") or PROTON_DEFAULT_API_ORIGIN).rstrip("/")
     try:
-        resp = cffi_requests.get(f"{api_origin}/assets/version.json", impersonate="chrome", timeout=timeout)
+        resp = cffi_requests.get(
+            f"{api_origin}/assets/version.json",
+            impersonate="chrome",
+            timeout=timeout,
+            **_cffi_proxy_kwargs(proxy),
+        )
         if resp.status_code == 200:
             ver = str((resp.json() or {}).get("version") or "").strip()
             if ver:
@@ -1335,36 +1437,53 @@ def _proton_request_with_version_retry(
     json_body: dict[str, Any] | None = None,
     extra_headers: dict[str, str] | None = None,
     timeout: int = 15,
+    proxy: dict[str, Any] | None = None,
 ):
     hdrs = {**_proton_http_headers(cookies, meta), **(extra_headers or {})}
     req_fn = getattr(cffi_requests, method.lower())
-    kwargs: dict[str, Any] = {"headers": hdrs, "impersonate": "chrome", "timeout": timeout}
+    kwargs: dict[str, Any] = {
+        "headers": hdrs,
+        "impersonate": "chrome",
+        "timeout": timeout,
+        **_cffi_proxy_kwargs(proxy),
+    }
     if json_body is not None:
         kwargs["json"] = json_body
     try:
         resp = req_fn(url, **kwargs)
     except Exception as exc:  # noqa: BLE001
-        raise VpnProviderError(f"Proton request failed: {exc}") from None
+        raise _wrap_http_error("Proton request failed", exc, proxy) from None
+    if resp.status_code == 407:
+        raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
     if resp.status_code == 422:
         try:
             body_err = resp.json() or {}
         except Exception:  # noqa: BLE001
             body_err = {}
         if body_err.get("Code") == 5003:
-            new_ver = _refresh_proton_appversion(meta)
+            new_ver = _refresh_proton_appversion(meta, **_proxy_kw(proxy))
             if new_ver and new_ver != meta.get("x_pm_appversion"):
                 meta["x_pm_appversion"] = new_ver
                 kwargs["headers"] = {**_proton_http_headers(cookies, meta), **(extra_headers or {})}
                 try:
                     resp = req_fn(url, **kwargs)
                 except Exception as exc:  # noqa: BLE001
-                    raise VpnProviderError(f"Proton request failed: {exc}") from None
+                    raise _wrap_http_error("Proton request failed", exc, proxy) from None
+                if resp.status_code == 407:
+                    raise VpnProviderError("VPN proxy authentication failed (HTTP 407)", status_code=407, proxy_error=True)
     return resp
 
 
-def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout: int = 15) -> dict:
+def proton_get_info_http(
+    cookies: dict[str, str],
+    meta: dict[str, Any],
+    timeout: int = 15,
+    *,
+    proxy: dict[str, Any] | None = None,
+) -> dict:
     api_origin = str(meta.get("api_origin") or PROTON_DEFAULT_API_ORIGIN).rstrip("/")
-    resp = _proton_request_with_version_retry("get", f"{api_origin}/api/vpn/v2", cookies, meta, timeout=timeout)
+    pkw = _proxy_kw(proxy)
+    resp = _proton_request_with_version_retry("get", f"{api_origin}/api/vpn/v2", cookies, meta, timeout=timeout, **pkw)
     if resp.status_code in (401, 403, 422):
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=resp.status_code)
     if resp.status_code >= 400:
@@ -1377,7 +1496,7 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
     delinquent = max(0, int(v2_data.get("Delinquent") or 0))
     email = ""
     try:
-        ur = _proton_request_with_version_retry("get", f"{api_origin}/api/core/v4/users", cookies, meta, timeout=timeout)
+        ur = _proton_request_with_version_retry("get", f"{api_origin}/api/core/v4/users", cookies, meta, timeout=timeout, **pkw)
         if ur.status_code == 200:
             uobj = (ur.json() or {}).get("User") or {}
             email = str(uobj.get("Email") or uobj.get("Name") or "")
@@ -1391,6 +1510,7 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
             cookies,
             meta,
             timeout=timeout,
+            **pkw,
         )
         if cr.status_code == 200:
             cd = cr.json() or {}
@@ -1403,7 +1523,7 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
     sub_plan_title = ""
     for sub_path in ("/api/payments/v5/subscription", "/api/payments/v4/subscription"):
         try:
-            sr = _proton_request_with_version_retry("get", f"{api_origin}{sub_path}", cookies, meta, timeout=timeout)
+            sr = _proton_request_with_version_retry("get", f"{api_origin}{sub_path}", cookies, meta, timeout=timeout, **pkw)
             if sr.status_code == 200:
                 sdata = sr.json() or {}
                 raw_subs = sdata.get("Subscriptions") if isinstance(sdata.get("Subscriptions"), list) else (
@@ -1432,7 +1552,7 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
     if delinquent > 0:
         for inv_path in ("/api/payments/v5/invoices", "/api/payments/v4/invoices"):
             try:
-                ir = _proton_request_with_version_retry("get", f"{api_origin}{inv_path}", cookies, meta, timeout=timeout)
+                ir = _proton_request_with_version_retry("get", f"{api_origin}{inv_path}", cookies, meta, timeout=timeout, **pkw)
                 if ir.status_code == 200:
                     invs = (ir.json() or {}).get("Invoices") or []
                     due_times: list[int] = []
@@ -1470,7 +1590,13 @@ def proton_get_info_http(cookies: dict[str, str], meta: dict[str, Any], timeout:
     }
 
 
-def proton_fetch_logicals_http(cookies: dict[str, str], meta: dict[str, Any], timeout: int = 20) -> list[dict]:
+def proton_fetch_logicals_http(
+    cookies: dict[str, str],
+    meta: dict[str, Any],
+    timeout: int = 20,
+    *,
+    proxy: dict[str, Any] | None = None,
+) -> list[dict]:
     api_origin = str(meta.get("api_origin") or PROTON_DEFAULT_API_ORIGIN).rstrip("/")
     resp = _proton_request_with_version_retry(
         "get",
@@ -1478,6 +1604,7 @@ def proton_fetch_logicals_http(cookies: dict[str, str], meta: dict[str, Any], ti
         cookies,
         meta,
         timeout=timeout,
+        **_proxy_kw(proxy),
     )
     if resp.status_code in (401, 403, 422):
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=resp.status_code)
@@ -1497,6 +1624,8 @@ def proton_create_cert_http(
     device_name: str,
     peer: dict,
     timeout: int = 15,
+    *,
+    proxy: dict[str, Any] | None = None,
 ) -> dict:
     api_origin = str(meta.get("api_origin") or PROTON_DEFAULT_API_ORIGIN).rstrip("/")
     resp = _proton_request_with_version_retry(
@@ -1512,6 +1641,7 @@ def proton_create_cert_http(
             "Features": _proton_features_payload(peer),
         },
         timeout=timeout,
+        **_proxy_kw(proxy),
     )
     if resp.status_code == 401:
         raise VpnProviderError("Proton session expired, please sign in again", needs_reauth=True, status_code=401)
@@ -1546,6 +1676,7 @@ def proton_delete_cert_http(
     timeout: int = 12,
     *,
     raise_on_auth: bool = False,
+    proxy: dict[str, Any] | None = None,
 ) -> bool:
     if not serial_or_fp:
         return False
@@ -1559,6 +1690,7 @@ def proton_delete_cert_http(
         extra_headers={"Content-Type": "application/json"},
         json_body=payload,
         timeout=timeout,
+        **_proxy_kw(proxy),
     )
     if raise_on_auth and resp.status_code in (401, 403, 422):
         raise VpnProviderError(
@@ -1751,6 +1883,8 @@ def save_vpn_profile_from_staging(
 
 
 def _should_try_browser_refresh(provider: str, exc: VpnProviderError) -> bool:
+    if exc.proxy_error:
+        return False
     return bool(exc.needs_reauth) or (provider == "surfshark" and exc.status_code == 403)
 
 
@@ -1831,6 +1965,9 @@ class VpnAccountManager:
         subscription_note: str | None = None,
         cookies: dict[str, str] | None = None,
         meta: dict[str, Any] | None = None,
+        proxy: dict[str, Any] | None = None,
+        proxy_pool_id: str = "",
+        set_proxy: bool = False,
         status: str = "connected",
         last_error: str = "",
     ) -> dict:
@@ -1880,6 +2017,16 @@ class VpnAccountManager:
                     target["cookies"] = dict(cookies)
                 if meta is not None:
                     target["meta"] = dict(meta)
+                if set_proxy:
+                    next_proxy = dict(proxy) if (isinstance(proxy, dict) and proxy.get("server")) else None
+                    target["proxy"] = next_proxy
+                    target["proxy_pool_id"] = str(proxy_pool_id or "").strip() if next_proxy else ""
+                    target["proxy_error"] = False
+                elif status == "connected" and (
+                    not target.get("proxy")
+                    or (isinstance(proxy, dict) and proxy == target.get("proxy"))
+                ):
+                    target["proxy_error"] = False
                 target["status"] = status
                 target["last_error"] = last_error
                 target["updated_at"] = now_ts
@@ -1890,6 +2037,7 @@ class VpnAccountManager:
             default_label = (
                 f"{'Surfshark' if prov == 'surfshark' else 'Proton VPN'} {account_email or time.strftime('%m-%d %H:%M')}"
             )
+            init_proxy = dict(proxy) if (set_proxy and isinstance(proxy, dict) and proxy.get("server")) else None
             entry: dict[str, Any] = {
                 "id": vid,
                 "provider": prov,
@@ -1907,6 +2055,9 @@ class VpnAccountManager:
                 "subscription_note": str(subscription_note or "").strip(),
                 "cookies": dict(cookies or {}),
                 "meta": dict(meta or {}),
+                "proxy": init_proxy,
+                "proxy_pool_id": str(proxy_pool_id or "").strip() if init_proxy else "",
+                "proxy_error": False,
                 "status": status,
                 "last_error": last_error,
                 "created_at": now_ts,
@@ -1931,6 +2082,9 @@ class VpnAccountManager:
         subscription_expires_at: Any = None,
         set_subscription_expires_at: bool = False,
         subscription_note: str | None = None,
+        proxy: dict[str, Any] | None = None,
+        proxy_pool_id: str = "",
+        set_proxy: bool = False,
     ) -> dict | None:
         with self._lock:
             for acc in self.accounts:
@@ -1950,6 +2104,14 @@ class VpnAccountManager:
                         acc["subscription_expires_manual"] = True
                 if subscription_note is not None:
                     acc["subscription_note"] = str(subscription_note).strip()[:240]
+                if set_proxy:
+                    next_proxy = dict(proxy) if (isinstance(proxy, dict) and proxy.get("server")) else None
+                    next_pool_id = str(proxy_pool_id or "").strip() if next_proxy else ""
+                    if next_proxy != acc.get("proxy") or next_pool_id != str(acc.get("proxy_pool_id") or ""):
+                        acc["proxy"] = next_proxy
+                        acc["proxy_pool_id"] = next_pool_id
+                        acc["proxy_error"] = False
+                        acc["last_error"] = ""
                 acc["updated_at"] = int(time.time())
                 self._save()
                 return dict(acc)
@@ -2002,6 +2164,7 @@ class VpnAccountManager:
             return {"ok": False, "needs_reauth": False, "skipped": True, "error": "No saved VPN browser profile"}
         from muse2api.guided_login import refresh_vpn_profile_session
 
+        acc_proxy = _vpn_account_proxy(acc)
         return refresh_vpn_profile_session(
             provider=str(acc.get("provider") or ""),
             vid=vid,
@@ -2010,6 +2173,7 @@ class VpnAccountManager:
             configured_chromium=str(getattr(self.cfg, "chromium", "") or ""),
             timeout=timeout,
             in_page_fn=in_page_fn,
+            **_proxy_kw(acc_proxy),
         )
 
     def delete_account(self, vid: str) -> dict | None:
@@ -2032,6 +2196,27 @@ class VpnAccountManager:
             if e.get("vpn_account_id") == vid
         ]
         max_conn = int(acc.get("max_connections") or 0)
+        acc_proxy = _vpn_account_proxy(acc)
+        proxy_issue: str | None = None
+        if acc_proxy:
+            pool_pid = str(acc.get("proxy_pool_id") or "").strip()
+            if proxy_entries is not None:
+                matched_entry = None
+                if pool_pid:
+                    matched_entry = next((e for e in proxy_entries if e.get("id") == pool_pid), None)
+                    if matched_entry is None:
+                        proxy_issue = "pool_deleted"
+                else:
+                    srv = str(acc_proxy.get("server") or "").strip()
+                    if srv:
+                        matched_entry = next((e for e in proxy_entries if e.get("server") == srv), None)
+                if matched_entry is not None:
+                    if not matched_entry.get("enabled", True):
+                        proxy_issue = "pool_disabled"
+                    elif (matched_entry.get("status") or {}).get("reachable") is False:
+                        proxy_issue = "pool_unreachable"
+            if proxy_issue is None and acc.get("proxy_error"):
+                proxy_issue = "proxy_failed"
         return {
             "id": vid,
             "provider": prov,
@@ -2047,6 +2232,8 @@ class VpnAccountManager:
             "enabled_proxy_count": sum(1 for e in linked if e.get("enabled", True)),
             "healthy_proxy_count": sum(1 for e in linked if (e.get("status") or {}).get("ok") is True),
             "has_profile": self.has_profile(str(vid or "")),
+            "proxy": public_proxy(acc_proxy),
+            "proxy_issue": proxy_issue,
             "subscription_expires_at": acc.get("subscription_expires_at"),
             "subscription_renew": acc.get("subscription_renew"),
             "subscription_delinquent": int(acc.get("subscription_delinquent") or 0),
@@ -2092,6 +2279,8 @@ class VpnAccountManager:
         prov = str(acc.get("provider") or "")
         cookies = dict(acc.get("cookies") or {})
         meta = dict(acc.get("meta") or {})
+        acc_proxy = _vpn_account_proxy(acc)
+        pkw = _proxy_kw(acc_proxy)
         has_prof = self.has_profile(vid)
         if not cookies and not has_prof:
             self.update_account(vid, status="needs_reauth", last_error="Missing saved session, please sign in again")
@@ -2101,13 +2290,14 @@ class VpnAccountManager:
         if cookies:
             try:
                 if prov == "surfshark":
-                    keys = surfshark_list_keys_http(cookies)
-                    sub_info = surfshark_get_subscription_http(cookies)
+                    keys = surfshark_list_keys_http(cookies, **pkw)
+                    sub_info = surfshark_get_subscription_http(cookies, **pkw)
                     updated = self.update_account(
                         vid,
                         account_email=sub_info.get("email") or acc.get("account_email") or "",
                         plan=sub_info.get("plan") or acc.get("plan") or "Unlimited",
                         remote_keys_count=len(keys),
+                        proxy_error=False,
                         status="connected",
                         last_error="",
                     )
@@ -2117,7 +2307,7 @@ class VpnAccountManager:
                         renew=sub_info.get("subscription_renew"),
                     ) or updated
                 elif prov == "proton":
-                    info = proton_get_info_http(cookies, meta)
+                    info = proton_get_info_http(cookies, meta, **pkw)
                     updated = self.update_account(
                         vid,
                         account_email=info.get("username") or acc.get("account_email") or "",
@@ -2126,6 +2316,7 @@ class VpnAccountManager:
                         max_tier=info.get("maxTier", acc.get("max_tier") or 0),
                         remote_keys_count=info.get("certsCount", 0),
                         meta=meta,
+                        proxy_error=False,
                         status="connected",
                         last_error="",
                     )
@@ -2142,6 +2333,9 @@ class VpnAccountManager:
             except VpnProviderError as exc:
                 http_err = exc
                 if not (has_prof and _should_try_browser_refresh(prov, exc)):
+                    if exc.proxy_error:
+                        self.update_account(vid, proxy_error=True, last_error=str(exc))
+                        return {"ok": False, "needs_reauth": False, "proxy_error": True, "error": str(exc)}
                     if exc.needs_reauth:
                         self.update_account(vid, status="needs_reauth", last_error=str(exc))
                         return {"ok": False, "needs_reauth": True, "error": str(exc)}
@@ -2164,6 +2358,7 @@ class VpnAccountManager:
                         info["count"] if info.get("count") is not None else acc.get("remote_keys_count") or 0
                     ),
                     cookies=fresh_cookies,
+                    proxy_error=False,
                     status="connected",
                     last_error="",
                 )
@@ -2184,6 +2379,7 @@ class VpnAccountManager:
                     ),
                     cookies=fresh_cookies,
                     meta=fresh_meta,
+                    proxy_error=False,
                     status="connected",
                     last_error="",
                 )
@@ -2195,6 +2391,11 @@ class VpnAccountManager:
                     grace_end=info.get("subscriptionGraceEnd"),
                 ) or updated
             return {"ok": True, "account": updated, "refreshed": True}
+
+        if ref.get("proxy_error"):
+            err_msg = str(ref.get("error") or "VPN proxy connection failed, change or remove proxy")
+            self.update_account(vid, proxy_error=True, last_error=err_msg)
+            return {"ok": False, "needs_reauth": False, "proxy_error": True, "error": err_msg}
 
         needs_reauth = bool(ref.get("needs_reauth")) or (http_err.needs_reauth if http_err else True)
         err_msg = str(
@@ -2225,6 +2426,8 @@ class VpnAccountManager:
         prov = str(acc.get("provider") or "")
         cookies = dict(acc.get("cookies") or {})
         meta = dict(acc.get("meta") or {})
+        acc_proxy = _vpn_account_proxy(acc)
+        pkw = _proxy_kw(acc_proxy)
         has_prof = self.has_profile(vid)
         if not cookies and not has_prof:
             self.update_account(vid, status="needs_reauth", last_error="Missing saved session, please sign in again")
@@ -2242,7 +2445,7 @@ class VpnAccountManager:
             if prov == "surfshark":
                 n = max(1, min(SURFSHARK_MAX_BATCH, int(count)))
                 ka = 0 if keepalive is None else int(keepalive)
-                clusters = fetch_surfshark_clusters()
+                clusters = fetch_surfshark_clusters(**pkw)
                 planned = plan_surfshark_endpoints(
                     clusters, n, target_countries, exclude_endpoints=existing_eps
                 )
@@ -2262,7 +2465,7 @@ class VpnAccountManager:
                 http_err: VpnProviderError | None = None
                 if cookies:
                     try:
-                        reg = surfshark_register_keys_http(cookies, pub_payload)
+                        reg = surfshark_register_keys_http(cookies, pub_payload, **pkw)
                     except VpnProviderError as exc:
                         http_err = exc
                         if not (has_prof and _should_try_browser_refresh("surfshark", exc)):
@@ -2277,6 +2480,12 @@ class VpnAccountManager:
                         ),
                     )
                     if not ref.get("ok"):
+                        if ref.get("proxy_error"):
+                            raise VpnProviderError(
+                                str(ref.get("error") or "VPN proxy connection failed, change or remove proxy"),
+                                needs_reauth=False,
+                                proxy_error=True,
+                            )
                         needs_reauth = bool(ref.get("needs_reauth")) or (http_err.needs_reauth if http_err else True)
                         err_msg = str(
                             (ref.get("error") if ref.get("needs_reauth") else "")
@@ -2360,6 +2569,7 @@ class VpnAccountManager:
                     account_email=fresh_email,
                     cookies=fresh_cookies,
                     remote_keys_count=int(reg.get("totalKeys") or acc.get("remote_keys_count") or 0),
+                    proxy_error=False,
                     status="connected",
                     last_error="",
                 )
@@ -2374,10 +2584,10 @@ class VpnAccountManager:
 
                 if cookies:
                     try:
-                        info = proton_get_info_http(cookies, meta)
+                        info = proton_get_info_http(cookies, meta, **pkw)
                         max_tier = int(info.get("maxTier") or acc.get("max_tier") or 0)
                         max_conn = int(info.get("maxConnect") or acc.get("max_connections") or PROTON_DEFAULT_PLUS_MAX)
-                        logicals = proton_fetch_logicals_http(cookies, meta)
+                        logicals = proton_fetch_logicals_http(cookies, meta, **pkw)
                         peers = select_proton_servers(
                             logicals, max_tier, n, target_countries, exclude_endpoints=existing_eps
                         )
@@ -2388,7 +2598,7 @@ class VpnAccountManager:
                             ed_pub, x_priv = generate_proton_ed25519_keypair()
                             dev_name = f"m2a-{vid[-4:]}-{peer['countryCode'].lower()}-{int(time.time()) % 10000}-{idx}"
                             try:
-                                cert = proton_create_cert_http(cookies, meta, ed_pub, dev_name, peer)
+                                cert = proton_create_cert_http(cookies, meta, ed_pub, dev_name, peer, **pkw)
                             except VpnProviderError as cert_exc:
                                 if certs_added > 0:
                                     mid_err = cert_exc
@@ -2426,6 +2636,7 @@ class VpnAccountManager:
                             max_tier=max_tier,
                             remote_keys_count=int(info.get("certsCount") or 0) + certs_added,
                             meta=meta,
+                            proxy_error=bool(mid_err and mid_err.proxy_error),
                             status="needs_reauth" if (mid_err and mid_err.needs_reauth) else "connected",
                             last_error=str(mid_err) if mid_err else "",
                         )
@@ -2478,6 +2689,12 @@ class VpnAccountManager:
 
                     ref = self._silent_browser_refresh(acc, in_page_fn=_proton_in_page)
                     if not ref.get("ok"):
+                        if ref.get("proxy_error"):
+                            raise VpnProviderError(
+                                str(ref.get("error") or "VPN proxy connection failed, change or remove proxy"),
+                                needs_reauth=False,
+                                proxy_error=True,
+                            )
                         needs_reauth = bool(ref.get("needs_reauth")) or (http_err.needs_reauth if http_err else True)
                         err_msg = str(
                             (ref.get("error") if ref.get("needs_reauth") else "")
@@ -2560,12 +2777,16 @@ class VpnAccountManager:
                     self.update_account(
                         vid,
                         remote_keys_count=base_certs + certs_added,
+                        proxy_error=False,
                         status="connected",
                         last_error="",
                     )
             else:
                 raise VpnProviderError(f"Unsupported VPN provider: {prov}")
         except VpnProviderError as exc:
+            if exc.proxy_error:
+                self.update_account(vid, proxy_error=True, last_error=str(exc))
+                return {"ok": False, "needs_reauth": False, "proxy_error": True, "error": str(exc)}
             if exc.needs_reauth:
                 self.update_account(vid, status="needs_reauth", last_error=str(exc))
                 return {"ok": False, "needs_reauth": True, "error": str(exc)}
@@ -2590,6 +2811,7 @@ class VpnAccountManager:
         vid = str(acc.get("id") or "")
         cookies = dict(acc.get("cookies") or {})
         meta = dict(acc.get("meta") or {})
+        pkw = _proxy_kw(_vpn_account_proxy(acc))
         uniq_ids = [kid for kid in dict.fromkeys(key_ids) if kid]
         has_prof = bool(vid) and self.has_profile(vid)
         if not uniq_ids or (not cookies and not has_prof):
@@ -2601,12 +2823,14 @@ class VpnAccountManager:
         if cookies:
             for idx, kid in enumerate(uniq_ids):
                 try:
-                    if prov == "surfshark" and surfshark_delete_key_http(cookies, kid, raise_on_auth=True):
+                    if prov == "surfshark" and surfshark_delete_key_http(cookies, kid, raise_on_auth=True, **pkw):
                         revoked += 1
-                    elif prov == "proton" and proton_delete_cert_http(cookies, meta, kid, raise_on_auth=True):
+                    elif prov == "proton" and proton_delete_cert_http(cookies, meta, kid, raise_on_auth=True, **pkw):
                         revoked += 1
                     remaining = uniq_ids[idx + 1:]
                 except VpnProviderError as exc:
+                    if exc.proxy_error:
+                        break
                     if _should_try_browser_refresh(prov, exc):
                         auth_failed = True
                         remaining = uniq_ids[idx:]

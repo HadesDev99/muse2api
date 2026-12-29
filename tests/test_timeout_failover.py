@@ -62,6 +62,10 @@ def test_video_timeout_caps_first_attempt_and_switches_account():
 
         # Short caller timeout (300s) must not split into two tiny attempts.
         assert app._attempt_timeout(300.0, "video", 0, 2, None, a1["id"]) == 300.0
+        # Long (>20s) video lifts the non-final attempt cap from 300s to 420s so 840s splits 420s + 420s.
+        assert app._attempt_timeout(840.0, "video", 0, 2, None, a1["id"], duration_sec=25) == 420.0
+        assert app._attempt_timeout(600.0, "video", 0, 2, None, a1["id"], duration_sec=15) == 300.0
+        assert app._attempt_timeout(420.0, "video", 0, 2, None, a1["id"], duration_sec=10) == 210.0
         # Pinned account must not split.
         assert app._attempt_timeout(600.0, "video", 0, 2, a1["id"], a1["id"]) == 600.0
         # Image default (240s) caps attempt 1 at 120s when another live account exists.

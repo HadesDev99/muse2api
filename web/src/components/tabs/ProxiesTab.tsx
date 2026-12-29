@@ -893,6 +893,33 @@ export function ProxiesTab({
                         ) : (
                           statusBadge
                         )}
+                        {typeof st.quality_score === "number" && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge
+                                variant={
+                                  st.quality_grade === "A"
+                                    ? "success"
+                                    : st.quality_grade === "B"
+                                      ? "info"
+                                      : st.quality_grade === "F"
+                                        ? "destructive"
+                                        : "warning"
+                                }
+                                className="font-mono text-[10px] cursor-default"
+                                data-testid="proxy-score-badge"
+                              >
+                                {`${st.quality_grade || (st.quality_score >= 85 ? "A" : st.quality_score >= 70 ? "B" : st.quality_score >= 50 ? "C" : st.quality_score > 0 ? "D" : "F")} ${st.quality_score}`}
+                              </Badge>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {tr("proxy_score_tip", {
+                                score: st.quality_score,
+                                grade: st.quality_grade || "?",
+                              })}
+                            </TooltipContent>
+                          </Tooltip>
+                        )}
                         {st.auto_disabled === true && p.enabled === false && (
                           <Badge variant="warning" className="text-[10px] font-normal">
                             {tr("badge_auto_disabled")}

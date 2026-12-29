@@ -80,6 +80,32 @@ def main():
         assert refs == ["vid", "img", "aud"] and kinds == ["video", "image", "audio"]
         print("PASS: video_mode edit / extend instructions and video-first ordering")
 
+        # 6. single-image @Image1 / [图1] non-first-frame handling and direct-generation rules
+        single_tag_vid = app.build_video_prompt(V(prompt="Empty room first, then @Image1 enters at 4s", images=["a"]), ["image"])
+        assert "Attachment map: @Image1 is attachment 1 (image)" in single_tag_vid
+        assert "strictly as the first frame" not in single_tag_vid
+        assert "do not force a reference image as frame 0 unless requested" in single_tag_vid
+        assert "image-to-video" not in single_tag_vid
+        assert "Direct execution rule:" in single_tag_vid
+        single_tag_img = app.build_image_prompt(app.ImageRequest(prompt="Put @Image1 on a neon billboard", images=["a"]), ["image"])
+        assert "Attachment map: @Image1 is attachment 1 (image)" in single_tag_img
+        assert "Direct output requirement:" in single_tag_img
+        print("PASS: single-image @Image1 tags and direct-generation rules")
+
+        # 7. seconds alias and duration-aware tiered default_video_timeout
+        assert "duration strictly 28 seconds" in app.build_video_prompt(V(prompt="x", seconds=28))
+        assert app.default_video_timeout(6, 600) == 420
+        assert app.default_video_timeout(12, 600) == 420
+        assert app.default_video_timeout(13, 600) == 600
+        assert app.default_video_timeout(20, 600) == 600
+        assert app.default_video_timeout(21, 600) == 840
+        assert app.default_video_timeout(30, 600) == 840
+        assert app.default_video_timeout(10, 720) == 720
+        assert app.default_video_timeout(30, 720) == 840
+        assert app.default_video_timeout(30, 900) == 900
+        assert app.default_video_timeout(30, 300) == 300
+        print("PASS: seconds alias and duration-aware tiered video timeouts")
+
 
 if __name__ == "__main__":
     main()

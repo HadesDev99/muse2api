@@ -10,6 +10,71 @@ export function isProxyEligible(p: ProxyPoolEntry): boolean {
   return p.enabled !== false && p.status?.ok !== false && p.status?.quality_ok !== false
 }
 
+export interface PickablePoolOptions {
+  currentAccountId?: string | null
+  currentServer?: string | null
+}
+
+export function getPickablePoolProxies(
+  proxies: ProxyPoolEntry[],
+  maxAccountsPerProxy: number,
+  opts: PickablePoolOptions = {}
+): ProxyPoolEntry[] {
+  const cap = Math.max(1, Number(maxAccountsPerProxy) || 5)
+  const currentAccountId = opts.currentAccountId || ""
+  const currentServer = (opts.currentServer || "").trim()
+
+  const isOwnedByCurrent = (p: ProxyPoolEntry): boolean => {
+    if (currentServer && p.server === currentServer) return true
+    if (currentAccountId && p.assigned_accounts?.some((a) => a.id === currentAccountId)) {
+      return true
+    }
+    return false
+  }
+
+  return proxies
+    .filter((p) => {
+      if (!isProxyEligible(p)) return false
+      const bound = p.assigned_accounts?.length ?? 0
+      return bound < cap || isOwnedByCurrent(p)
+    })
+    .sort((a, b) => {
+      const boundDiff = (a.assigned_accounts?.length ?? 0) - (b.assigned_accounts?.length ?? 0)
+      if (boundDiff !== 0) return boundDiff
+      const okRankA = a.status?.ok === true ? 0 : 1
+      const okRankB = b.status?.ok === true ? 0 : 1
+      if (okRankA !== okRankB) return okRankA - okRankB
+      const scoreA = typeof a.status?.quality_score === "number" ? a.status.quality_score : -1
+      const scoreB = typeof b.status?.quality_score === "number" ? b.status.quality_score : -1
+      if (scoreA !== scoreB) return scoreB - scoreA
+      const latA =
+        typeof a.status?.latency_ms === "number" ? a.status.latency_ms : Number.POSITIVE_INFINITY
+      const latB =
+        typeof b.status?.latency_ms === "number" ? b.status.latency_ms : Number.POSITIVE_INFINITY
+      if (latA !== latB) return latA - latB
+      return (a.name || a.server).localeCompare(b.name || b.server)
+    })
+}
+
+export function getVpnPoolProxies(proxies: ProxyPoolEntry[]): ProxyPoolEntry[] {
+  return proxies
+    .filter((p) => p.enabled !== false && p.status?.reachable !== false)
+    .sort((a, b) => {
+      const okRankA = a.status?.ok === true ? 0 : a.status?.reachable === true ? 1 : 2
+      const okRankB = b.status?.ok === true ? 0 : b.status?.reachable === true ? 1 : 2
+      if (okRankA !== okRankB) return okRankA - okRankB
+      const scoreA = typeof a.status?.quality_score === "number" ? a.status.quality_score : -1
+      const scoreB = typeof b.status?.quality_score === "number" ? b.status.quality_score : -1
+      if (scoreA !== scoreB) return scoreB - scoreA
+      const latA =
+        typeof a.status?.latency_ms === "number" ? a.status.latency_ms : Number.POSITIVE_INFINITY
+      const latB =
+        typeof b.status?.latency_ms === "number" ? b.status.latency_ms : Number.POSITIVE_INFINITY
+      if (latA !== latB) return latA - latB
+      return (a.name || a.server).localeCompare(b.name || b.server)
+    })
+}
+
 export async function copyToClipboard(text: string): Promise<void> {
   if (!text) throw new Error("Empty")
   if (navigator.clipboard && window.isSecureContext) {

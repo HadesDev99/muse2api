@@ -98,6 +98,7 @@ class RuntimeSettingsTests(unittest.TestCase):
                     "keepalive_disabled_accounts": True,
                     "keepalive_interval_min": 10,
                     "auto_relogin_batch_size": 8,
+                    "auto_relogin_concurrency": 6,
                     "auto_relogin_cooldown_hours": 3,
                     "save_media": False,
                     "media_retention_days": 7,
@@ -132,6 +133,9 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(s["auto_relogin_batch_size"], 8)
         self.assertEqual(app.CFG.auto_relogin_batch_size, 8)
         self.assertEqual(app._auto_relogin_batch_size(), 8)
+        self.assertEqual(s["auto_relogin_concurrency"], 6)
+        self.assertEqual(app.CFG.auto_relogin_concurrency, 6)
+        self.assertEqual(app._auto_relogin_concurrency(), 6)
         self.assertEqual(s["auto_relogin_cooldown_hours"], 3)
         self.assertEqual(app.CFG.auto_relogin_cooldown_hours, 3)
         self.assertEqual(app._auto_relogin_cooldown_sec(), 10800)
@@ -185,11 +189,13 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(app.GEN_LOCK.limit, 12)
         self.assertEqual(reloaded.snapshot()["keepalive_interval_min"], 10)
         self.assertEqual(reloaded.snapshot()["auto_relogin_batch_size"], 8)
+        self.assertEqual(reloaded.snapshot()["auto_relogin_concurrency"], 6)
         self.assertEqual(reloaded.snapshot()["auto_relogin_cooldown_hours"], 3)
 
         for field_name, bad_vals in (
             ("keepalive_interval_min", (0, 1441)),
             ("auto_relogin_batch_size", (0, 51)),
+            ("auto_relogin_concurrency", (0, 11)),
             ("auto_relogin_cooldown_hours", (0, 169)),
         ):
             for bad_val in bad_vals:
