@@ -196,6 +196,9 @@ export interface ProxyPoolStatus {
   muse_reachable?: boolean | null
   muse_geo_ok?: boolean | null
   latency_ms?: number | null
+  quality_score?: number | null
+  quality_grade?: "A" | "B" | "C" | "D" | "F" | string | null
+  recent_fails?: number | null
   error?: string | null
   checked_at?: number | null
   auto_disabled?: boolean | null
@@ -261,6 +264,8 @@ export interface VpnConnectStatus {
   added_count?: number
   ok_count?: number
   auto_disabled_count?: number
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
   needs_reauth?: boolean
   errors?: string[]
   proxies?: ProxyPoolEntry[]
@@ -289,6 +294,8 @@ export interface ProxyPoolResponse {
   tested_count?: number
   auto_disabled_count?: number
   auto_disabled?: string[]
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
   migrated_accounts?: Array<{
     account_id: string
     label: string

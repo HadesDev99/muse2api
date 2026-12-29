@@ -211,6 +211,7 @@ const VI = {
   status_stopped: "Chưa chạy",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Tự loại bỏ",
+  proxy_score_tip: "Điểm chất lượng {score}/100 (hạng {grade}): tính theo độ trễ, khớp quốc gia hai nguồn và độ ổn định",
   kind_video: "Video",
   kind_image: "Ảnh",
 
@@ -757,6 +758,7 @@ const VI = {
   toast_vpn_synced_refreshed: "Đã tự làm mới phiên và đồng bộ tài khoản VPN",
   toast_vpn_updated: "Đã cập nhật thông tin tài khoản VPN",
   toast_vpn_generated: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP)",
+  toast_vpn_generated_scored: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP, điểm TB {score}/100)",
   confirm_delete_vpn: "Xóa tài khoản VPN \"{name}\" và {n} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
   confirm_delete_vpn_bulk: "Xóa {accounts} tài khoản VPN đã chọn và toàn bộ {proxies} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
   toast_vpn_deleted_summary: "Đã xóa {accounts} tài khoản VPN và {proxies} proxy",
@@ -1061,6 +1063,7 @@ const EN: Record<TextKey, string> = {
   status_stopped: "Stopped",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Auto-disabled",
+  proxy_score_tip: "Quality score {score}/100 (grade {grade}): based on latency, dual-source geo match, and stability",
   kind_video: "Video",
   kind_image: "Image",
 
@@ -1594,6 +1597,7 @@ const EN: Record<TextKey, string> = {
   toast_vpn_synced_refreshed: "Auto-refreshed session and synced VPN account",
   toast_vpn_updated: "VPN account updated",
   toast_vpn_generated: "Created {added} proxies ({ok} passed IP check)",
+  toast_vpn_generated_scored: "Created {added} proxies ({ok} passed IP check, avg score {score}/100)",
   confirm_delete_vpn: "Delete VPN account \"{name}\" and its {n} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
   confirm_delete_vpn_bulk: "Delete {accounts} selected VPN accounts and all {proxies} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
   toast_vpn_deleted_summary: "Deleted {accounts} VPN account(s) and {proxies} proxy(ies)",

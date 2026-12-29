@@ -21,7 +21,12 @@ os.environ.update(
 
 from muse2api import app  # noqa: E402
 from muse2api.config import Config  # noqa: E402
-from muse2api.proxy_pool import ProxyPoolError, ProxyPoolManager, parse_and_normalize_wg_conf  # noqa: E402
+from muse2api.proxy_pool import (  # noqa: E402
+    ProxyPoolError,
+    ProxyPoolManager,
+    parse_and_normalize_wg_conf,
+    score_proxy_status,
+)
 import requests  # noqa: E402
 from test_invites import QueryClient  # noqa: E402
 
@@ -638,6 +643,69 @@ class ProxyPoolManagerTests(unittest.TestCase):
         ):
             self.assertEqual(self.mgr.recover_auto_disabled(), [])
         probe_mock.assert_not_called()
+
+    def test_proxy_quality_scoring_recent_fails_decay_and_scheduler_ranking(self):
+        # 1. Pure score tiers: fast clean A, slower B/C, geo mismatch penalty, Muse /access bonus, failed F
+        self.assertEqual(score_proxy_status({"ok": False, "quality_ok": False}), (0, "F"))
+        sc_fast, gr_fast = score_proxy_status({"ok": True, "latency_ms": 600, "country": "US", "cf_country": "US"})
+        self.assertEqual((sc_fast, gr_fast), (100, "A"))
+        sc_mid, gr_mid = score_proxy_status({"ok": True, "latency_ms": 1800, "country": "GB", "cf_country": "GB"})
+        self.assertEqual(gr_mid, "B")
+        self.assertTrue(70 <= sc_mid < 85)
+        sc_slow, gr_slow = score_proxy_status({"ok": True, "latency_ms": 3400, "country": "US", "cf_country": "US"})
+        self.assertEqual(gr_slow, "C")
+        sc_geo, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "CA"})
+        sc_same, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US"})
+        self.assertLess(sc_geo, sc_same)
+        sc_bonus, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US", "muse_geo_ok": True})
+        self.assertEqual(sc_bonus, min(100, sc_same + 5))
+
+        # 2. Stable proxy beats slightly faster flapping proxy in pick_proxy
+        e_flap = self.mgr.add_http_or_socks("http://10.0.0.51:10001", name="ss-flap")
+        e_steady = self.mgr.add_http_or_socks("http://10.0.0.52:10002", name="ss-steady")
+        e_flap["status"] = {
+            "ok": True,
+            "quality_ok": True,
+            "latency_ms": 900,
+            "country": "US",
+            "cf_country": "US",
+            "recent_fails": 2,
+            "quality_score": 78,
+            "quality_grade": "B",
+        }
+        e_steady["status"] = {
+            "ok": True,
+            "quality_ok": True,
+            "latency_ms": 1100,
+            "country": "US",
+            "cf_country": "US",
+            "recent_fails": 0,
+            "quality_score": 94,
+            "quality_grade": "A",
+        }
+        picked = self.mgr.pick_proxy([], allow_sharing=True)
+        self.assertEqual(picked["id"], e_steady["id"])
+
+        # 3. Clean pass decays recent_fails and updates quality_score; public_entry backfills legacy statuses
+        us_ip = MagicMock(status_code=200, content=b'{"ip":"72.1.1.9","country":"US"}')
+        us_ip.json.return_value = {"ip": "72.1.1.9", "country": "US"}
+        us_cf = MagicMock(status_code=200, text="loc=US\n")
+        muse_200 = MagicMock(status_code=200, text="ok")
+        with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]):
+            r_heal = self.mgr.test_entry(e_flap["id"])
+        self.assertEqual(r_heal["status"]["recent_fails"], 1)
+        self.assertIn(r_heal["status"]["quality_grade"], ("A", "B"))
+        self.assertGreater(r_heal["status"]["quality_score"], 70)
+
+        legacy = self.mgr.add_http_or_socks("http://10.0.0.53:10003", name="ss-legacy")
+        legacy["status"] = {"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US"}
+        pub = self.mgr.public_entry(legacy, [])
+        self.assertEqual(pub["status"]["quality_grade"], "A")
+        self.assertGreaterEqual(pub["status"]["quality_score"], 85)
+
+        summary = app._summarize_proxy_tests([e_steady, legacy])
+        self.assertIsNotNone(summary["avg_score"])
+        self.assertEqual(summary["grade_counts"].get("A"), 2)
 
 
 class ProxyPoolRouteTests(unittest.TestCase):

@@ -103,6 +103,68 @@ def is_proxy_quality_eligible(entry: dict) -> bool:
     return True
 
 
+def score_proxy_status(status: dict | None) -> tuple[int, str]:
+    """Compute a 0 to 100 quality score and grade (A/B/C/D/F) from measured probe signals."""
+    st = status or {}
+    if st.get("ok") is not True or st.get("quality_ok") is False:
+        return 0, "F"
+
+    score = 100
+    lat = st.get("latency_ms")
+    if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
+        if lat <= 800:
+            pass
+        elif lat <= 1500:
+            score -= int(round((lat - 800) * 15 / 700))
+        elif lat <= 2500:
+            score -= 15 + int(round((lat - 1500) * 20 / 1000))
+        elif lat <= 4000:
+            score -= 35 + int(round((lat - 2500) * 20 / 1500))
+        else:
+            score -= 60
+    else:
+        score -= 10
+
+    cc = str(st.get("country") or "").strip().upper()
+    cf_cc = str(st.get("cf_country") or "").strip().upper()
+    if not cf_cc:
+        score -= 8
+    elif cc and cf_cc != cc:
+        score -= 10
+
+    if st.get("muse_geo_ok") is True:
+        score += 5
+
+    recent_fails = int(st.get("recent_fails") or 0)
+    if recent_fails > 0:
+        score -= min(25, recent_fails * 10)
+
+    score = max(1, min(100, score))
+    if score >= 85:
+        grade = "A"
+    elif score >= 70:
+        grade = "B"
+    elif score >= 50:
+        grade = "C"
+    else:
+        grade = "D"
+    return score, grade
+
+
+def _apply_proxy_score(status: dict, prev_status: dict | None = None) -> dict:
+    """Update rolling recent_fails counter and attach quality_score/quality_grade onto status."""
+    prev_fails = int((prev_status or {}).get("recent_fails") or 0)
+    if status.get("ok") is True and status.get("quality_ok") is not False:
+        recent_fails = max(0, prev_fails - 1)
+    else:
+        recent_fails = min(5, prev_fails + 1)
+    status["recent_fails"] = recent_fails
+    sc, gr = score_proxy_status(status)
+    status["quality_score"] = sc
+    status["quality_grade"] = gr
+    return status
+
+
 class ProxyPoolError(ValueError):
     """Domain validation or runtime error in the Proxy Pool."""
 
@@ -888,6 +950,11 @@ class ProxyPoolManager:
             ap = a.get("proxy") or {}
             if isinstance(ap, dict) and ap.get("server") == server:
                 bound.append({"id": a.get("id"), "label": a.get("label") or a.get("id")})
+        st = dict(entry.get("status") or {})
+        if st.get("ok") is not None and "quality_score" not in st:
+            sc, gr = score_proxy_status(st)
+            st["quality_score"] = sc
+            st["quality_grade"] = gr
         return {
             "id": entry.get("id"),
             "kind": entry.get("kind") or "http",
@@ -901,7 +968,7 @@ class ProxyPoolManager:
             "enabled": entry.get("enabled", True),
             "running": self.is_running(entry["id"]) if entry.get("kind") == "wireguard" else bool(entry.get("enabled", True)),
             "created_at": entry.get("created_at"),
-            "status": dict(entry.get("status") or {}),
+            "status": st,
             "assigned_accounts": bound,
             "vpn_account_id": entry.get("vpn_account_id") or "",
             "vpn_provider": entry.get("vpn_provider") or "",
@@ -1119,6 +1186,7 @@ class ProxyPoolManager:
             })
             if quality_code == "muse_geo_blocked":
                 prev_st["muse_geo_ok"] = False
+            _apply_proxy_score(prev_st, prev_status=target.get("status"))
             target["status"] = prev_st
             if disable and target.get("enabled", True):
                 target["enabled"] = False
@@ -1223,6 +1291,7 @@ class ProxyPoolManager:
                             "Proxy %s (%s) auto-disabled after IP quality check failed: %s",
                             target.get("name"), target.get("server"), status.get("error"),
                         )
+                    _apply_proxy_score(status, prev_status=target.get("status"))
                     target["status"] = status
                     self._save()
                     result = target
@@ -1347,21 +1416,25 @@ class ProxyPoolManager:
                         continue
                     changed = True
                     if status.get("ok") is True:
+                        _apply_proxy_score(status, prev_status=target.get("status"))
                         target["enabled"] = True
                         target["status"] = status
                         recovered.append(target)
                         log.info(
-                            "Proxy %s (%s) auto-recovered (exit=%s %s, %sms)",
+                            "Proxy %s (%s) auto-recovered (exit=%s %s, %sms, score=%s/%s)",
                             target.get("name"),
                             target.get("server"),
                             status.get("exit_ip") or "?",
                             status.get("country") or "?",
                             status.get("latency_ms"),
+                            status.get("quality_score"),
+                            status.get("quality_grade"),
                         )
                     else:
                         status["auto_disabled"] = True
                         if self._is_recoverable_status(status):
                             status["recovery_attempts"] = prev_attempts + 1
+                        _apply_proxy_score(status, prev_status=target.get("status"))
                         target["status"] = status
                 if changed:
                     self._save()
@@ -1399,9 +1472,14 @@ class ProxyPoolManager:
             st = entry.get("status") or {}
             ok_val = st.get("ok")
             rank = 0 if ok_val is True else 1
+            q_score = (
+                int(st["quality_score"])
+                if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
+                else (score_proxy_status(st)[0] if ok_val is True else 0)
+            )
             lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
             used = usage.get(entry.get("server") or "", 0)
-            return (used if allow_sharing else 0, rank, lat, entry.get("created_at") or 0)
+            return (used if allow_sharing else 0, rank, -q_score, lat, entry.get("created_at") or 0)
 
         candidates = [
             e for e in self.entries
@@ -1460,9 +1538,14 @@ class ProxyPoolManager:
                     continue
                 st = e.get("status") or {}
                 rank = 0 if st.get("ok") is True else 1
+                q_score = (
+                    int(st["quality_score"])
+                    if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
+                    else (score_proxy_status(st)[0] if st.get("ok") is True else 0)
+                )
                 lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
                 created_at = int(e.get("created_at") or 0)
-                eligible.append((e, cfg, rank, lat, created_at))
+                eligible.append((e, cfg, rank, -q_score, lat, created_at))
 
         assigned: list[dict] = []
         batch_updates: list[tuple[str, dict]] = []
@@ -1470,12 +1553,12 @@ class ProxyPoolManager:
             old_srv = "" if only_unassigned else str((acc.get("proxy") or {}).get("server") or "").strip()
             best = None
             best_key = None
-            for e, cfg, rank, lat, created_at in eligible:
+            for e, cfg, rank, neg_score, lat, created_at in eligible:
                 srv = cfg["server"]
                 eff_used = usage.get(srv, 0) - (1 if (not only_unassigned and srv == old_srv) else 0)
                 if eff_used >= cap:
                     continue
-                key = (eff_used if allow_sharing else 0, rank, lat, created_at)
+                key = (eff_used if allow_sharing else 0, rank, neg_score, lat, created_at)
                 if best_key is None or key < best_key:
                     best_key = key
                     best = (e, cfg)

@@ -118,7 +118,8 @@ from muse2api.store import (
 from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from muse2api.proxy import MAX_ACCOUNTS_PER_PROXY, normalize_server, proxy_capacity_error, public_proxy, request_proxy_context, split_proxy_url
 from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
-                        guess_timezone, is_proxy_quality_eligible)
+                        guess_timezone, is_proxy_quality_eligible,
+                        score_proxy_status)
 from muse2api.vpn_providers import (
     PROTON_DEFAULT_PLUS_MAX,
     PROTON_MAX_BATCH,
@@ -9020,14 +9021,19 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             _, verify_meta = await asyncio.to_thread(_verify_added_proxies, added)
         ok_count = int(verify_meta.get("ok_count") or 0)
         disabled_count = int(verify_meta.get("auto_disabled_count") or 0)
+        avg_score = verify_meta.get("avg_score")
+        grade_counts = verify_meta.get("grade_counts") or {}
         pub = vpn_accounts.public_account(saved, proxy_pool.entries)
-        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP)"
+        score_note = f", điểm TB {avg_score}/100" if avg_score is not None else ""
+        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP{score_note})"
         return {
             "ok": True,
             "vpn_account": pub,
             "added_count": len(added),
             "ok_count": ok_count,
             "auto_disabled_count": disabled_count,
+            "avg_score": avg_score,
+            "grade_counts": grade_counts,
             "errors": errors,
             "message": msg,
         }
@@ -9446,17 +9452,31 @@ async def delete_vpn_account(
 
 
 def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
-    """Build test counts and optionally reconcile accounts off auto-disabled proxies."""
+    """Build test counts, quality score summary, and optionally reconcile accounts off bad proxies."""
     ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
     disabled_ids = [
         e["id"] for e in tested
         if (e.get("status") or {}).get("auto_disabled") is True
     ]
+    scores: list[int] = []
+    grade_counts: dict[str, int] = {}
+    for e in tested:
+        st = e.get("status") or {}
+        if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool):
+            sc = int(st["quality_score"])
+            gr = str(st.get("quality_grade") or score_proxy_status(st)[1])
+        else:
+            sc, gr = score_proxy_status(st)
+        scores.append(sc)
+        grade_counts[gr] = grade_counts.get(gr, 0) + 1
+    avg_score = int(round(sum(scores) / len(scores))) if scores else None
     out: dict = {
         "tested_count": len(tested),
         "ok_count": ok_count,
         "auto_disabled_count": len(disabled_ids),
         "auto_disabled": disabled_ids,
+        "avg_score": avg_score,
+        "grade_counts": grade_counts,
     }
     if reconcile:
         reconciled = _reconcile_disabled_proxies(disabled_ids) if disabled_ids else {
