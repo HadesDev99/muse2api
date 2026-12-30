@@ -151,14 +151,38 @@ function accountBlockLabel(
 
 export function getProxyStatusMeta(
   account: Account,
-  tr: (key: TextKey) => string
-): { label: string; tone: "muted" | "ok" | "bad" } | null {
+  tr: (key: TextKey) => string,
+  matchedProxy?: ProxyPoolEntry
+): { label: string; tone: "bad"; checkedAt?: number | null } | null {
   if (!account.proxy) return null
-  const st = account.proxy_status
-  if (!st?.checked_at) return { label: tr("proxy_untested"), tone: "muted" }
-  if (st.proxy_reachable === true) return { label: tr("proxy_reachable"), tone: "ok" }
-  if (st.proxy_reachable === false) return { label: tr("proxy_failed"), tone: "bad" }
-  return { label: tr("proxy_unconfirmed"), tone: "muted" }
+  const accSt = account.proxy_status
+  const accAt = Number(accSt?.checked_at || 0)
+  const poolSt = matchedProxy?.status
+  const poolAt = Number(poolSt?.checked_at || 0)
+
+  if (matchedProxy) {
+    if (matchedProxy.kind === "wireguard" && matchedProxy.enabled !== false && matchedProxy.running === false) {
+      return { label: tr("proxy_failed"), tone: "bad", checkedAt: poolAt || null }
+    }
+    if (matchedProxy.enabled === false && poolSt?.auto_disabled === true) {
+      return { label: tr("proxy_failed"), tone: "bad", checkedAt: poolAt || null }
+    }
+    const poolBad = poolSt?.ok === false || poolSt?.quality_ok === false
+    const poolGood = poolSt?.ok === true && poolSt?.quality_ok !== false
+    if (poolBad && (poolAt >= accAt || accSt?.proxy_reachable !== true)) {
+      return { label: tr("proxy_failed"), tone: "bad", checkedAt: poolAt || null }
+    }
+    if (accAt > 0 && accSt?.proxy_reachable === false) {
+      if (poolGood && poolAt > accAt) return null
+      return { label: tr("proxy_failed"), tone: "bad", checkedAt: accAt }
+    }
+    return null
+  }
+
+  if (accAt > 0 && accSt?.proxy_reachable === false) {
+    return { label: tr("proxy_failed"), tone: "bad", checkedAt: accAt }
+  }
+  return null
 }
 
 export function PoolTab({
@@ -1300,8 +1324,8 @@ export function PoolTab({
               </TableRow>
             ) : (
               slice.map((a) => {
-                const pxMeta = getProxyStatusMeta(a, tr)
                 const matchedProxy = a.proxy?.server ? proxyByServer.get(a.proxy.server) : undefined
+                const pxMeta = getProxyStatusMeta(a, tr, matchedProxy)
                 const proxyDisplay = matchedProxy
                   ? `${matchedProxy.name}${matchedProxy.status?.country ? ` (${matchedProxy.status.country})` : ""}`
                   : a.proxy?.server || tr("proxy_default")
@@ -1348,14 +1372,8 @@ export function PoolTab({
                         </span>
                         {pxMeta && (
                           <span
-                            title={a.proxy_status?.checked_at ? fmtTime(a.proxy_status.checked_at) : ""}
-                            className={
-                              pxMeta.tone === "ok"
-                                ? "text-emerald-600 dark:text-emerald-400 shrink-0"
-                                : pxMeta.tone === "bad"
-                                  ? "text-red-500 shrink-0"
-                                  : "text-muted-foreground shrink-0"
-                            }
+                            title={pxMeta.checkedAt ? fmtTime(pxMeta.checkedAt) : ""}
+                            className="text-red-500 shrink-0"
                           >
                             ({pxMeta.label})
                           </span>

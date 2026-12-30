@@ -44,6 +44,7 @@ interface VpnAccountsTabProps {
   vpnAccounts: VpnAccountEntry[]
   proxies?: ProxyPoolEntry[]
   vpnLoginAvailable?: boolean
+  autoSwitchProxy?: boolean
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
@@ -115,6 +116,7 @@ export function VpnAccountsTab({
   vpnAccounts,
   proxies = [],
   vpnLoginAvailable = true,
+  autoSwitchProxy = true,
   lang,
   api,
   tr,
@@ -492,7 +494,7 @@ export function VpnAccountsTab({
         )
       } else if (disabledCount > 0) {
         toast.warning(
-          tr("toast_vpn_deleted_disabled", {
+          tr(autoSwitchProxy ? "toast_vpn_deleted_disabled" : "toast_vpn_deleted_disabled_no_switch", {
             accounts: deletedAccounts,
             proxies: deletedProxies,
             disabled: disabledCount,
@@ -1334,12 +1336,12 @@ export function VpnAccountsTab({
             </DialogTitle>
             <DialogDescription className="pt-1 text-sm text-muted-foreground">
               {deleteTargets.length === 1
-                ? tr("confirm_delete_vpn", {
+                ? tr(autoSwitchProxy ? "confirm_delete_vpn" : "confirm_delete_vpn_no_switch", {
                     name: deleteTargets[0].label,
                     n: deleteTargets[0].proxy_count,
                   })
                 : deleteTargets.length > 1
-                  ? tr("confirm_delete_vpn_bulk", {
+                  ? tr(autoSwitchProxy ? "confirm_delete_vpn_bulk" : "confirm_delete_vpn_bulk_no_switch", {
                       accounts: deleteTargets.length,
                       proxies: deleteTargets.reduce((sum, a) => sum + (a.proxy_count || 0), 0),
                     })

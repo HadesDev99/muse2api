@@ -9,6 +9,7 @@ import asyncio
 import base64
 import binascii
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.util
 import hashlib
@@ -572,6 +573,210 @@ class NoiseFallbackError(Exception):
     """Pre-submit protocol error eligible for browser fallback in auto mode."""
 
 
+_FALCO_CACHE_LOCK = threading.Lock()
+_FALCO_CACHE: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+_FALCO_IDENTITY_TTL_SEC = 6 * 3600.0
+_FALCO_PAGE_SESSION_TTL_SEC = 1800.0
+_FALCO_MAX_INFLIGHT = 64
+_FALCO_INFLIGHT = 0
+_FALCO_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _falco_enabled() -> bool:
+    return (os.environ.get("MUSE2API_FALCO") or "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _falco_cache_evict(account_id: str | None = None) -> None:
+    with _FALCO_CACHE_LOCK:
+        if not account_id:
+            _FALCO_CACHE.clear()
+        else:
+            for k in [k for k in _FALCO_CACHE if k[0] == account_id]:
+                _FALCO_CACHE.pop(k, None)
+
+
+def _falco_try_acquire_slot() -> bool:
+    global _FALCO_INFLIGHT
+    with _FALCO_CACHE_LOCK:
+        if _FALCO_INFLIGHT >= _FALCO_MAX_INFLIGHT:
+            return False
+        _FALCO_INFLIGHT += 1
+        return True
+
+
+def _falco_release_slot() -> None:
+    global _FALCO_INFLIGHT
+    with _FALCO_CACHE_LOCK:
+        _FALCO_INFLIGHT = max(0, _FALCO_INFLIGHT - 1)
+
+
+def _get_falco_executor() -> ThreadPoolExecutor:
+    global _FALCO_EXECUTOR
+    with _FALCO_CACHE_LOCK:
+        if _FALCO_EXECUTOR is None:
+            _FALCO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="muse-falco")
+        return _FALCO_EXECUTOR
+
+
+def _parse_falco_identity(data: Any, now: float | None = None) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    user = data.get("user")
+    if not isinstance(user, dict) or user.get("kind") != "user" or not user.get("identifier"):
+        return None
+    ts = time.monotonic() if now is None else now
+    ttl_ms = data.get("policyTtlMs")
+    ttl_sec = _FALCO_IDENTITY_TTL_SEC
+    if isinstance(ttl_ms, (int, float)) and ttl_ms > 60_000:
+        ttl_sec = min(_FALCO_IDENTITY_TTL_SEC, float(ttl_ms) / 1000.0)
+    return {
+        "user": {
+            "kind": "user",
+            "identifier": str(user["identifier"]),
+            **({"claims": list(user["claims"])} if isinstance(user.get("claims"), list) else {}),
+        },
+        "machineId": str(data.get("machineId") or "not_set"),
+        "fetched_at": ts,
+        "ttl_sec": ttl_sec,
+        "falco_session_id": str(uuid.uuid4()),
+        "app_session_id": str(uuid.uuid4()),
+        "session_started_at": ts,
+        "loaded_sent": False,
+    }
+
+
+def build_falco_chat_batch(
+    identity: dict,
+    vm_id: str,
+    *,
+    thread_id: str | None = None,
+    include_page_load: bool = False,
+    timezone: str = "America/Los_Angeles",
+    now_ms: int | None = None,
+) -> dict:
+    """Build schema-accurate muse.ai /api/falco interaction events matching real web chat."""
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    clean_vm = str(vm_id or "").strip()
+    vm_host = f"{clean_vm}.metaaivm.com" if clean_vm else ""
+    app_sid = str(identity.get("app_session_id") or uuid.uuid4())
+    tz = str(timezone or "America/Los_Angeles").strip() or "America/Los_Angeles"
+    events: list[dict] = []
+
+    if include_page_load:
+        load_pl = {
+            "metadata": json.dumps({"surface": "app_load"}, separators=(",", ":")),
+            "referrer": "",
+            "session_id": app_sid,
+            "uri": "https://muse.ai/thread/new",
+            "action_target": "app_root",
+            "action_type": "page_load",
+            "event_name": "hatch_page_load",
+            "trace_policy_referrer": "",
+            "device_locale": "en-US",
+            "client_timezone": tz,
+        }
+        events.append({
+            "event": "hatch_web_interaction",
+            "timeInMs": ts_ms - 2400,
+            "rate": 1,
+            "payload": json.dumps(load_pl, separators=(",", ":")),
+        })
+        imp_pl: dict = {
+            "is_cvm": False,
+            "metadata": json.dumps({"surface": "chat", "screen": "thread_draft"}, separators=(",", ":")),
+            "referrer": "",
+            "session_id": app_sid,
+            "uri": "https://muse.ai/thread/new",
+            "action_target": "chat_page",
+            "action_type": "vpv_impression",
+            "event_name": "chat_page_impression",
+            "device_locale": "en-US",
+            "client_timezone": tz,
+        }
+        if clean_vm:
+            imp_pl["vm_hostname"] = vm_host
+            imp_pl["vm_id"] = clean_vm
+        events.append({
+            "event": "hatch_web_impression",
+            "timeInMs": ts_ms - 1100,
+            "rate": 1,
+            "payload": json.dumps(imp_pl, separators=(",", ":")),
+        })
+
+    clean_tid = str(thread_id or "").strip()
+    is_new = not bool(clean_tid)
+    screen = "thread_draft" if is_new else "thread_chat"
+    uri = "https://muse.ai/thread/new" if is_new else f"https://muse.ai/thread/{clean_tid}"
+    send_meta = {
+        "surface": "chat",
+        "subsurface": "composer",
+        "screen": screen,
+        "is_primary_thread": False,
+        "is_new_thread": is_new,
+        "is_reply": False,
+        "has_browser_tab": False,
+    }
+    send_pl: dict = {
+        "is_cvm": False,
+        "metadata": json.dumps(send_meta, separators=(",", ":")),
+        "referrer": "",
+        "session_id": app_sid,
+        "uri": uri,
+        "action_target": "send_button",
+        "action_type": "click",
+        "event_name": "chat_send_message",
+        "trace_policy_referrer": "",
+        "device_locale": "en-US",
+        "client_timezone": tz,
+    }
+    if clean_vm:
+        send_pl["vm_hostname"] = vm_host
+        send_pl["vm_id"] = clean_vm
+    events.append({
+        "event": "hatch_web_interaction",
+        "timeInMs": ts_ms,
+        "rate": 1,
+        "payload": json.dumps(send_pl, separators=(",", ":")),
+    })
+
+    return {
+        "sessionId": str(identity.get("falco_session_id") or uuid.uuid4()),
+        "user": identity["user"],
+        "machineId": str(identity.get("machineId") or "not_set"),
+        "events": events,
+    }
+
+
+def _falco_checkout_state(ckey: tuple[str, str], now: float) -> tuple[dict | None, bool]:
+    """Return (cached_identity_or_None, include_page_load) and rotate virtual page session every 30m."""
+    with _FALCO_CACHE_LOCK:
+        entry = _FALCO_CACHE.get(ckey)
+        if not entry:
+            return None, True
+        if (now - entry["fetched_at"]) >= entry["ttl_sec"]:
+            _FALCO_CACHE.pop(ckey, None)
+            return None, True
+        _FALCO_CACHE.move_to_end(ckey)
+        if (now - entry["session_started_at"]) >= _FALCO_PAGE_SESSION_TTL_SEC:
+            entry["falco_session_id"] = str(uuid.uuid4())
+            entry["app_session_id"] = str(uuid.uuid4())
+            entry["session_started_at"] = now
+            entry["loaded_sent"] = False
+        include_load = not entry["loaded_sent"]
+        entry["loaded_sent"] = True
+        return dict(entry), include_load
+
+
+def _falco_store_state(ckey: tuple[str, str], entry: dict) -> dict:
+    with _FALCO_CACHE_LOCK:
+        entry["loaded_sent"] = True
+        _FALCO_CACHE[ckey] = entry
+        _FALCO_CACHE.move_to_end(ckey)
+        while len(_FALCO_CACHE) > _TOKEN_CACHE_MAX:
+            _FALCO_CACHE.popitem(last=False)
+        return dict(entry)
+
+
 def invalidate_token_cache(account_id: str | None = None):
     with _TOKEN_CACHE_LOCK:
         if not account_id:
@@ -586,6 +791,7 @@ def invalidate_token_cache(account_id: str | None = None):
                 # Handle direct test mutations of _TOKEN_CACHE that bypassed _token_cache_set_locked.
                 for k in [k for k in _TOKEN_CACHE if k[0] == account_id]:
                     _TOKEN_CACHE.pop(k, None)
+    _falco_cache_evict(account_id)
     close_warm_connections(account_id)
     try:
         from muse2api import rust_bridge
@@ -842,11 +1048,141 @@ class NoiseClient:
             "Cookie": ck_str,
         }
 
+    def _client_timezone(self) -> str:
+        resolver = getattr(self.engine, "timezone_resolver", None)
+        if callable(resolver):
+            try:
+                tz = str(resolver(self.proxy) or "").strip()
+                if tz:
+                    return tz
+            except Exception:
+                pass
+        return "America/Los_Angeles"
+
+    def _send_falco_turn_sync(self, vm_id: str, thread_id: str | None = None) -> bool:
+        """Best-effort sync Falco turn telemetry using server-issued user claims from GET /api/falco."""
+        from muse2api.engine import _muse_http_request
+        ckey = self._cache_key()
+        now = time.monotonic()
+        hdrs = self._http_headers()
+        with request_proxy_context(self.proxy) as proxy_options:
+            proxies = proxy_options.get("proxies")
+            ident, include_load = _falco_checkout_state(ckey, now)
+            if ident is None:
+                rg = _muse_http_request(
+                    "GET", "https://muse.ai/api/falco",
+                    headers=hdrs, timeout=8, allow_redirects=False, proxies=proxies,
+                )
+                if rg.status_code != 200:
+                    return False
+                parsed = _parse_falco_identity(rg.json(), now=now)
+                if parsed is None:
+                    return False
+                ident = _falco_store_state(ckey, parsed)
+                include_load = True
+            batch = build_falco_chat_batch(
+                ident,
+                vm_id,
+                thread_id=thread_id,
+                include_page_load=include_load,
+                timezone=self._client_timezone(),
+            )
+            rp = _muse_http_request(
+                "POST", "https://muse.ai/api/falco",
+                headers={**hdrs, "Content-Type": "application/json"},
+                json=batch, timeout=8, allow_redirects=False, proxies=proxies,
+            )
+            if rp.status_code in (401, 403):
+                _falco_cache_evict(ckey[0])
+                return False
+            return rp.status_code == 200
+
+    async def _send_falco_turn_async(self, vm_id: str, thread_id: str | None = None) -> bool:
+        """Best-effort async Falco turn telemetry over pooled curl_cffi AsyncSession."""
+        from muse2api.engine import _amuse_http_request
+        ckey = self._cache_key()
+        now = time.monotonic()
+        hdrs = self._http_headers()
+        proxies = cffi_request_proxies(self.proxy)
+        ident, include_load = _falco_checkout_state(ckey, now)
+        if ident is None:
+            rg = await _amuse_http_request(
+                "GET", "https://muse.ai/api/falco",
+                headers=hdrs, timeout=8, allow_redirects=False, proxies=proxies,
+            )
+            if rg.status_code != 200:
+                return False
+            parsed = _parse_falco_identity(rg.json(), now=now)
+            if parsed is None:
+                return False
+            ident = _falco_store_state(ckey, parsed)
+            include_load = True
+        batch = build_falco_chat_batch(
+            ident,
+            vm_id,
+            thread_id=thread_id,
+            include_page_load=include_load,
+            timezone=self._client_timezone(),
+        )
+        rp = await _amuse_http_request(
+            "POST", "https://muse.ai/api/falco",
+            headers={**hdrs, "Content-Type": "application/json"},
+            json=batch, timeout=8, allow_redirects=False, proxies=proxies,
+        )
+        if rp.status_code in (401, 403):
+            _falco_cache_evict(ckey[0])
+            return False
+        return rp.status_code == 200
+
+    def _schedule_falco_sync(self, vm_id: str, thread_id: str | None = None) -> None:
+        if not vm_id or not _falco_enabled():
+            return
+        from muse2api.engine import _requests_is_patched
+        if _requests_is_patched("post")[0] or _requests_is_patched("get")[0]:
+            return
+        if not _falco_try_acquire_slot():
+            return
+
+        def _run():
+            try:
+                self._send_falco_turn_sync(vm_id, thread_id=thread_id)
+            except Exception:
+                pass
+            finally:
+                _falco_release_slot()
+
+        try:
+            _get_falco_executor().submit(_run)
+        except Exception:
+            _falco_release_slot()
+
+    def _schedule_falco_async(self, vm_id: str, thread_id: str | None = None) -> None:
+        if not vm_id or not _falco_enabled():
+            return
+        from muse2api.engine import _requests_is_patched
+        if _requests_is_patched("post")[0] or _requests_is_patched("get")[0]:
+            return
+        if not _falco_try_acquire_slot():
+            return
+
+        async def _run():
+            try:
+                await self._send_falco_turn_async(vm_id, thread_id=thread_id)
+            except Exception:
+                pass
+            finally:
+                _falco_release_slot()
+
+        try:
+            asyncio.create_task(_run())
+        except Exception:
+            _falco_release_slot()
+
     def _fetch_credentials(self, force_refresh: bool = False) -> dict:
         from muse2api.engine import (
             MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
             _format_proxy_error, _http_request_errors, _muse_http_request,
-            classify_auth_block_payload,
+            build_vm_wake_payload, classify_auth_block_payload,
         )
         ckey = self._cache_key()
         seeded_vm = None
@@ -938,7 +1274,7 @@ class NoiseClient:
                         rw = _muse_http_request(
                             "POST", "https://muse.ai/api/hatch/vm/wake",
                             headers={**self._http_headers(), "Content-Type": "application/json"},
-                            json={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+                            json=build_vm_wake_payload(vm_id, trigger="mount"),
                             timeout=10, allow_redirects=False, proxies=proxies,
                         )
                         if self.engine._harvest_response_cookies(rw, self.cookies, self.expires, ignore_deletions=True):
@@ -946,11 +1282,14 @@ class NoiseClient:
                     except Exception:
                         pass
 
+            token_body: dict = {"vmAddress": endpoint_url, "vmName": vm_id}
+            if force_refresh:
+                token_body["force_refresh"] = True
             try:
                 rt = _muse_http_request(
                     "POST", "https://muse.ai/api/hatch/token",
                     headers={**self._http_headers(), "Content-Type": "application/json"},
-                    json={"vmAddress": endpoint_url, "vmName": vm_id},
+                    json=token_body,
                     timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
                 )
             except _http_request_errors() as exc:
@@ -999,7 +1338,7 @@ class NoiseClient:
         from muse2api.engine import (
             MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
             _amuse_http_request, _format_proxy_error, _http_request_errors,
-            classify_auth_block_payload,
+            build_vm_wake_payload, classify_auth_block_payload,
         )
         ckey = self._cache_key()
         seeded_vm = None
@@ -1090,7 +1429,7 @@ class NoiseClient:
                     rw = await _amuse_http_request(
                         "POST", "https://muse.ai/api/hatch/vm/wake",
                         headers={**self._http_headers(), "Content-Type": "application/json"},
-                        json={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+                        json=build_vm_wake_payload(vm_id, trigger="mount"),
                         timeout=10, allow_redirects=False, proxies=proxies,
                     )
                     if self.engine._harvest_response_cookies(rw, self.cookies, self.expires, ignore_deletions=True):
@@ -1098,11 +1437,14 @@ class NoiseClient:
                 except Exception:
                     pass
 
+        token_body: dict = {"vmAddress": endpoint_url, "vmName": vm_id}
+        if force_refresh:
+            token_body["force_refresh"] = True
         try:
             rt = await _amuse_http_request(
                 "POST", "https://muse.ai/api/hatch/token",
                 headers={**self._http_headers(), "Content-Type": "application/json"},
-                json={"vmAddress": endpoint_url, "vmName": vm_id},
+                json=token_body,
                 timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
             )
         except _http_request_errors() as exc:
@@ -1147,7 +1489,7 @@ class NoiseClient:
         return creds
 
     def _open_ws(self, creds: dict):
-        from muse2api.engine import MuseGenerationError, MuseProxyError
+        from muse2api.engine import MUSE_CHROME_UA, MuseGenerationError, MuseProxyError
 
         params = [
             ("vm_id", creds["vm_id"]),
@@ -1165,8 +1507,11 @@ class NoiseClient:
             "timeout": 25,
             "origin": "https://muse.ai",
             "header": [
-                "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                f"User-Agent: {MUSE_CHROME_UA}",
                 "Accept-Language: en-US,en;q=0.9",
+                "Accept-Encoding: gzip, deflate, br, zstd",
+                "Cache-Control: no-cache",
+                "Pragma: no-cache",
             ],
         }
         if self.proxy:
@@ -1370,12 +1715,15 @@ class NoiseClient:
                 full = b"".join(entry[1][i] for i in range(total_chunks))
                 return decode_service_response(full)
 
-    def _send_req(self, verb: str, path: str, body: bytes = b"", service: int = 0) -> int:
+    def _send_req(self, verb: str, path: str, body: bytes = b"", service: int = 0,
+                  extra_headers: list[tuple[str, str]] | None = None) -> int:
         self._stream_id += 1
         sid = self._stream_id
         hdrs = []
         if verb != "GET":
             hdrs.append(("Content-Type", "application/json"))
+        if extra_headers:
+            hdrs.extend(extra_headers)
         hdrs.append(("x-request-id", str(uuid.uuid4())))
         hdrs.append(("x-app-id", "hatch-web"))
         hdrs.append(("Accept-Language", "en-US"))
@@ -1412,40 +1760,120 @@ class NoiseClient:
                 raise RuntimeError(f"Noise stream {sid} reset: {ev['reset']}")
         raise TimeoutError(f"Noise request {verb} {path} timed out")
 
-    def download_to_file(self, path: str, dest_path: str, timeout: float = 180.0) -> tuple[int, dict, int, str]:
-        """Stream binary response straight to disk to avoid buffering large MP4s in RAM."""
-        sid = self._send_req("GET", path, body=b"")
-        status = 0
-        hdr_map: dict[str, str] = {}
-        hasher = hashlib.sha256()
-        total = 0
+    @staticmethod
+    def _parse_content_range(val: str) -> tuple[int, int, int | None] | None:
+        m = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", str(val or ""), re.I)
+        if not m:
+            return None
+        start, end = int(m.group(1)), int(m.group(2))
+        if end < start:
+            return None
+        total = None if m.group(3) == "*" else int(m.group(3))
+        return start, end, total
+
+    def download_to_file(self, path: str, dest_path: str, timeout: float = 180.0,
+                         resume_state: dict | None = None) -> tuple[int, dict, int, str]:
+        """Stream binary response straight to disk, supporting HTTP Range resume across retries."""
+        state = resume_state if resume_state is not None else {}
+        resume_from = int(state.get("bytes_written") or 0)
+        extra_hdrs = [("Range", f"bytes={resume_from}-")] if resume_from > 0 else None
+        sid = self._send_req("GET", path, body=b"", extra_headers=extra_hdrs)
         deadline = time.monotonic() + timeout
-        with open(dest_path, "wb") as f:
-            while time.monotonic() < deadline:
-                ev = self._recv_frame(timeout=max(1.0, min(45.0, deadline - time.monotonic())))
+        f = None
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"timeout downloading {path}")
+                try:
+                    ev = self._recv_frame(timeout=max(0.5, min(20.0, rem)))
+                except (TimeoutError, websocket.WebSocketTimeoutException):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timeout downloading {path}") from None
+                    raise TimeoutError("download stream stalled (timeout)") from None
                 if ev["stream_id"] != sid:
                     continue
                 if ev["kind"] == "response":
                     r = ev["response"]
-                    status = r["status"]
-                    hdr_map = {k.lower(): v for k, v in r["headers"]}
+                    r_status = r["status"]
+                    r_hdrs = {k.lower(): v for k, v in r["headers"]}
+                    opened_resume = False
+                    if resume_from > 0:
+                        if r_status == 206:
+                            parsed = self._parse_content_range(r_hdrs.get("content-range", ""))
+                            etag_ok = (not state.get("etag") or not r_hdrs.get("etag")
+                                       or state.get("etag") == r_hdrs.get("etag"))
+                            disk_ok = os.path.isfile(dest_path) and os.path.getsize(dest_path) >= resume_from
+                            if parsed and parsed[0] == resume_from and etag_ok and disk_ok:
+                                f = open(dest_path, "r+b")
+                                f.truncate(resume_from)
+                                f.seek(resume_from)
+                                state["status"] = 200
+                                if parsed[2] is not None:
+                                    state["expected_total"] = parsed[2]
+                                if not state.get("etag") and r_hdrs.get("etag"):
+                                    state["etag"] = r_hdrs["etag"]
+                                if "content-type" not in state.get("headers", {}) and "content-type" in r_hdrs:
+                                    state.setdefault("headers", {})["content-type"] = r_hdrs["content-type"]
+                                opened_resume = True
+                            else:
+                                self._send_reset(sid)
+                                state.clear()
+                                raise RuntimeError("download range mismatch")
+                        elif r_status == 416:
+                            if state.get("expected_total") == resume_from and resume_from > 0:
+                                return 200, dict(state.get("headers") or {}), resume_from, state["hasher"].hexdigest()
+                            state.clear()
+                            raise RuntimeError("download range not satisfiable")
+                    if not opened_resume:
+                        state.clear()
+                        state["status"] = r_status
+                        state["headers"] = r_hdrs
+                        state["etag"] = r_hdrs.get("etag")
+                        try:
+                            state["expected_total"] = int(r_hdrs["content-length"]) if "content-length" in r_hdrs else None
+                        except ValueError:
+                            state["expected_total"] = None
+                        state["hasher"] = hashlib.sha256()
+                        state["bytes_written"] = 0
+                        f = open(dest_path, "wb")
                     if r["body"]:
                         f.write(r["body"])
-                        hasher.update(r["body"])
-                        total += len(r["body"])
+                        state["hasher"].update(r["body"])
+                        state["bytes_written"] += len(r["body"])
                     if r["end_body"]:
-                        return status, hdr_map, total, hasher.hexdigest()
+                        f.flush()
+                        exp = state.get("expected_total")
+                        if state["status"] == 200 and exp is not None and state["bytes_written"] < exp:
+                            raise RuntimeError(f"truncated download ({state['bytes_written']}/{exp})")
+                        return state["status"], dict(state["headers"]), state["bytes_written"], state["hasher"].hexdigest()
                 elif ev["kind"] == "body_chunk":
                     bc = ev["body_chunk"]
-                    if bc["data"]:
+                    if bc["data"] and f is not None:
                         f.write(bc["data"])
-                        hasher.update(bc["data"])
-                        total += len(bc["data"])
+                        state["hasher"].update(bc["data"])
+                        state["bytes_written"] += len(bc["data"])
                     if bc["end_body"]:
-                        return status, hdr_map, total, hasher.hexdigest()
+                        if f is not None:
+                            f.flush()
+                        exp = state.get("expected_total")
+                        if state.get("status") == 200 and exp is not None and state.get("bytes_written", 0) < exp:
+                            raise RuntimeError(f"truncated download ({state['bytes_written']}/{exp})")
+                        return (
+                            int(state.get("status") or 0),
+                            dict(state.get("headers") or {}),
+                            int(state.get("bytes_written") or 0),
+                            state["hasher"].hexdigest() if "hasher" in state else hashlib.sha256().hexdigest(),
+                        )
                 elif ev["kind"] == "reset":
-                    raise RuntimeError(f"Noise download stream reset: {ev['reset']}")
-        raise TimeoutError(f"Noise download {path} timed out")
+                    raise RuntimeError(f"download stream reset: {ev['reset']}")
+        finally:
+            if f is not None:
+                try:
+                    f.flush()
+                    f.close()
+                except OSError:
+                    pass
 
     def upload_file_chunked(self, rel_path: str, data: bytes, timeout: float = 60.0):
         from muse2api.engine import MuseGenerationError
@@ -1674,7 +2102,7 @@ class NoiseClient:
 
     def _download_candidate(self, cand: dict, expect: str, upload_hashes: set[str],
                             deadline: float, on_progress=None) -> dict | None:
-        from muse2api.engine import MuseGenerationError
+        from muse2api.engine import MuseGenerationError, MuseProxyError
         ws_path = cand["path"]
         if on_progress:
             try:
@@ -1685,21 +2113,39 @@ class NoiseClient:
         os.close(fd)
         try:
             dl_url = "/fs/raw/" + urllib.parse.quote(ws_path, safe="/")
+            grace = 90.0 if expect == "video" else 45.0
+            dl_deadline = time.monotonic() + min(180.0, max(grace, deadline - time.monotonic()))
+            dl_state: dict = {}
             dl_res = None
-            for dl_try in range(2):
-                try:
-                    dl_res = self.download_to_file(
-                        dl_url, tmp_path, timeout=min(180.0, max(30.0, deadline - time.monotonic())),
-                    )
-                    break
-                except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError):
-                    if dl_try >= 1 or time.monotonic() >= deadline:
-                        raise
+            for dl_try in range(3):
+                rem = dl_deadline - time.monotonic()
+                if rem <= 0:
+                    raise MuseGenerationError(f"download failed: timeout downloading {dl_url}")
+                if dl_try > 0:
+                    if dl_try >= 2:
+                        time.sleep(min(1.0, max(0.0, dl_deadline - time.monotonic())))
                     self.close()
                     try:
                         self.connect(reuse_pool=False)
-                    except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
+                    except MuseProxyError:
+                        if dl_try >= 2 or time.monotonic() >= dl_deadline:
+                            raise
+                        continue
+                    except (NoiseFallbackError, websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as reconn_exc:
+                        if dl_try >= 2 or time.monotonic() >= dl_deadline:
+                            raise MuseGenerationError(f"download failed: {reconn_exc}") from None
+                        continue
+                rem = dl_deadline - time.monotonic()
+                if rem <= 0:
+                    raise MuseGenerationError(f"download failed: timeout downloading {dl_url}")
+                try:
+                    dl_res = self.download_to_file(
+                        dl_url, tmp_path, timeout=rem, resume_state=dl_state,
+                    )
+                    break
+                except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as dl_exc:
+                    if dl_try >= 2 or time.monotonic() >= dl_deadline:
+                        raise MuseGenerationError(f"download failed: {dl_exc}") from None
             dl_code, dl_hdrs, byte_len, digest = dl_res
             if dl_code != 200 or byte_len <= 0:
                 os.unlink(tmp_path)
@@ -1798,6 +2244,7 @@ class NoiseClient:
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
         creds = await self.afetch_credentials(force_refresh=False)
+        self._schedule_falco_async(creds.get("vm_id") or "")
         try:
             try:
                 return await rust_bridge.agenerate_via_rust(
@@ -1835,12 +2282,15 @@ class NoiseClient:
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
 
+        falco_emitted = not _use_rust
         # Fast-path: delegate to Rust tokio Noise worker when running (zero GIL, 1000+ concurrent).
         if _use_rust:
             try:
                 from muse2api import rust_bridge
                 if rust_bridge.is_running(self.engine.cfg) and stop_event is None:
                     creds = self._fetch_credentials(force_refresh=False)
+                    self._schedule_falco_sync(creds.get("vm_id") or "")
+                    falco_emitted = True
                     try:
                         return rust_bridge.generate_via_rust(
                             self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
@@ -1858,7 +2308,9 @@ class NoiseClient:
                     raise
                 log.warning("Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
 
-        self.connect(reuse_pool=True)
+        vm_id = self.connect(reuse_pool=True)
+        if not falco_emitted:
+            self._schedule_falco_sync(vm_id)
 
         uploaded_paths: list[str] = []
         session_id = str(uuid.uuid4())
@@ -2257,6 +2709,7 @@ class NoiseClient:
         refs_list = list(reference_images or ())
         atts_list = list(attachments or ())
         creds = await self.afetch_credentials(force_refresh=False)
+        self._schedule_falco_async(creds.get("vm_id") or "", thread_id=session_id)
         yielded = False
         rust_kwargs: dict = {}
         if emit_events:
@@ -2342,6 +2795,7 @@ class NoiseClient:
         refs_list = list(reference_images or ())
         atts_list = list(attachments or ())
 
+        falco_emitted = not _use_rust
         # Fast-path: delegate real-time chat stream to Rust tokio Noise worker when running.
         if _use_rust:
             yielded = False
@@ -2349,6 +2803,8 @@ class NoiseClient:
                 from muse2api import rust_bridge
                 if rust_bridge.is_running(self.engine.cfg):
                     creds = self._fetch_credentials(force_refresh=False)
+                    self._schedule_falco_sync(creds.get("vm_id") or "", thread_id=session_id)
+                    falco_emitted = True
                     rust_kwargs: dict = {}
                     if emit_events:
                         rust_kwargs["emit_events"] = True
@@ -2385,7 +2841,9 @@ class NoiseClient:
                     raise
                 log.warning("Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
 
-        self.connect(reuse_pool=True)
+        vm_id = self.connect(reuse_pool=True)
+        if not falco_emitted:
+            self._schedule_falco_sync(vm_id, thread_id=session_id)
 
         uploaded_paths: list[str] = []
         session_id = (session_id or "").strip() or str(uuid.uuid4())

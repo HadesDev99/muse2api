@@ -44,6 +44,7 @@ interface ProxiesTabProps {
   portRange: [number, number]
   maxAccountsPerProxy: number
   sweepIntervalMinutes: number
+  autoSwitchProxy: boolean
   sourceFilter: string
   onSourceFilterChange: (val: string) => void
   lang: Lang
@@ -67,6 +68,7 @@ export function ProxiesTab({
   wireproxyAvailable,
   maxAccountsPerProxy,
   sweepIntervalMinutes,
+  autoSwitchProxy,
   sourceFilter,
   onSourceFilterChange,
   lang,
@@ -87,6 +89,7 @@ export function ProxiesTab({
   const [savingLimit, setSavingLimit] = useState(false)
   const [sweepIntervalInput, setSweepIntervalInput] = useState(String(sweepIntervalMinutes))
   const [savingSweep, setSavingSweep] = useState(false)
+  const [savingAutoSwitch, setSavingAutoSwitch] = useState(false)
 
   const [search, setSearch] = useState("")
   const [kindFilter, setKindFilter] = useState<"all" | "wireguard" | "http" | "socks5">("all")
@@ -270,6 +273,31 @@ export function ProxiesTab({
     }
   }
 
+  const handleToggleAutoSwitch = async (checked: boolean) => {
+    if (savingAutoSwitch) return
+    setSavingAutoSwitch(true)
+    try {
+      const r = await api<ProxyPoolResponse>("/admin/proxies/settings", {
+        method: "PUT",
+        body: { auto_switch_proxy: checked },
+      })
+      onApplied(r)
+      const nextVal = typeof r.auto_switch_proxy === "boolean" ? r.auto_switch_proxy : checked
+      if (
+        (r.migrated_accounts?.length || 0) > 0 ||
+        (r.restored_accounts?.length || 0) > 0 ||
+        (r.disabled_accounts?.length || 0) > 0
+      ) {
+        await onRefreshPool()
+      }
+      toast.success(tr(nextVal ? "toast_proxy_auto_switch_on" : "toast_proxy_auto_switch_off"))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error")
+    } finally {
+      setSavingAutoSwitch(false)
+    }
+  }
+
   const handleTestAll = async () => {
     setTestingAll(true)
     toast.info(tr("toast_proxy_test_all"))
@@ -359,7 +387,12 @@ export function ProxiesTab({
         if (disabled > 0 && migrated > 0) {
           toast.warning(tr("toast_proxies_deleted_mixed", { deleted, migrated, disabled }))
         } else if (disabled > 0) {
-          toast.warning(tr("toast_proxies_deleted_disabled", { deleted, disabled }))
+          toast.warning(
+            tr(autoSwitchProxy ? "toast_proxies_deleted_disabled" : "toast_proxies_deleted_disabled_no_switch", {
+              deleted,
+              disabled,
+            })
+          )
         } else if (skip === 0) {
           if (migrated > 0) {
             toast.success(tr("toast_proxies_deleted_migrated", { deleted, migrated }))
@@ -531,6 +564,30 @@ export function ProxiesTab({
                 {tr("btn_save")}
               </Button>
             </form>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div
+                  className="flex items-center gap-2 rounded-md border bg-muted/30 px-2 py-1 min-h-8"
+                  data-testid="proxy-auto-switch-control"
+                >
+                  <label
+                    htmlFor="proxy-auto-switch-toggle"
+                    className="text-xs text-muted-foreground whitespace-nowrap cursor-pointer select-none"
+                  >
+                    {tr("label_proxy_auto_switch")}
+                  </label>
+                  <Switch
+                    id="proxy-auto-switch-toggle"
+                    data-testid="proxy-auto-switch-toggle"
+                    checked={autoSwitchProxy}
+                    disabled={savingAutoSwitch}
+                    onCheckedChange={(checked) => void handleToggleAutoSwitch(checked)}
+                    aria-label={tr("label_proxy_auto_switch")}
+                  />
+                </div>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">{tr("proxy_auto_switch_hint")}</TooltipContent>
+            </Tooltip>
             <Button type="button" size="sm" onClick={onOpenAddProxy}>
               <Plus className="size-3.5" />
               {tr("btn_add_proxy")}
@@ -697,7 +754,10 @@ export function ProxiesTab({
                 onClick={() =>
                   onConfirm({
                     title: tr("confirm_title"),
-                    message: tr("confirm_bulk_delete_proxies", { n: selectedIds.size }),
+                    message: tr(
+                      autoSwitchProxy ? "confirm_bulk_delete_proxies" : "confirm_bulk_delete_proxies_no_switch",
+                      { n: selectedIds.size }
+                    ),
                     confirmLabel: tr("btn_delete"),
                     cancelLabel: tr("btn_cancel"),
                     destructive: true,
@@ -758,7 +818,7 @@ export function ProxiesTab({
                 const bound = p.assigned_accounts || []
                 const loc = [st.city, st.country].filter(Boolean).join(", ")
                 const lat = typeof st.latency_ms === "number" ? `${st.latency_ms}ms` : ""
-                const metaLine = [loc, lat].filter(Boolean).join(", ")
+                const metaLine = st.ok === true ? loc : [loc, lat].filter(Boolean).join(", ")
                 const kindVariant =
                   p.kind === "wireguard" ? "purple" : p.kind === "socks5" ? "info" : "secondary"
                 const linkedVpn = p.vpn_account_id ? vpnAccountById.get(p.vpn_account_id) : undefined
@@ -769,14 +829,29 @@ export function ProxiesTab({
                     ? tr("vpn_proxy_source_tip", { account: linkedVpn.label, key: p.vpn_key_name })
                     : tr("vpn_proxy_source_tip_nokey", { account: linkedVpn.label })
                   : ""
+                const isRegionBlocked =
+                  st.muse_geo_ok === false ||
+                  st.quality_code === "unsupported_region" ||
+                  st.quality_code === "geo_mismatch" ||
+                  st.quality_code === "muse_geo_blocked"
 
                 let statusBadge = <Badge variant="secondary">{tr("status_untested")}</Badge>
                 if (p.kind === "wireguard" && p.enabled && !p.running) {
                   statusBadge = <Badge variant="destructive">{tr("status_stopped")}</Badge>
                 } else if (st.ok === true) {
-                  statusBadge = <Badge variant="success">{tr("status_ok")}</Badge>
+                  statusBadge = (
+                    <Badge variant="success">
+                      {lat ? `${tr("proxy_status_ok")} (${lat})` : tr("proxy_status_ok")}
+                    </Badge>
+                  )
                 } else if (st.ok === false) {
-                  statusBadge = <Badge variant="destructive">{tr("status_bad")}</Badge>
+                  statusBadge = isRegionBlocked ? (
+                    <Badge variant="destructive">{tr("proxy_status_region_blocked")}</Badge>
+                  ) : (
+                    <Badge variant={p.enabled === false ? "destructive" : "warning"}>
+                      {tr("proxy_status_temp_error")}
+                    </Badge>
+                  )
                 } else if (p.kind === "wireguard" && p.running) {
                   statusBadge = <Badge variant="info">{tr("status_running")}</Badge>
                 }
@@ -893,33 +968,6 @@ export function ProxiesTab({
                         ) : (
                           statusBadge
                         )}
-                        {typeof st.quality_score === "number" && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Badge
-                                variant={
-                                  st.quality_grade === "A"
-                                    ? "success"
-                                    : st.quality_grade === "B"
-                                      ? "info"
-                                      : st.quality_grade === "F"
-                                        ? "destructive"
-                                        : "warning"
-                                }
-                                className="font-mono text-[10px] cursor-default"
-                                data-testid="proxy-score-badge"
-                              >
-                                {`${st.quality_grade || (st.quality_score >= 85 ? "A" : st.quality_score >= 70 ? "B" : st.quality_score >= 50 ? "C" : st.quality_score > 0 ? "D" : "F")} ${st.quality_score}`}
-                              </Badge>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              {tr("proxy_score_tip", {
-                                score: st.quality_score,
-                                grade: st.quality_grade || "?",
-                              })}
-                            </TooltipContent>
-                          </Tooltip>
-                        )}
                         {st.auto_disabled === true && p.enabled === false && (
                           <Badge variant="warning" className="text-[10px] font-normal">
                             {tr("badge_auto_disabled")}
@@ -1004,7 +1052,12 @@ export function ProxiesTab({
                               title: tr("confirm_title"),
                               message:
                                 bound.length > 0
-                                  ? tr("confirm_delete_proxy_bound", { name: p.name, n: bound.length })
+                                  ? tr(
+                                      autoSwitchProxy
+                                        ? "confirm_delete_proxy_bound"
+                                        : "confirm_delete_proxy_bound_no_switch",
+                                      { name: p.name, n: bound.length }
+                                    )
                                   : tr("confirm_delete_proxy", { name: p.name }),
                               confirmLabel: tr("btn_delete"),
                               cancelLabel: tr("btn_cancel"),
@@ -1029,7 +1082,14 @@ export function ProxiesTab({
                                 if (disabled > 0 && migrated > 0) {
                                   toast.warning(tr("toast_proxies_deleted_mixed", { deleted: 1, migrated, disabled }))
                                 } else if (disabled > 0) {
-                                  toast.warning(tr("toast_proxies_deleted_disabled", { deleted: 1, disabled }))
+                                  toast.warning(
+                                    tr(
+                                      autoSwitchProxy
+                                        ? "toast_proxies_deleted_disabled"
+                                        : "toast_proxies_deleted_disabled_no_switch",
+                                      { deleted: 1, disabled }
+                                    )
+                                  )
                                 } else if (migrated > 0) {
                                   toast.success(tr("toast_proxies_deleted_migrated", { deleted: 1, migrated }))
                                 } else {

@@ -124,8 +124,15 @@ class InviteTests(unittest.TestCase):
             )
         self.assertIs(resp, fake_resp)
         self.assertEqual(captured["method"], "GET")
-        self.assertEqual(captured["kwargs"]["impersonate"], "chrome")
-        self.assertNotIn("User-Agent", captured["kwargs"]["headers"])
+        self.assertEqual(captured["kwargs"]["impersonate"], engine_mod.MUSE_CHROME_IMPERSONATE)
+        self.assertIs(captured["kwargs"]["default_headers"], False)
+        self.assertEqual(captured["kwargs"]["headers"]["User-Agent"], engine_mod.MUSE_CHROME_UA)
+        self.assertEqual(
+            captured["kwargs"]["headers"]["sec-ch-ua"],
+            engine_mod.MUSE_CHROME_CLIENT_HINTS["sec-ch-ua"],
+        )
+        self.assertNotIn("Upgrade-Insecure-Requests", captured["kwargs"]["headers"])
+        self.assertNotIn("Sec-Fetch-User", captured["kwargs"]["headers"])
         self.assertEqual(
             engine_mod._iter_response_cookies(resp),
             [("hatch_vml", "vml-cffi", 1900008888)],

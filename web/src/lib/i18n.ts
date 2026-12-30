@@ -122,6 +122,8 @@ const VI = {
   label_max_acc_per_proxy: "Tối đa acc/proxy",
   label_proxy_sweep_interval: "Quét (phút)",
   proxy_sweep_interval_hint: "Chu kỳ tự động kiểm tra proxy đang bật và hồi sinh proxy VPN bị rớt mạng (1 đến 1440 phút)",
+  label_proxy_auto_switch: "Tự chuyển proxy",
+  proxy_auto_switch_hint: "Bật: tự chuyển tài khoản sang proxy sạch khác khi proxy lỗi hoặc bị xóa. Tắt: giữ cứng IP cũ, tạm tắt tài khoản khi proxy lỗi và tự bật lại đúng proxy cũ khi hồi phục.",
   btn_refresh: "Làm mới",
   btn_reset: "Đặt lại",
   btn_clear_all: "Xóa tất cả",
@@ -211,7 +213,9 @@ const VI = {
   status_stopped: "Chưa chạy",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Tự loại bỏ",
-  proxy_score_tip: "Điểm chất lượng {score}/100 (hạng {grade}): tính theo độ trễ, khớp quốc gia hai nguồn và độ ổn định",
+  proxy_status_ok: "Tốt",
+  proxy_status_temp_error: "Tạm lỗi",
+  proxy_status_region_blocked: "Bị chặn vùng",
   kind_video: "Video",
   kind_image: "Ảnh",
 
@@ -472,6 +476,7 @@ const VI = {
   confirm_delete_account: "Xóa tài khoản \"{name}\"? Thao tác này không thể hoàn tác.",
   confirm_delete_proxy: "Xóa proxy \"{name}\"?",
   confirm_delete_proxy_bound: "Proxy \"{name}\" đang gắn {n} tài khoản Muse. Khi xóa sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt tài khoản để tránh lộ IP thật. Tiếp tục xóa?",
+  confirm_delete_proxy_bound_no_switch: "Proxy \"{name}\" đang gắn {n} tài khoản Muse. Chế độ tự chuyển proxy đang tắt nên khi xóa sẽ tạm tắt các tài khoản này để không nhảy IP và không lộ IP thật. Tiếp tục xóa?",
   confirm_delete_media: "Xóa tệp \"{name}\"?",
   confirm_delete_media_many: "Xóa vĩnh viễn {n} tệp đã chọn?",
   confirm_rotate_key: "Tạo API Key mới? Key cũ sẽ ngừng hoạt động ngay lập tức.",
@@ -756,6 +761,8 @@ const VI = {
   toast_auto_assign_partial: "Đã gán {assigned} tài khoản, còn {rem} tài khoản chưa có proxy (đang dùng mạng mặc định). Hãy thêm proxy hoặc tăng giới hạn mỗi proxy.",
   toast_proxy_limit_saved: "Đã lưu giới hạn tối đa {n} tài khoản mỗi proxy",
   toast_proxy_sweep_saved: "Đã lưu chu kỳ quét proxy mỗi {n} phút",
+  toast_proxy_auto_switch_on: "Đã bật chế độ tự chuyển tài khoản sang proxy sạch khi proxy lỗi",
+  toast_proxy_auto_switch_off: "Đã tắt tự chuyển proxy: tài khoản sẽ giữ nguyên IP cũ và tạm dừng nếu proxy lỗi",
   dlg_rename_title: "Đổi tên",
   dlg_update_cookie_title: "Cập nhật Cookie",
   label_new_name: "Tên mới",
@@ -808,12 +815,14 @@ const VI = {
   toast_vpn_synced_refreshed: "Đã tự làm mới phiên và đồng bộ tài khoản VPN",
   toast_vpn_updated: "Đã cập nhật thông tin tài khoản VPN",
   toast_vpn_generated: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP)",
-  toast_vpn_generated_scored: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP, điểm TB {score}/100)",
   confirm_delete_vpn: "Xóa tài khoản VPN \"{name}\" và {n} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_delete_vpn_no_switch: "Xóa tài khoản VPN \"{name}\" và {n} proxy WireGuard liên kết? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   confirm_delete_vpn_bulk: "Xóa {accounts} tài khoản VPN đã chọn và toàn bộ {proxies} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_delete_vpn_bulk_no_switch: "Xóa {accounts} tài khoản VPN đã chọn và toàn bộ {proxies} proxy WireGuard liên kết? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   toast_vpn_deleted_summary: "Đã xóa {accounts} tài khoản VPN và {proxies} proxy",
   toast_vpn_deleted_migrated: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy (chuyển {migrated} tài khoản Muse sang proxy sạch)",
   toast_vpn_deleted_disabled: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy. Cảnh báo: đã tạm tắt {disabled} tài khoản Muse do không còn proxy dự phòng (hãy thêm proxy mới rồi gán và bật lại trong tab Pool).",
+  toast_vpn_deleted_disabled_no_switch: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy. Đã tạm tắt {disabled} tài khoản Muse do chế độ tự chuyển proxy đang tắt (hãy gán proxy mới và bật lại trong tab Pool).",
   toast_vpn_deleted_mixed: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy: chuyển {migrated} tài khoản Muse sang proxy sạch. Cảnh báo: đã tạm tắt {disabled} tài khoản do không còn proxy dự phòng.",
   toast_vpn_deleted_unbound: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy (gỡ proxy {unbound} tài khoản Muse)",
   toast_vpn_deleted_skipped: "Đã xóa {accounts} tài khoản VPN, bỏ qua {skip} tài khoản đang bận",
@@ -907,10 +916,12 @@ const VI = {
   btn_bulk_test: "Kiểm tra",
   btn_bulk_delete: "Xóa",
   confirm_bulk_delete_proxies: "Xóa vĩnh viễn {n} proxy đã chọn? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_bulk_delete_proxies_no_switch: "Xóa vĩnh viễn {n} proxy đã chọn? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   toast_bulk_proxies_deleted: "Đã xóa {deleted} proxy (gỡ {unbound} tài khoản)",
   toast_bulk_proxies_deleted_skip: "Đã xóa {deleted} proxy, bỏ qua {skip} proxy đang bận",
   toast_proxies_deleted_migrated: "Đã xóa {deleted} proxy (tự chuyển {migrated} tài khoản Muse sang proxy sạch)",
   toast_proxies_deleted_disabled: "Đã xóa {deleted} proxy. Cảnh báo: đã tạm tắt {disabled} tài khoản Muse do không còn proxy dự phòng (hãy thêm proxy mới rồi gán và bật lại trong tab Pool).",
+  toast_proxies_deleted_disabled_no_switch: "Đã xóa {deleted} proxy. Đã tạm tắt {disabled} tài khoản Muse do chế độ tự chuyển proxy đang tắt (hãy gán proxy mới và bật lại trong tab Pool).",
   toast_proxies_deleted_mixed: "Đã xóa {deleted} proxy: chuyển {migrated} tài khoản Muse sang proxy sạch. Cảnh báo: đã tạm tắt {disabled} tài khoản do không còn proxy dự phòng.",
   toast_bulk_proxies_updated: "Đã cập nhật {n} proxy",
   empty_proxies_filtered: "Không có proxy nào khớp bộ lọc hiện tại.",
@@ -1024,6 +1035,8 @@ const EN: Record<TextKey, string> = {
   label_max_acc_per_proxy: "Max acc/proxy",
   label_proxy_sweep_interval: "Auto-scan (min)",
   proxy_sweep_interval_hint: "Interval to check enabled proxies and auto-recover offline VPN proxies (1 to 1440 minutes)",
+  label_proxy_auto_switch: "Auto-switch proxy",
+  proxy_auto_switch_hint: "On: move accounts to another healthy proxy when their proxy fails or is deleted. Off: keep accounts locked to their current IP, pause on failure, and resume on the same proxy when it recovers.",
   btn_refresh: "Refresh",
   btn_reset: "Reset",
   btn_clear_all: "Clear All",
@@ -1113,7 +1126,9 @@ const EN: Record<TextKey, string> = {
   status_stopped: "Stopped",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Auto-disabled",
-  proxy_score_tip: "Quality score {score}/100 (grade {grade}): based on latency, dual-source geo match, and stability",
+  proxy_status_ok: "Good",
+  proxy_status_temp_error: "Temporary error",
+  proxy_status_region_blocked: "Region blocked",
   kind_video: "Video",
   kind_image: "Image",
 
@@ -1367,6 +1382,7 @@ const EN: Record<TextKey, string> = {
   confirm_delete_account: "Delete account \"{name}\"? This cannot be undone.",
   confirm_delete_proxy: "Delete proxy \"{name}\"?",
   confirm_delete_proxy_bound: "Proxy \"{name}\" is bound to {n} Muse accounts. Deleting will auto-switch them to healthy fallback proxies, or temporarily disable them if none are available to avoid leaking the host IP. Continue?",
+  confirm_delete_proxy_bound_no_switch: "Proxy \"{name}\" is bound to {n} Muse accounts. Auto-switch proxy is off, so deleting will temporarily disable these accounts to avoid changing IPs or leaking the host IP. Continue?",
   confirm_delete_media: "Delete file \"{name}\"?",
   confirm_delete_media_many: "Permanently delete {n} selected files?",
   confirm_rotate_key: "Generate a new API Key? The previous key stops working immediately.",
@@ -1645,6 +1661,8 @@ const EN: Record<TextKey, string> = {
   toast_auto_assign_partial: "Assigned {assigned}, {rem} still have no proxy (using default network). Add more proxies or raise the limit per proxy.",
   toast_proxy_limit_saved: "Saved limit: max {n} accounts per proxy",
   toast_proxy_sweep_saved: "Saved proxy auto-scan interval: every {n} min",
+  toast_proxy_auto_switch_on: "Enabled auto-switching accounts to healthy proxies on proxy failure",
+  toast_proxy_auto_switch_off: "Disabled auto-switching: accounts stay on their assigned IP and pause if their proxy fails",
   dlg_rename_title: "Rename",
   dlg_update_cookie_title: "Update Cookie",
   label_new_name: "New name",
@@ -1697,12 +1715,14 @@ const EN: Record<TextKey, string> = {
   toast_vpn_synced_refreshed: "Auto-refreshed session and synced VPN account",
   toast_vpn_updated: "VPN account updated",
   toast_vpn_generated: "Created {added} proxies ({ok} passed IP check)",
-  toast_vpn_generated_scored: "Created {added} proxies ({ok} passed IP check, avg score {score}/100)",
   confirm_delete_vpn: "Delete VPN account \"{name}\" and its {n} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_delete_vpn_no_switch: "Delete VPN account \"{name}\" and its {n} linked WireGuard proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   confirm_delete_vpn_bulk: "Delete {accounts} selected VPN accounts and all {proxies} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_delete_vpn_bulk_no_switch: "Delete {accounts} selected VPN accounts and all {proxies} linked WireGuard proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   toast_vpn_deleted_summary: "Deleted {accounts} VPN account(s) and {proxies} proxy(ies)",
   toast_vpn_deleted_migrated: "Deleted {accounts} VPN account(s), {proxies} proxy(ies) (migrated {migrated} Muse account(s) to clean proxies)",
   toast_vpn_deleted_disabled: "Deleted {accounts} VPN account(s), {proxies} proxy(ies). Warning: temporarily disabled {disabled} Muse account(s) due to no healthy fallback proxy (add proxies, then re-assign and enable in Pool).",
+  toast_vpn_deleted_disabled_no_switch: "Deleted {accounts} VPN account(s), {proxies} proxy(ies). Temporarily disabled {disabled} Muse account(s) because auto-switch proxy is off (assign a proxy and re-enable in Pool).",
   toast_vpn_deleted_mixed: "Deleted {accounts} VPN account(s), {proxies} proxy(ies): migrated {migrated} Muse account(s). Warning: temporarily disabled {disabled} account(s) due to no healthy fallback proxy.",
   toast_vpn_deleted_unbound: "Deleted {accounts} VPN account(s), {proxies} proxy(ies) (unbound {unbound} Muse account(s))",
   toast_vpn_deleted_skipped: "Deleted {accounts} VPN account(s), skipped {skip} busy account(s)",
@@ -1796,10 +1816,12 @@ const EN: Record<TextKey, string> = {
   btn_bulk_test: "Test",
   btn_bulk_delete: "Delete",
   confirm_bulk_delete_proxies: "Permanently delete {n} selected proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_bulk_delete_proxies_no_switch: "Permanently delete {n} selected proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   toast_bulk_proxies_deleted: "Deleted {deleted} proxies (unbound {unbound} accounts)",
   toast_bulk_proxies_deleted_skip: "Deleted {deleted} proxies, skipped {skip} busy",
   toast_proxies_deleted_migrated: "Deleted {deleted} proxy(ies) (migrated {migrated} Muse account(s) to clean proxies)",
   toast_proxies_deleted_disabled: "Deleted {deleted} proxy(ies). Warning: temporarily disabled {disabled} Muse account(s) due to no healthy fallback proxy (add proxies, then re-assign and enable in Pool).",
+  toast_proxies_deleted_disabled_no_switch: "Deleted {deleted} proxy(ies). Temporarily disabled {disabled} Muse account(s) because auto-switch proxy is off (assign a proxy and re-enable in Pool).",
   toast_proxies_deleted_mixed: "Deleted {deleted} proxy(ies): migrated {migrated} Muse account(s). Warning: temporarily disabled {disabled} account(s) due to no healthy fallback proxy.",
   toast_bulk_proxies_updated: "Updated {n} proxies",
   empty_proxies_filtered: "No proxies match the current filters.",
@@ -2333,6 +2355,7 @@ const SERVER_EN_EXACT_VI: Record<string, string> = {
   "Upload control not found on page": "Không tìm thấy nút tải tệp trên trang Muse",
   "Failed to attach reference media": "Không đính kèm được ảnh/tệp tham chiếu",
   "Media generated but failed to download": "Đã tạo xong nhưng không tải được file về",
+  "Media generated, download timed out": "Đã tạo xong nhưng tải file bị quá thời gian",
   "Muse returned only the uploaded reference media, no new output": "Muse chỉ trả lại ảnh mẫu đã tải lên, chưa có kết quả mới",
   "Muse session authentication failed": "Xác thực phiên Muse thất bại",
   "Muse session valid (default network)": "Phiên Muse hợp lệ (mạng mặc định)",
@@ -2510,8 +2533,11 @@ const SERVER_EN_PATTERNS_VI: Array<[RegExp, string]> = [
   [/^Auto-restored on recovered proxy (.+)$/, "Đã tự bật lại trên proxy vừa hồi $1"],
   [/^Auto-restored on proxy (.+)$/, "Đã tự bật lại trên proxy $1"],
   [/^Disabled: proxy (.+) failed IP check, no healthy fallback$/, "Đã tắt: proxy $1 lỗi IP, không còn proxy sạch thay thế"],
+  [/^Disabled: proxy (.+) unavailable, auto-switch off$/, "Đã tạm tắt: proxy $1 không khả dụng (tự chuyển proxy đang tắt)"],
   [/^Disabled: VPN account (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: tài khoản VPN $1 đã xóa, không còn proxy sạch thay thế"],
+  [/^Disabled: VPN account (.+) removed, auto-switch off$/, "Đã tạm tắt: tài khoản VPN $1 đã xóa (tự chuyển proxy đang tắt)"],
   [/^Disabled: proxy (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: proxy $1 đã xóa, không còn proxy sạch thay thế"],
+  [/^Disabled: proxy (.+) removed, auto-switch off$/, "Đã tạm tắt: proxy $1 đã xóa (tự chuyển proxy đang tắt)"],
   [/^Account blocked by Muse \(([^)]+)\)$/, "Tài khoản bị Muse chặn ($1)"],
 ]
 
@@ -2684,6 +2710,16 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
     return lang === "vi"
       ? `Lỗi đường truyền proxy (${pxErr[1].trim()})`
       : `Proxy transport error (${pxErr[1].trim()})`
+  }
+  if (/^(?:download timed out|download failed:\s*(?:timeout\b|.*download stream stalled|.*timed out)|noise download\s+\S+\s+timed out)/i.test(trimmed)) {
+    return lang === "vi"
+      ? "Đã tạo xong nhưng tải file bị quá thời gian"
+      : "Media generated, download timed out"
+  }
+  if (/^download failed:\s*.+/i.test(trimmed)) {
+    return lang === "vi"
+      ? "Đã tạo xong nhưng không tải được file về"
+      : "Media generated but failed to download"
   }
 
   if (!HAN_RE.test(trimmed)) {

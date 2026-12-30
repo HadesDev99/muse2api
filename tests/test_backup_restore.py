@@ -429,7 +429,7 @@ async def _run_api_e2e():
                     {"id": "px_http", "name": "HTTP1", "kind": "http", "server": "http://1.2.3.4:8080", "enabled": True},
                     {"id": "px_wg", "name": "WG1", "kind": "wireguard", "server": "socks5://127.0.0.1:18801", "local_port": 18801, "enabled": True},
                 ],
-                settings={"max_accounts_per_proxy": 7, "sweep_interval_minutes": 20},
+                settings={"max_accounts_per_proxy": 7, "sweep_interval_minutes": 20, "auto_switch_proxy": False},
                 wg_files={"px_wg.wg.conf": "[Interface]\nPrivateKey = privkey1\n"},
                 sync_tunnels=False,
             )
@@ -597,10 +597,12 @@ async def _run_api_e2e():
 
             # Verify live state + disk persistence
             assert {a["id"] for a in mod.store.accounts} == {acc1["id"], acc2["id"]}
+            assert "auto_switch_proxy" not in mod.store.public_account(mod.store.get_account(acc1["id"]))
             assert os.path.isfile(os.path.join(mod.CFG.wireguard_dir, "px_wg.wg.conf"))
             assert not os.path.exists(os.path.join(mod.CFG.wireguard_dir, "stale.wg.conf"))
             assert mod.proxy_pool.max_accounts_per_proxy == 7
             assert mod.proxy_pool.sweep_interval_minutes == 20
+            assert mod.proxy_pool.auto_switch_proxy is False
             assert len(mod.vpn_accounts.accounts) == 1
             assert mod.vpn_accounts.accounts[0]["id"] == "vpn_ss"
             assert mod.CFG.tool_protocol is True

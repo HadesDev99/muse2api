@@ -35,6 +35,7 @@ MAX_ACCOUNTS_PER_PROXY_LIMIT = 1000
 DEFAULT_SWEEP_INTERVAL_MINUTES = 5
 MIN_SWEEP_INTERVAL_MINUTES = 1
 MAX_SWEEP_INTERVAL_MINUTES = 1440
+DEFAULT_AUTO_SWITCH_PROXY = True
 
 log = logging.getLogger("muse2api.proxy_pool")
 
@@ -104,66 +105,16 @@ def is_proxy_quality_eligible(entry: dict) -> bool:
     return True
 
 
-def score_proxy_status(status: dict | None) -> tuple[int, str]:
-    """Compute a 0 to 100 quality score and grade (A/B/C/D/F) from measured probe signals."""
-    st = status or {}
-    if st.get("ok") is not True or st.get("quality_ok") is False:
-        return 0, "F"
-
-    score = 100
-    lat = st.get("latency_ms")
-    if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
-        if lat <= 800:
-            pass
-        elif lat <= 1500:
-            score -= int(round((lat - 800) * 15 / 700))
-        elif lat <= 2500:
-            score -= 15 + int(round((lat - 1500) * 20 / 1000))
-        elif lat <= 4000:
-            score -= 35 + int(round((lat - 2500) * 20 / 1500))
-        else:
-            score -= 60
-    else:
-        score -= 10
-
-    cc = str(st.get("country") or "").strip().upper()
-    cf_cc = str(st.get("cf_country") or "").strip().upper()
-    if not cf_cc:
-        score -= 8
-    elif cc and cf_cc != cc:
-        score -= 10
-
-    if st.get("muse_geo_ok") is True:
-        score += 5
-
-    recent_fails = int(st.get("recent_fails") or 0)
-    if recent_fails > 0:
-        score -= min(25, recent_fails * 10)
-
-    score = max(1, min(100, score))
-    if score >= 85:
-        grade = "A"
-    elif score >= 70:
-        grade = "B"
-    elif score >= 50:
-        grade = "C"
-    else:
-        grade = "D"
-    return score, grade
-
-
-def _apply_proxy_score(status: dict, prev_status: dict | None = None) -> dict:
-    """Update rolling recent_fails counter and attach quality_score/quality_grade onto status."""
-    prev_fails = int((prev_status or {}).get("recent_fails") or 0)
-    if status.get("ok") is True and status.get("quality_ok") is not False:
-        recent_fails = max(0, prev_fails - 1)
-    else:
-        recent_fails = min(5, prev_fails + 1)
-    status["recent_fails"] = recent_fails
-    sc, gr = score_proxy_status(status)
-    status["quality_score"] = sc
-    status["quality_grade"] = gr
-    return status
+def is_proxy_hard_blocked(entry: dict) -> bool:
+    """Return True when a proxy failed a deterministic region, Muse HTTP, or 407 auth check."""
+    st = entry.get("status") or {}
+    if st.get("ok") is not False and st.get("quality_ok") is not False:
+        cc = str(st.get("country") or "").strip().upper()
+        cf_cc = str(st.get("cf_country") or "").strip().upper()
+        if (cc and cc not in MUSE_SUPPORTED_COUNTRIES) or (cf_cc and cf_cc not in MUSE_SUPPORTED_COUNTRIES):
+            return True
+        return False
+    return ProxyPoolManager._should_auto_disable_status(st)
 
 
 class ProxyPoolError(ValueError):
@@ -363,7 +314,12 @@ class ProxyPoolManager:
         self._settings_file = os.path.join(cfg.data_dir, "proxy-settings.json")
         self._max_accounts_per_proxy: int
         self._sweep_interval_minutes: int
-        self._max_accounts_per_proxy, self._sweep_interval_minutes = self._load_settings()
+        self._auto_switch_proxy: bool
+        (
+            self._max_accounts_per_proxy,
+            self._sweep_interval_minutes,
+            self._auto_switch_proxy,
+        ) = self._load_settings()
         self._wiremux_proc: subprocess.Popen | None = None
         self._wiremux_log_fh: object | None = None
         self._active_wg_ids: set[str] = set()
@@ -371,9 +327,10 @@ class ProxyPoolManager:
         suffix = hashlib.md5(cfg.data_dir.encode("utf-8")).hexdigest()[:8]
         self._runtime_dir = os.path.join(tempfile.gettempdir(), f"muse2api-wg-{suffix}")
 
-    def _load_settings(self) -> tuple[int, int]:
+    def _load_settings(self) -> tuple[int, int, bool]:
         max_acc = MAX_ACCOUNTS_PER_PROXY
         sweep_min = DEFAULT_SWEEP_INTERVAL_MINUTES
+        auto_switch = DEFAULT_AUTO_SWITCH_PROXY
         raw = _read_json(self._settings_file, {})
         if isinstance(raw, dict):
             val = raw.get("max_accounts_per_proxy")
@@ -382,7 +339,10 @@ class ProxyPoolManager:
             sw = raw.get("sweep_interval_minutes")
             if isinstance(sw, int) and not isinstance(sw, bool) and MIN_SWEEP_INTERVAL_MINUTES <= sw <= MAX_SWEEP_INTERVAL_MINUTES:
                 sweep_min = sw
-        return max_acc, sweep_min
+            asw = raw.get("auto_switch_proxy")
+            if isinstance(asw, bool):
+                auto_switch = asw
+        return max_acc, sweep_min, auto_switch
 
     def _save_settings(self) -> None:
         _write_json(
@@ -390,6 +350,7 @@ class ProxyPoolManager:
             {
                 "max_accounts_per_proxy": self._max_accounts_per_proxy,
                 "sweep_interval_minutes": self._sweep_interval_minutes,
+                "auto_switch_proxy": self._auto_switch_proxy,
             },
         )
 
@@ -438,6 +399,19 @@ class ProxyPoolManager:
             self._sweep_interval_minutes = n
             self._save_settings()
             return n
+
+    @property
+    def auto_switch_proxy(self) -> bool:
+        with self._lock:
+            return self._auto_switch_proxy
+
+    def set_auto_switch_proxy(self, value: bool) -> bool:
+        if not isinstance(value, bool):
+            raise ProxyPoolError("auto_switch_proxy must be a boolean")
+        with self._lock:
+            self._auto_switch_proxy = value
+            self._save_settings()
+            return value
 
     def _recovery_backoff_sec(self, attempts: int) -> int:
         interval = max(60, self.sweep_interval_minutes * 60)
@@ -726,9 +700,10 @@ class ProxyPoolManager:
     def stop_all(self) -> None:
         self._stop_wiremux()
 
-    def validate_settings_dict(self, raw: dict | None) -> dict[str, int]:
+    def validate_settings_dict(self, raw: dict | None) -> dict[str, int | bool]:
         max_acc = MAX_ACCOUNTS_PER_PROXY
         sweep_min = DEFAULT_SWEEP_INTERVAL_MINUTES
+        auto_switch = DEFAULT_AUTO_SWITCH_PROXY
         if isinstance(raw, dict):
             if "max_accounts_per_proxy" in raw and raw["max_accounts_per_proxy"] is not None:
                 val = raw["max_accounts_per_proxy"]
@@ -748,18 +723,25 @@ class ProxyPoolManager:
                         f"sweep_interval_minutes must be between {MIN_SWEEP_INTERVAL_MINUTES} and {MAX_SWEEP_INTERVAL_MINUTES}"
                     )
                 sweep_min = sw
+            if "auto_switch_proxy" in raw and raw["auto_switch_proxy"] is not None:
+                asw = raw["auto_switch_proxy"]
+                if not isinstance(asw, bool):
+                    raise ProxyPoolError("auto_switch_proxy must be a boolean")
+                auto_switch = asw
         return {
             "max_accounts_per_proxy": max_acc,
             "sweep_interval_minutes": sweep_min,
+            "auto_switch_proxy": auto_switch,
         }
 
-    def export_state(self) -> tuple[list[dict], dict[str, int], dict[str, str]]:
+    def export_state(self) -> tuple[list[dict], dict[str, int | bool], dict[str, str]]:
         """Snapshot proxy entries, settings, and WireGuard .wg.conf files for backup."""
         with self._lock:
             entries = copy.deepcopy(self.entries)
-            settings = {
+            settings: dict[str, int | bool] = {
                 "max_accounts_per_proxy": self._max_accounts_per_proxy,
                 "sweep_interval_minutes": self._sweep_interval_minutes,
+                "auto_switch_proxy": self._auto_switch_proxy,
             }
             wg_files: dict[str, str] = {}
             wg_dir = self.cfg.wireguard_dir
@@ -830,8 +812,9 @@ class ProxyPoolManager:
                     pass
 
             self.entries = copy.deepcopy(entries)
-            self._max_accounts_per_proxy = validated_settings["max_accounts_per_proxy"]
-            self._sweep_interval_minutes = validated_settings["sweep_interval_minutes"]
+            self._max_accounts_per_proxy = int(validated_settings["max_accounts_per_proxy"])
+            self._sweep_interval_minutes = int(validated_settings["sweep_interval_minutes"])
+            self._auto_switch_proxy = bool(validated_settings["auto_switch_proxy"])
             self._save()
             self._save_settings()
 
@@ -1080,10 +1063,8 @@ class ProxyPoolManager:
             if isinstance(ap, dict) and ap.get("server") == server:
                 bound.append({"id": a.get("id"), "label": a.get("label") or a.get("id")})
         st = dict(entry.get("status") or {})
-        if st.get("ok") is not None and "quality_score" not in st:
-            sc, gr = score_proxy_status(st)
-            st["quality_score"] = sc
-            st["quality_grade"] = gr
+        for legacy_key in ("quality_score", "quality_grade", "recent_fails"):
+            st.pop(legacy_key, None)
         return {
             "id": entry.get("id"),
             "kind": entry.get("kind") or "http",
@@ -1118,10 +1099,15 @@ class ProxyPoolManager:
             with request_proxy_context(proxy_cfg) as po, requests.Session() as sess:
                 sess.trust_env = False
                 hdrs = {"User-Agent": _BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"}
+                used_geojs = False
                 try:
                     resp = sess.get("https://ipinfo.io/json", headers=hdrs, timeout=10, **po)
-                except requests.exceptions.Timeout:
-                    raise
+                except requests.exceptions.Timeout as exc:
+                    try:
+                        resp = sess.get("https://get.geojs.io/v1/ip/country.json", headers=hdrs, timeout=10, **po)
+                        used_geojs = True
+                    except (requests.RequestException, OSError):
+                        raise exc from None
                 except requests.RequestException as exc:
                     if "407" in str(exc):
                         raise
@@ -1130,7 +1116,7 @@ class ProxyPoolManager:
                     except (requests.RequestException, OSError):
                         # Keep the original IPv4 error instead of masking it with a v6-only host 502.
                         raise exc from None
-                if resp.status_code != 200:
+                if not used_geojs and resp.status_code != 200:
                     resp = sess.get("https://get.geojs.io/v1/ip/country.json", headers=hdrs, timeout=10, **po)
                 resp.raise_for_status()
                 info = resp.json() if resp.content else {}
@@ -1320,7 +1306,8 @@ class ProxyPoolManager:
             })
             if quality_code == "muse_geo_blocked":
                 prev_st["muse_geo_ok"] = False
-            _apply_proxy_score(prev_st, prev_status=target.get("status"))
+            for legacy_key in ("quality_score", "quality_grade", "recent_fails"):
+                prev_st.pop(legacy_key, None)
             target["status"] = prev_st
             if disable and target.get("enabled", True):
                 target["enabled"] = False
@@ -1341,7 +1328,22 @@ class ProxyPoolManager:
             return False
         if not status.get("reachable", status.get("ok")):
             return True
-        return status.get("quality_code") == "muse_blocked" and err == "muse.ai unreachable through proxy"
+        if status.get("quality_code") == "muse_blocked":
+            if err == "muse.ai unreachable through proxy":
+                return True
+            m = re.search(r"\(HTTP (\d{3})\)", err)
+            if m and (m.group(1) == "429" or m.group(1).startswith("5")):
+                return True
+        return False
+
+    @classmethod
+    def _should_auto_disable_status(cls, status: dict) -> bool:
+        """Hard-disable only on deterministic region/Muse HTTP blocks or proxy 407 auth errors."""
+        if status.get("ok") is True:
+            return False
+        if cls._is_transient_probe_failure(status):
+            return False
+        return status.get("quality_code") != "country_unknown"
 
     @classmethod
     def _is_recoverable_status(cls, status: dict) -> bool:
@@ -1417,7 +1419,7 @@ class ProxyPoolManager:
                 if was_enabled and not target.get("enabled", True) and status.get("ok"):
                     result = target
                 else:
-                    if auto_disable_bad and not status.get("ok"):
+                    if auto_disable_bad and self._should_auto_disable_status(status):
                         status["auto_disabled"] = True
                         target["enabled"] = False
                         stop_after = target.get("kind") == "wireguard"
@@ -1425,7 +1427,11 @@ class ProxyPoolManager:
                             "Proxy %s (%s) auto-disabled after IP quality check failed: %s",
                             target.get("name"), target.get("server"), status.get("error"),
                         )
-                    _apply_proxy_score(status, prev_status=target.get("status"))
+                    elif not status.get("ok"):
+                        log.warning(
+                            "Proxy %s (%s) probe warning (kept enabled): %s",
+                            target.get("name"), target.get("server"), status.get("error"),
+                        )
                     target["status"] = status
                     self._save()
                     result = target
@@ -1550,25 +1556,21 @@ class ProxyPoolManager:
                         continue
                     changed = True
                     if status.get("ok") is True:
-                        _apply_proxy_score(status, prev_status=target.get("status"))
                         target["enabled"] = True
                         target["status"] = status
                         recovered.append(target)
                         log.info(
-                            "Proxy %s (%s) auto-recovered (exit=%s %s, %sms, score=%s/%s)",
+                            "Proxy %s (%s) auto-recovered (exit=%s %s, %sms)",
                             target.get("name"),
                             target.get("server"),
                             status.get("exit_ip") or "?",
                             status.get("country") or "?",
                             status.get("latency_ms"),
-                            status.get("quality_score"),
-                            status.get("quality_grade"),
                         )
                     else:
                         status["auto_disabled"] = True
                         if self._is_recoverable_status(status):
                             status["recovery_attempts"] = prev_attempts + 1
-                        _apply_proxy_score(status, prev_status=target.get("status"))
                         target["status"] = status
                 if changed:
                     self._save()
@@ -1604,16 +1606,10 @@ class ProxyPoolManager:
 
         def _score(entry: dict):
             st = entry.get("status") or {}
-            ok_val = st.get("ok")
-            rank = 0 if ok_val is True else 1
-            q_score = (
-                int(st["quality_score"])
-                if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
-                else (score_proxy_status(st)[0] if ok_val is True else 0)
-            )
+            rank = 0 if st.get("ok") is True else 1
             lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
             used = usage.get(entry.get("server") or "", 0)
-            return (used if allow_sharing else 0, rank, -q_score, lat, entry.get("created_at") or 0)
+            return (used if allow_sharing else 0, rank, lat, entry.get("created_at") or 0)
 
         candidates = [
             e for e in self.entries
@@ -1672,14 +1668,9 @@ class ProxyPoolManager:
                     continue
                 st = e.get("status") or {}
                 rank = 0 if st.get("ok") is True else 1
-                q_score = (
-                    int(st["quality_score"])
-                    if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
-                    else (score_proxy_status(st)[0] if st.get("ok") is True else 0)
-                )
                 lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
                 created_at = int(e.get("created_at") or 0)
-                eligible.append((e, cfg, rank, -q_score, lat, created_at))
+                eligible.append((e, cfg, rank, lat, created_at))
 
         assigned: list[dict] = []
         batch_updates: list[tuple[str, dict]] = []
@@ -1687,12 +1678,12 @@ class ProxyPoolManager:
             old_srv = "" if only_unassigned else str((acc.get("proxy") or {}).get("server") or "").strip()
             best = None
             best_key = None
-            for e, cfg, rank, neg_score, lat, created_at in eligible:
+            for e, cfg, rank, lat, created_at in eligible:
                 srv = cfg["server"]
                 eff_used = usage.get(srv, 0) - (1 if (not only_unassigned and srv == old_srv) else 0)
                 if eff_used >= cap:
                     continue
-                key = (eff_used if allow_sharing else 0, rank, neg_score, lat, created_at)
+                key = (eff_used if allow_sharing else 0, rank, lat, created_at)
                 if best_key is None or key < best_key:
                     best_key = key
                     best = (e, cfg)

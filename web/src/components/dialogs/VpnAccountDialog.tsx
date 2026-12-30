@@ -340,16 +340,10 @@ export function VpnAccountDialog({
         return
       }
       toast.success(
-        typeof r.avg_score === "number"
-          ? tr("toast_vpn_generated_scored", {
-              added: r.added_count || 0,
-              ok: r.ok_count || 0,
-              score: r.avg_score,
-            })
-          : tr("toast_vpn_generated", {
-              added: r.added_count || 0,
-              ok: r.ok_count || 0,
-            })
+        tr("toast_vpn_generated", {
+          added: r.added_count || 0,
+          ok: r.ok_count || 0,
+        })
       )
       onOpenChange(false)
     } catch (err) {

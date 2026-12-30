@@ -116,7 +116,114 @@ def test_noise_client_cancels_session_on_timeout():
         assert cancel_calls[0][2] == {"session_id": "sess-to"}
 
 
+def test_download_grace_range_resume_and_failure_booking():
+    with tempfile.TemporaryDirectory() as home:
+        app = _load_app(home)
+        from muse2api import rust_bridge
+        from muse2api.noise_client import NoiseClient
+
+        # 1. Rust bridge HTTP timeout covers post-generation download grace window.
+        assert rust_bridge._generate_http_timeout(210.0, "video") == 330.0
+        assert rust_bridge._generate_http_timeout(120.0, "image") == 195.0
+
+        # 2. Download timeout does not penalize account video_fail_streak or leak raw /fs/raw path in note.
+        acc = app.store.add_account({"hatch_sess": "tok", "hatch_vml": "tok"}, "dl-acc")
+        raw_err = app.MuseGenerationError(
+            "download failed: timeout downloading /fs/raw/workspace/video-projects/abc/out.mp4"
+        )
+        assert app._is_download_error(raw_err)
+        assert app._is_timeout_error(raw_err)
+        with patch.object(app.engine, "reset_thread"):
+            app._record_generation_failure(acc, raw_err, kind="video")
+        updated = app.store.get_account(acc["id"])
+        assert updated["note"] == "Media generated, download timed out", updated["note"]
+        assert int(updated.get("video_fail_streak") or 0) == 0, updated
+        assert int(updated.get("video_cooldown_until") or 0) == 0, updated
+
+        # 3. Python NoiseClient _download_candidate grants grace after generation deadline and resumes via Range 206.
+        nc = NoiseClient(app.engine, {"hatch_sess": "tok"}, account_id=acc["id"])
+        part1 = b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048
+        part2 = b"B" * 2048
+        full_payload = part1 + part2
+        calls: list[tuple[str, list | None]] = []
+
+        def fake_send_req(verb, path, body=b"", service=0, extra_headers=None):
+            calls.append((path, extra_headers))
+            nc._stream_id += 1
+            return nc._stream_id
+
+        frame_queues = [
+            [
+                {
+                    "stream_id": 1,
+                    "kind": "response",
+                    "response": {
+                        "status": 200,
+                        "headers": [
+                            ("content-type", "video/mp4"),
+                            ("content-length", str(len(full_payload))),
+                            ("etag", '"v1"'),
+                        ],
+                        "body": part1,
+                        "end_body": False,
+                    },
+                },
+                TimeoutError("stalled"),
+            ],
+            [
+                {
+                    "stream_id": 2,
+                    "kind": "response",
+                    "response": {
+                        "status": 206,
+                        "headers": [
+                            ("content-type", "video/mp4"),
+                            ("content-range", f"bytes {len(part1)}-{len(full_payload) - 1}/{len(full_payload)}"),
+                            ("etag", '"v1"'),
+                        ],
+                        "body": part2,
+                        "end_body": True,
+                    },
+                },
+            ],
+        ]
+        cur_q = {"idx": -1}
+
+        def fake_recv_frame(timeout=20.0):
+            q = frame_queues[cur_q["idx"]]
+            item = q.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_send_req_with_q(verb, path, body=b"", service=0, extra_headers=None):
+            cur_q["idx"] += 1
+            return fake_send_req(verb, path, body=body, service=service, extra_headers=extra_headers)
+
+        os.makedirs(app.engine.cfg.media_dir, exist_ok=True)
+        # Generation deadline already elapsed 1s ago; download grace window must still recover the file.
+        expired_deadline = app.time.monotonic() - 1.0
+        with patch.object(nc, "_send_req", side_effect=fake_send_req_with_q), \
+             patch.object(nc, "_recv_frame", side_effect=fake_recv_frame), \
+             patch.object(nc, "close"), \
+             patch.object(nc, "connect"):
+            out = nc._download_candidate(
+                {"path": "workspace/video-projects/abc/out.mp4", "mime": "video/mp4"},
+                "video",
+                set(),
+                expired_deadline,
+            )
+
+        assert out is not None and out["size"] == len(full_payload), out
+        assert len(calls) == 2, calls
+        assert calls[0][1] is None, calls[0]
+        assert calls[1][1] == [("Range", f"bytes={len(part1)}-")], calls[1]
+        with open(out["path"], "rb") as fp:
+            assert fp.read() == full_payload
+
+
 if __name__ == "__main__":
     test_video_timeout_caps_first_attempt_and_switches_account()
     test_noise_client_cancels_session_on_timeout()
-    print("PASS: timeout cutoff cancels Muse turn and fails over to another account")
+    test_download_grace_range_resume_and_failure_booking()
+    print("PASS: timeout cutoff, download grace/resume, and failure booking verified")

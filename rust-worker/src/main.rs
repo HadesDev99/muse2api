@@ -35,7 +35,7 @@ use crate::media::{
     is_streaming_quota_ready, media_refusal_text, pick_ext, summarize_model_error, Candidate,
     VIDEO_EXTS,
 };
-use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
+use crate::noise::{DownloadState, NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
 
 const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -373,6 +373,32 @@ async fn is_daemon_actively_working(conn: &mut NoiseConn) -> bool {
     !is_health_payload_idle(&v)
 }
 
+fn download_deadline(gen_deadline: Instant, expect: &str) -> Instant {
+    let now = Instant::now();
+    let grace = if expect == "video" {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(45)
+    };
+    let rem = gen_deadline.saturating_duration_since(now);
+    let budget = rem.max(grace).min(Duration::from_secs(180));
+    now + budget
+}
+
+fn classify_download_err(msg: &str, has_proxy: bool) -> (&'static str, String) {
+    let low = msg.to_ascii_lowercase();
+    if has_proxy
+        && (low.contains("proxy_err:")
+            || low.contains("socks")
+            || low.contains(" 407")
+            || low.contains("connection refused"))
+    {
+        return ("proxy", msg.to_string());
+    }
+    // Never return "fallback" after media already exists on the VM (would trigger duplicate browser generation).
+    ("generation", msg.to_string())
+}
+
 async fn download_candidate(
     state: &AppState,
     conn: &mut NoiseConn,
@@ -384,21 +410,49 @@ async fn download_candidate(
     upload_hashes: &HashSet<String>,
     media_dir: &Path,
     deadline: Instant,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, (&'static str, String)> {
     let tmp_name = format!(".rust_dl_{}", Uuid::new_v4().simple());
     let tmp_path = media_dir.join(&tmp_name);
     let encoded_path = utf8_percent_encode(&cand.path, PATH_ENCODE_SET).to_string();
     let dl_url = format!("/fs/raw/{encoded_path}");
+    let dl_deadline = download_deadline(deadline, expect);
+    let mut dl_state = DownloadState::new();
 
     let mut dl_res = None;
-    for attempt in 0..2 {
-        let rem = deadline.saturating_duration_since(Instant::now());
+    for attempt in 0..3 {
+        let rem = dl_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err("download timed out".into());
+            return Err(("generation", format!("download failed: timeout downloading {dl_url}")));
+        }
+        if attempt > 0 {
+            if attempt >= 2 {
+                let pause = rem.min(Duration::from_secs(1));
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            match checkout_with_proxy_retry(&state.pool, account_id, proxy, creds, false, dl_deadline).await {
+                Ok(fresh) => {
+                    let old = std::mem::replace(conn, fresh);
+                    old.close().await;
+                }
+                Err(ce) => {
+                    if attempt >= 2 || Instant::now() >= dl_deadline {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(classify_download_err(&format!("download failed: {ce}"), proxy.is_some()));
+                    }
+                    continue;
+                }
+            }
+        }
+        let rem = dl_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(("generation", format!("download failed: timeout downloading {dl_url}")));
         }
         match conn
-            .download_to_file(&dl_url, &tmp_path, rem.min(Duration::from_secs(180)))
+            .download_to_file(&dl_url, &tmp_path, rem, &mut dl_state)
             .await
         {
             Ok(r) => {
@@ -406,13 +460,10 @@ async fn download_candidate(
                 break;
             }
             Err(e) => {
-                if attempt >= 1 || Instant::now() >= deadline {
+                if attempt >= 2 || Instant::now() >= dl_deadline {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(format!("download failed: {e}"));
+                    return Err(classify_download_err(&format!("download failed: {e}"), proxy.is_some()));
                 }
-                let fresh = state.pool.checkout(account_id, proxy, creds, false).await?;
-                let old = std::mem::replace(conn, fresh);
-                old.close().await;
             }
         }
     }
@@ -436,13 +487,13 @@ async fn download_candidate(
     let kind = if VIDEO_EXTS.contains(&ext) { "video" } else { "image" };
     if expect == "video" && kind != "video" {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(format!("Expected video output, got image ({ext})"));
+        return Err(("generation", format!("Expected video output, got image ({ext})")));
     }
     let filename = format!("{}{}", Uuid::new_v4().simple(), ext);
     let dst = media_dir.join(&filename);
     tokio::fs::rename(&tmp_path, &dst)
         .await
-        .map_err(|e| format!("rename media failed: {e}"))?;
+        .map_err(|e| ("generation", format!("rename media failed: {e}")))?;
     Ok(Some(json!({
         "path": dst.to_string_lossy(),
         "filename": filename,
@@ -664,8 +715,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                 }
                                 break;
                             }
-                            Err(e) => {
-                                result = Some(Err(("generation", e)));
+                            Err(err) => {
+                                result = Some(Err(err));
                                 break 'push;
                             }
                         }
@@ -736,8 +787,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                     }
                                     break;
                                 }
-                                Err(e) => {
-                                    result = Some(Err(("generation", e)));
+                                Err(err) => {
+                                    result = Some(Err(err));
                                     break 'push;
                                 }
                             }
@@ -806,7 +857,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                 hist_evs = evs.clone();
                                 for cand in extract_candidates(evs, &req.expect) {
                                     if seen_paths.insert(cand.path.clone()) {
-                                        if let Ok(Some(v)) = download_candidate(
+                                        match download_candidate(
                                             &st,
                                             &mut conn,
                                             &req.account_id,
@@ -820,9 +871,16 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                         )
                                         .await
                                         {
-                                            can_reuse = true;
-                                            result = Some(Ok(v));
-                                            break 'push;
+                                            Ok(Some(v)) => {
+                                                can_reuse = true;
+                                                result = Some(Ok(v));
+                                                break 'push;
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                result = Some(Err(err));
+                                                break 'push;
+                                            }
                                         }
                                     }
                                 }
@@ -1046,8 +1104,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         break;
                     }
                     Ok(None) => {}
-                    Err(e) => {
-                        result = Some(Err(("generation", e)));
+                    Err(err) => {
+                        result = Some(Err(err));
                         found = true;
                         break;
                     }
@@ -1597,7 +1655,7 @@ async fn run_chat_stream(
         }
         if !pending_media.is_empty() && !tx.is_closed() && tokio::fs::create_dir_all(mdir).await.is_ok() {
             for (expect, cand) in &pending_media {
-                if tx.is_closed() || Instant::now() >= deadline {
+                if tx.is_closed() {
                     break;
                 }
                 if let Ok(Some(v)) = download_candidate(
@@ -1834,6 +1892,31 @@ mod tests {
         assert!(is_request_timeout_err("timeout waiting for GET /chat/history?limit=25&session_id=abc"));
         assert!(!is_request_timeout_err("ws_closed: Noise WebSocket closed"));
         assert!(!is_request_timeout_err("ws send timed out"));
+    }
+
+    #[test]
+    fn test_download_deadline_grants_grace_and_caps_budget() {
+        let now = Instant::now();
+        let almost_done = now + Duration::from_secs(5);
+        let vid_dl = download_deadline(almost_done, "video");
+        let vid_rem = vid_dl.saturating_duration_since(now);
+        assert!(vid_rem >= Duration::from_secs(89) && vid_rem <= Duration::from_secs(91));
+
+        let img_dl = download_deadline(almost_done, "image");
+        let img_rem = img_dl.saturating_duration_since(now);
+        assert!(img_rem >= Duration::from_secs(44) && img_rem <= Duration::from_secs(46));
+
+        let plenty = now + Duration::from_secs(300);
+        let cap_dl = download_deadline(plenty, "video");
+        let cap_rem = cap_dl.saturating_duration_since(now);
+        assert!(cap_rem >= Duration::from_secs(179) && cap_rem <= Duration::from_secs(181));
+
+        let (k_px, _) = classify_download_err("download failed: proxy_err: HTTP CONNECT rejected (502)", true);
+        assert_eq!(k_px, "proxy");
+        let (k_to, _) = classify_download_err("download failed: timeout downloading /fs/raw/a.mp4", true);
+        assert_eq!(k_to, "generation");
+        let (k_no_px, _) = classify_download_err("download failed: proxy_err: reset", false);
+        assert_eq!(k_no_px, "generation");
     }
 
     #[tokio::test]

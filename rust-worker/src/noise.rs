@@ -1,6 +1,7 @@
 //! Async Noise_XX_25519_AESGCM_SHA256 WebSocket client over direct, HTTP CONNECT, or SOCKS5 proxy.
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -34,6 +35,65 @@ const POOL_SHARDS: usize = 64;
 const CONN_POOL_MAX_PER_SHARD: usize = 256;
 const POOL_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_NOISE_BUF: usize = 65535;
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub struct DownloadState {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub bytes_written: usize,
+    pub expected_total: Option<usize>,
+    pub etag: Option<String>,
+    hasher: Sha256,
+}
+
+impl DownloadState {
+    pub fn new() -> Self {
+        Self {
+            status: 0,
+            headers: HashMap::new(),
+            bytes_written: 0,
+            expected_total: None,
+            etag: None,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.status = 0;
+        self.headers.clear();
+        self.bytes_written = 0;
+        self.expected_total = None;
+        self.etag = None;
+        self.hasher = Sha256::new();
+    }
+
+    fn finalize_ok(&mut self) -> (u16, HashMap<String, String>, usize, String) {
+        let status = self.status;
+        let headers = std::mem::take(&mut self.headers);
+        let total = self.bytes_written;
+        let hasher = std::mem::replace(&mut self.hasher, Sha256::new());
+        let hex = format!("{:x}", hasher.finalize());
+        (status, headers, total, hex)
+    }
+}
+
+/// Parse an HTTP Content-Range header like `bytes 1024-2047/14714051` into `(start, end, total)`.
+pub fn parse_content_range(val: &str) -> Option<(usize, usize, Option<usize>)> {
+    let rest = val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<usize>().ok()?;
+    let end = end_s.trim().parse::<usize>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<usize>().ok()?)
+    };
+    Some((start, end, total))
+}
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProxyConfig {
@@ -44,12 +104,16 @@ pub struct ProxyConfig {
     pub password: String,
 }
 
+const DEFAULT_WS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
+
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct NoiseCreds {
     pub vm_id: String,
     pub token: String,
     #[serde(default)]
     pub notary_token: String,
+    #[serde(default)]
+    pub user_agent: String,
 }
 
 pub struct NoiseConn {
@@ -315,6 +379,7 @@ impl NoisePool {
 
         let server_name = ServerName::try_from(target_host)
             .map_err(|e| format!("tls server name invalid: {e}"))?;
+        // shortcut: rustls TLS fingerprint differs from BoringSSL/Chrome on wss://hatch.metaaivm.com; switch to BoringSSL if Meta starts clustering Noise WS by JA3/JA4
         let tls_stream = timeout(Duration::from_secs(20), self.tls.connect(server_name, tcp))
             .await
             .map_err(|_| "proxy_err: TLS handshake timed out".to_string())?
@@ -337,15 +402,21 @@ impl NoisePool {
             .as_str()
             .into_client_request()
             .map_err(|e| format!("ws request build failed: {e}"))?;
+        let ua_str = creds.user_agent.trim();
+        let ua_header = if !ua_str.is_empty() {
+            ua_str
+                .parse()
+                .unwrap_or_else(|_| DEFAULT_WS_USER_AGENT.parse().unwrap())
+        } else {
+            DEFAULT_WS_USER_AGENT.parse().unwrap()
+        };
         let hdrs = req.headers_mut();
         hdrs.insert("Origin", "https://muse.ai".parse().unwrap());
-        hdrs.insert(
-            "User-Agent",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
-                .parse()
-                .unwrap(),
-        );
+        hdrs.insert("User-Agent", ua_header);
         hdrs.insert("Accept-Language", "en-US,en;q=0.9".parse().unwrap());
+        hdrs.insert("Accept-Encoding", "gzip, deflate, br, zstd".parse().unwrap());
+        hdrs.insert("Cache-Control", "no-cache".parse().unwrap());
+        hdrs.insert("Pragma", "no-cache".parse().unwrap());
 
         let (mut ws, _) = timeout(Duration::from_secs(20), client_async(req, tls_stream))
             .await
@@ -440,12 +511,25 @@ impl NoiseConn {
     }
 
     pub async fn send_req(&mut self, verb: &str, path: &str, body: &[u8]) -> Result<u64, String> {
+        self.send_req_with_headers(verb, path, &[], body).await
+    }
+
+    pub async fn send_req_with_headers(
+        &mut self,
+        verb: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<u64, String> {
         self.stream_id += 1;
         let sid = self.stream_id;
         let req_id = Uuid::new_v4().to_string();
-        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(4);
+        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(4 + extra_headers.len());
         if verb != "GET" {
             hdrs.push(("Content-Type", "application/json"));
+        }
+        for &(k, v) in extra_headers {
+            hdrs.push((k, v));
         }
         hdrs.push(("x-request-id", &req_id));
         hdrs.push(("x-app-id", "hatch-web"));
@@ -620,62 +704,181 @@ impl NoiseConn {
         path: &str,
         dest: &Path,
         wait: Duration,
+        state: &mut DownloadState,
     ) -> Result<(u16, HashMap<String, String>, usize, String), String> {
-        let sid = self.send_req("GET", path, &[]).await?;
+        let resume_from = if state.bytes_written > 0 {
+            Some(state.bytes_written)
+        } else {
+            None
+        };
+        let range_val = resume_from.map(|off| format!("bytes={off}-"));
+        let sid = if let Some(ref rv) = range_val {
+            self.send_req_with_headers("GET", path, &[("Range", rv.as_str())], &[])
+                .await?
+        } else {
+            self.send_req("GET", path, &[]).await?
+        };
         let deadline = Instant::now() + wait;
-        let mut status = 0u16;
-        let mut hdr_map = HashMap::new();
-        let mut hasher = Sha256::new();
-        let mut total = 0usize;
-        let mut file = tokio::fs::File::create(dest)
-            .await
-            .map_err(|e| format!("create file failed: {e}"))?;
+        let mut file: Option<tokio::fs::File> = None;
 
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                if let Some(f) = file.as_mut() {
+                    let _ = f.flush().await;
+                }
                 return Err(format!("timeout downloading {path}"));
             }
-            let ev = self
-                .recv_frame(rem.min(Duration::from_secs(45)))
-                .await?;
+            let ev = match self.recv_frame(rem.min(DOWNLOAD_IDLE_TIMEOUT)).await {
+                Ok(ev) => ev,
+                Err(e) => {
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.flush().await;
+                    }
+                    if e == "timeout" {
+                        if Instant::now() >= deadline {
+                            return Err(format!("timeout downloading {path}"));
+                        }
+                        return Err("download stream stalled (timeout)".to_string());
+                    }
+                    return Err(e);
+                }
+            };
             if ev.stream_id != sid {
                 continue;
             }
             match ev.kind {
                 ServiceEventKind::Response(r) => {
-                    status = r.status;
+                    let mut resp_hdrs = HashMap::new();
                     for (k, v) in r.headers {
-                        hdr_map.insert(k.to_ascii_lowercase(), v);
+                        resp_hdrs.insert(k.to_ascii_lowercase(), v);
+                    }
+                    let mut opened_resume = false;
+                    if let Some(offset) = resume_from {
+                        if r.status == 206 {
+                            let parsed = resp_hdrs
+                                .get("content-range")
+                                .and_then(|s| parse_content_range(s));
+                            let etag_ok = match (state.etag.as_deref(), resp_hdrs.get("etag").map(String::as_str)) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => true,
+                            };
+                            if let Some((start, _, total)) = parsed {
+                                let disk_ok = tokio::fs::metadata(dest)
+                                    .await
+                                    .map(|m| m.len() >= offset as u64)
+                                    .unwrap_or(false);
+                                if start == offset && etag_ok && disk_ok {
+                                    let mut f = tokio::fs::OpenOptions::new()
+                                        .write(true)
+                                        .open(dest)
+                                        .await
+                                        .map_err(|e| format!("reopen file failed: {e}"))?;
+                                    f.set_len(offset as u64)
+                                        .await
+                                        .map_err(|e| format!("truncate resume file failed: {e}"))?;
+                                    f.seek(SeekFrom::Start(offset as u64))
+                                        .await
+                                        .map_err(|e| format!("seek resume file failed: {e}"))?;
+                                    state.status = 200;
+                                    if let Some(t) = total {
+                                        state.expected_total = Some(t);
+                                    }
+                                    if state.etag.is_none() {
+                                        state.etag = resp_hdrs.get("etag").cloned();
+                                    }
+                                    if !state.headers.contains_key("content-type") {
+                                        if let Some(ct) = resp_hdrs.get("content-type") {
+                                            state.headers.insert("content-type".to_string(), ct.clone());
+                                        }
+                                    }
+                                    file = Some(f);
+                                    opened_resume = true;
+                                }
+                            }
+                            if !opened_resume {
+                                self.send_reset(sid).await;
+                                state.reset();
+                                return Err("download range mismatch".to_string());
+                            }
+                        } else if r.status == 416 {
+                            if state.expected_total == Some(offset) && offset > 0 {
+                                return Ok(state.finalize_ok());
+                            }
+                            state.reset();
+                            return Err("download range not satisfiable".to_string());
+                        }
+                    }
+                    if !opened_resume {
+                        state.reset();
+                        state.status = r.status;
+                        state.etag = resp_hdrs.get("etag").cloned();
+                        state.expected_total = resp_hdrs
+                            .get("content-length")
+                            .and_then(|s| s.trim().parse::<usize>().ok());
+                        state.headers = resp_hdrs;
+                        let f = tokio::fs::File::create(dest)
+                            .await
+                            .map_err(|e| format!("create file failed: {e}"))?;
+                        file = Some(f);
                     }
                     if !r.body.is_empty() {
-                        file.write_all(&r.body)
-                            .await
-                            .map_err(|e| format!("write failed: {e}"))?;
-                        hasher.update(&r.body);
-                        total += r.body.len();
+                        if let Some(f) = file.as_mut() {
+                            f.write_all(&r.body)
+                                .await
+                                .map_err(|e| format!("write failed: {e}"))?;
+                        }
+                        state.hasher.update(&r.body);
+                        state.bytes_written += r.body.len();
                     }
                     if r.end_body {
-                        file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
-                        let hex = format!("{:x}", hasher.finalize());
-                        return Ok((status, hdr_map, total, hex));
+                        if let Some(f) = file.as_mut() {
+                            f.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                        }
+                        if state.status == 200 {
+                            if let Some(exp) = state.expected_total {
+                                if state.bytes_written < exp {
+                                    return Err(format!(
+                                        "truncated download ({}/{})",
+                                        state.bytes_written, exp
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(state.finalize_ok());
                     }
                 }
                 ServiceEventKind::BodyChunk(bc) => {
                     if !bc.data.is_empty() {
-                        file.write_all(&bc.data)
-                            .await
-                            .map_err(|e| format!("write failed: {e}"))?;
-                        hasher.update(&bc.data);
-                        total += bc.data.len();
+                        if let Some(f) = file.as_mut() {
+                            f.write_all(&bc.data)
+                                .await
+                                .map_err(|e| format!("write failed: {e}"))?;
+                        }
+                        state.hasher.update(&bc.data);
+                        state.bytes_written += bc.data.len();
                     }
                     if bc.end_body {
-                        file.flush().await.map_err(|e| format!("flush failed: {e}"))?;
-                        let hex = format!("{:x}", hasher.finalize());
-                        return Ok((status, hdr_map, total, hex));
+                        if let Some(f) = file.as_mut() {
+                            f.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                        }
+                        if state.status == 200 {
+                            if let Some(exp) = state.expected_total {
+                                if state.bytes_written < exp {
+                                    return Err(format!(
+                                        "truncated download ({}/{})",
+                                        state.bytes_written, exp
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(state.finalize_ok());
                     }
                 }
                 ServiceEventKind::Reset(rst) => {
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.flush().await;
+                    }
                     return Err(format!("download stream reset ({}): {}", rst.code, rst.reason));
                 }
                 ServiceEventKind::Unknown => {}
@@ -774,5 +977,20 @@ mod tests {
             used.insert(idx);
         }
         assert!(used.len() >= POOL_SHARDS / 2);
+    }
+
+    #[test]
+    fn test_parse_content_range() {
+        assert_eq!(
+            parse_content_range("bytes 0-1023/14714051"),
+            Some((0, 1023, Some(14714051)))
+        );
+        assert_eq!(
+            parse_content_range("bytes 4096-8191/*"),
+            Some((4096, 8191, None))
+        );
+        assert_eq!(parse_content_range("bytes 100-50/200"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+        assert_eq!(parse_content_range(""), None);
     }
 }

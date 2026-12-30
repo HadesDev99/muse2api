@@ -330,13 +330,15 @@ ACCOUNT_BLOCK_REASONS = frozenset({
 class MuseAuthError(RuntimeError):
     def __init__(self, message: str, *, reason: str = "session_expired",
                  cookies: dict | None = None, cookies_exp: dict | None = None,
-                 rotated: bool = False, checkpoint_url: str = ""):
+                 rotated: bool = False, checkpoint_url: str = "",
+                 pruned_cookies: tuple[str, ...] = ()):
         super().__init__(message)
         self.reason = reason if reason in ACCOUNT_BLOCK_REASONS else "session_expired"
         self.cookies = cookies or {}
         self.cookies_exp = cookies_exp or {}
         self.rotated = bool(rotated)
         self.checkpoint_url = str(checkpoint_url or "")
+        self.pruned_cookies = tuple(pruned_cookies or ())
 
 
 class MuseGenerationError(RuntimeError):
@@ -625,10 +627,101 @@ def _iter_response_cookies(resp) -> list[tuple[str, str, int | None]]:
     return out
 
 
-_CHROME_FALLBACK_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+_CHROME_PROFILE_CANDIDATES: tuple[tuple[str, str, str], ...] = (
+    (
+        "chrome154",
+        '"Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
+    ),
+    (
+        "chrome152_macos",
+        '"Chromium";v="152", "Google Chrome";v="152", "Not:A-Brand";v="99"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+    ),
+    (
+        "chrome145",
+        '"Chromium";v="145", "Google Chrome";v="145", "Not:A-Brand";v="99"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+    ),
+    (
+        "chrome142",
+        '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    ),
+    (
+        "chrome136",
+        '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    ),
+    (
+        "chrome131",
+        '"Chromium";v="131", "Google Chrome";v="131", "Not_A Brand";v="24"',
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    ),
 )
+
+
+def _select_chrome_profile() -> tuple[str, str, dict[str, str]]:
+    """Lock TLS impersonation, User-Agent, and Client Hints to one matching Chrome version."""
+    available: set[str] = set()
+    try:
+        from curl_cffi.requests.impersonate import BrowserType
+        available = {str(getattr(BrowserType, k)) for k in dir(BrowserType) if not k.startswith("_")}
+        available |= {k for k in dir(BrowserType) if not k.startswith("_")}
+    except Exception:
+        pass
+    for imp, sec_ch_ua, ua in _CHROME_PROFILE_CANDIDATES:
+        if not available or imp in available:
+            return imp, ua, {
+                "sec-ch-ua": sec_ch_ua,
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": '"macOS"',
+                "sec-ch-prefers-color-scheme": "light",
+            }
+    _, sec_ch_ua, ua = _CHROME_PROFILE_CANDIDATES[0]
+    return "chrome", ua, {
+        "sec-ch-ua": sec_ch_ua,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"macOS"',
+        "sec-ch-prefers-color-scheme": "light",
+    }
+
+
+MUSE_CHROME_IMPERSONATE, MUSE_CHROME_UA, MUSE_CHROME_CLIENT_HINTS = _select_chrome_profile()
+_CHROME_FALLBACK_UA = MUSE_CHROME_UA
+
+
+def _prepare_muse_http_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Attach consistent Chrome Client Hints and User-Agent without navigation-only headers."""
+    out = dict(headers or {})
+    present = {k.lower() for k in out}
+    defaults = (
+        ("sec-ch-ua", MUSE_CHROME_CLIENT_HINTS["sec-ch-ua"]),
+        ("sec-ch-ua-mobile", MUSE_CHROME_CLIENT_HINTS["sec-ch-ua-mobile"]),
+        ("sec-ch-ua-platform", MUSE_CHROME_CLIENT_HINTS["sec-ch-ua-platform"]),
+        ("sec-ch-prefers-color-scheme", MUSE_CHROME_CLIENT_HINTS["sec-ch-prefers-color-scheme"]),
+        ("User-Agent", MUSE_CHROME_UA),
+        ("Accept-Encoding", "gzip, deflate, br, zstd"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+    )
+    for key, val in defaults:
+        if key.lower() not in present:
+            out[key] = val
+    return out
+
+
+def build_vm_wake_payload(vm_id: str, trigger: str = "mount") -> dict[str, Any]:
+    """Match muse.ai web /api/hatch/vm/wake payload shape."""
+    payload: dict[str, Any] = {
+        "vm_id": vm_id,
+        "retry_count": 0,
+        "connect_attempt_id": str(uuid.uuid4()),
+        "wake_trigger": trigger,
+    }
+    if trigger == "mount":
+        payload["open_id"] = str(uuid.uuid4())
+        payload["away_ms"] = 0
+    return payload
 
 
 def _http_request_errors() -> tuple[type[BaseException], ...]:
@@ -743,7 +836,12 @@ def _get_sync_cffi_session(proxies: dict | None):
     if sess is not None:
         cache.move_to_end(key)
         return sess
-    sess = cffi_requests.Session(impersonate="chrome", discard_cookies=True)
+    # default_headers=False prevents curl_cffi from leaking Upgrade-Insecure-Requests and Sec-Fetch-User into CORS API calls.
+    sess = cffi_requests.Session(
+        impersonate=MUSE_CHROME_IMPERSONATE,
+        default_headers=False,
+        discard_cookies=True,
+    )
     cache[key] = sess
     while len(cache) > _CFFI_SYNC_MAX_PER_THREAD:
         _, old = cache.popitem(last=False)
@@ -760,7 +858,8 @@ def _get_async_cffi_session():
     sess = _CFFI_ASYNC_SESSIONS.get(loop)
     if sess is None:
         sess = cffi_requests.AsyncSession(
-            impersonate="chrome",
+            impersonate=MUSE_CHROME_IMPERSONATE,
+            default_headers=False,
             max_clients=_CFFI_ASYNC_MAX_CLIENTS,
             discard_cookies=True,
         )
@@ -802,11 +901,12 @@ def _muse_http_request(
     patched, req_fn = _requests_is_patched(method.lower())
 
     def _send_once():
+        req_headers = _prepare_muse_http_headers(headers)
         if not patched:
             try:
                 from curl_cffi import requests as cffi_requests
                 kwargs: dict = {
-                    "headers": headers,
+                    "headers": req_headers,
                     "timeout": timeout,
                     "allow_redirects": allow_redirects,
                 }
@@ -820,13 +920,12 @@ def _muse_http_request(
                     sess = _get_sync_cffi_session(proxies)
                     kwargs["discard_cookies"] = True
                     return sess.request(method.upper(), url, **kwargs)
-                kwargs["impersonate"] = "chrome"
+                kwargs["impersonate"] = MUSE_CHROME_IMPERSONATE
+                kwargs["default_headers"] = False
                 return cffi_requests.request(method.upper(), url, **kwargs)
             except ImportError:
                 pass
 
-        req_headers = dict(headers)
-        req_headers.setdefault("User-Agent", _CHROME_FALLBACK_UA)
         kwargs = {
             "headers": req_headers,
             "timeout": timeout,
@@ -899,7 +998,7 @@ async def _amuse_http_request(
     max_retries = max(0, int(proxy_retries)) if proxies else 0
     retry_errs = _http_request_errors() if max_retries else ()
     kwargs: dict = {
-        "headers": headers,
+        "headers": _prepare_muse_http_headers(headers),
         "timeout": timeout,
         "allow_redirects": allow_redirects,
         "discard_cookies": True,
@@ -1490,7 +1589,15 @@ class MuseEngine:
                     cur_exp.pop(ONE_TAP_COOKIE, None)
                     one_tap_pruned = True
                     if not cur_cookies.get("hatch_sess"):
-                        raise
+                        raise MuseAuthError(
+                            str(ot_auth_exc),
+                            reason=ot_auth_exc.reason,
+                            cookies=cur_cookies,
+                            cookies_exp=cur_exp,
+                            rotated=True,
+                            checkpoint_url=ot_auth_exc.checkpoint_url,
+                            pruned_cookies=(ONE_TAP_COOKIE,),
+                        ) from None
                     log.warning("[One-Tap Pre-Renew] Token invalid and stripped; continuing with existing hatch_sess: %s", ot_auth_exc)
                 except Exception as ot_exc:
                     if not cur_cookies.get("hatch_sess"):
@@ -1547,10 +1654,38 @@ class MuseEngine:
                         raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
                 except MuseProxyError:
                     raise
+                except MuseAuthError as ot_auth_exc:
+                    # Drop rejected One-Tap token so the expired account does not stay falsely live in the pool.
+                    cur_cookies.pop(ONE_TAP_COOKIE, None)
+                    cur_exp.pop(ONE_TAP_COOKIE, None)
+                    one_tap_pruned = True
+                    if ot_auth_exc.reason in ("checkpoint", "banned", "reactivation", "age_verification"):
+                        raise MuseAuthError(
+                            str(ot_auth_exc),
+                            reason=ot_auth_exc.reason,
+                            cookies=cur_cookies,
+                            cookies_exp=cur_exp,
+                            rotated=True,
+                            checkpoint_url=ot_auth_exc.checkpoint_url,
+                            pruned_cookies=(ONE_TAP_COOKIE,),
+                        ) from None
+                    log.warning("[One-Tap 401 Heal] Token invalid and stripped: %s", ot_auth_exc)
                 except Exception as ot_exc:
                     log.warning("[One-Tap 401 Heal] Silent re-login failed: %s", ot_exc)
 
             if r.status_code == 401:
+                if one_tap_renewed and cur_cookies.get(ONE_TAP_COOKIE):
+                    cur_cookies.pop(ONE_TAP_COOKIE, None)
+                    cur_exp.pop(ONE_TAP_COOKIE, None)
+                    one_tap_pruned = True
+                if one_tap_pruned:
+                    raise MuseAuthError(
+                        "Session expired (HTTP 401), sign in again or update cookies",
+                        cookies=cur_cookies,
+                        cookies_exp=cur_exp,
+                        rotated=True,
+                        pruned_cookies=(ONE_TAP_COOKIE,),
+                    )
                 raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
             if r.status_code == 403:
                 try:
@@ -1607,11 +1742,7 @@ class MuseEngine:
                         "POST",
                         "https://muse.ai/api/hatch/vm/wake",
                         headers=headers,
-                        json={
-                            "vm_id": vm_id,
-                            "retry_count": 0,
-                            "connect_attempt_id": str(uuid.uuid4()),
-                        },
+                        json=build_vm_wake_payload(vm_id, trigger="mount"),
                         timeout=8,
                         allow_redirects=False,
                         proxies=proxies,
@@ -1795,11 +1926,7 @@ class MuseEngine:
                     "POST",
                     "https://muse.ai/api/hatch/vm/wake",
                     headers=headers,
-                    json={
-                        "vm_id": vm_id,
-                        "retry_count": 0,
-                        "connect_attempt_id": str(uuid.uuid4()),
-                    },
+                    json=build_vm_wake_payload(vm_id, trigger="mount"),
                     timeout=8,
                     allow_redirects=False,
                     proxies=proxies,
@@ -2264,11 +2391,7 @@ class MuseEngine:
                 try:
                     _req(
                         "POST", "https://muse.ai/api/hatch/vm/wake", proxies,
-                        json_body={
-                            "vm_id": new_vm_id,
-                            "retry_count": 0,
-                            "connect_attempt_id": str(uuid.uuid4()),
-                        },
+                        json_body=build_vm_wake_payload(new_vm_id, trigger="mount"),
                         req_timeout=10.0, step="wake new VM",
                     )
                     r_fin = _req("GET", "https://muse.ai/api/session", proxies,
@@ -2529,10 +2652,7 @@ class MuseEngine:
                 if v and k not in EPHEMERAL_AUTH_COOKIES
             )
             base_headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": MUSE_CHROME_UA,
                 "Accept-Language": "en-US,en;q=0.9",
                 "Cookie": cookie_hdr,
             }
@@ -4436,6 +4556,8 @@ class MuseEngine:
 
         def checked(data: bytes, mime: str, fallback: str = "image/png",
                     name: str = "") -> tuple[bytes, str]:
+            if not data:
+                raise MuseGenerationError("Reference file is empty (0 bytes)")
             mime = (mime or "").split(";", 1)[0].strip().lower()
             mime = _MIME_ALIASES.get(mime, mime)
             if mime in _GENERIC_MIMES:
@@ -4558,6 +4680,8 @@ class MuseEngine:
             return cleaned[:80]
 
         def _checked(data: bytes, mime: str, name: str = "") -> dict:
+            if not data:
+                raise MuseGenerationError("Chat attachment is empty (0 bytes)")
             m = (mime or hint_mime or "").split(";", 1)[0].strip().lower()
             m = _MIME_ALIASES.get(m, m)
             if not m or m in _GENERIC_MIMES:

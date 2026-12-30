@@ -44,7 +44,7 @@ KNOWN_ARCHIVE_FILES = frozenset(
         "tunnel.json",
     }
 )
-KNOWN_PROXY_SETTINGS_KEYS = frozenset({"max_accounts_per_proxy", "sweep_interval_minutes"})
+KNOWN_PROXY_SETTINGS_KEYS = frozenset({"max_accounts_per_proxy", "sweep_interval_minutes", "auto_switch_proxy"})
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
 ENC_MAGIC = b"M2ABAK01"
@@ -415,7 +415,7 @@ def parse_backup_bytes(
     known_runtime_fields: frozenset[str] | set[str] | None = None,
     queue_validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     known_queue_fields: frozenset[str] | set[str] | None = None,
-    proxy_settings_validator: Callable[[dict[str, Any]], dict[str, int]] | None = None,
+    proxy_settings_validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[BackupPayload, bool]:
     if not raw:
         raise BackupValidationError("Uploaded backup file is empty")

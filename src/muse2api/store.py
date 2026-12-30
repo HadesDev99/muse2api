@@ -971,6 +971,18 @@ class Store:
                 return True
             return any(aid not in exclude_ids for aid in self._live_ids)
 
+    def has_healthy_account(self, exclude_ids: set[str] | None = None) -> bool:
+        with _LOCK:
+            self._ensure_index()
+            self._sync_small_pool_if_mutated(time.time())
+            if not self._healthy_ids:
+                return False
+            if not exclude_ids:
+                return True
+            if len(self._healthy_ids) > len(exclude_ids):
+                return True
+            return any(aid not in exclude_ids for aid in self._healthy_ids)
+
     def ready_counts(self, busy_ids: set[str] | None = None) -> dict[str, int]:
         """O(1 + |busy|) pool counts for /readyz and hedge checks without copying accounts."""
         with _LOCK:
@@ -2312,13 +2324,15 @@ class Store:
                     acc = self._pop_best_video(blocked, now)
                 else:
                     acc = self._pop_best_image(self._image_healthy_heap, blocked, now, need_healthy=True)
-                    if acc is None:
+                    # Wait for a healthy account to free up whenever healthy accounts exist; only fall back to unhealthy as last resort.
+                    if acc is None and not self._healthy_ids:
                         acc = self._pop_best_image(self._image_unhealthy_heap, blocked, now, need_healthy=False)
                     # Fallback for legacy exclude_id-only calls when only that single live account exists.
                     if acc is None and exclude_ids is None and exclude_id:
                         fallback_blocked: set[str] = set()
-                        acc = (self._pop_best_image(self._image_healthy_heap, fallback_blocked, now, need_healthy=True)
-                               or self._pop_best_image(self._image_unhealthy_heap, fallback_blocked, now, need_healthy=False))
+                        acc = self._pop_best_image(self._image_healthy_heap, fallback_blocked, now, need_healthy=True)
+                        if acc is None and not self._healthy_ids:
+                            acc = self._pop_best_image(self._image_unhealthy_heap, fallback_blocked, now, need_healthy=False)
 
             if acc is None:
                 return None

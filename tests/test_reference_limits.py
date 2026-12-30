@@ -58,6 +58,7 @@ with tempfile.TemporaryDirectory() as home:
     for invalid in [
         "data:text/plain;base64," + base64.b64encode(b"not image").decode(),
         "data:image/png;base64,%%bad%%",
+        "data:image/png;base64,",
     ]:
         try:
             engine._normalize_image(invalid)
@@ -65,6 +66,13 @@ with tempfile.TemporaryDirectory() as home:
             pass
         else:
             raise AssertionError("invalid image payload was accepted")
+
+    try:
+        app._prepare_queued_references(["data:image/jpeg;base64,"])
+    except app.HTTPException as exc:
+        assert exc.status_code == 400 and "empty" in str(exc.detail).lower(), exc.detail
+    else:
+        raise AssertionError("empty 0-byte reference was accepted into queue")
 
     oversized = "data:image/png;base64," + base64.b64encode(
         b"x" * (sys.modules[app.MuseEngine.__module__].MAX_REFERENCE_IMAGE_BYTES + 1)).decode()

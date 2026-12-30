@@ -25,7 +25,6 @@ from muse2api.proxy_pool import (  # noqa: E402
     ProxyPoolError,
     ProxyPoolManager,
     parse_and_normalize_wg_conf,
-    score_proxy_status,
 )
 import requests  # noqa: E402
 from test_invites import QueryClient  # noqa: E402
@@ -272,7 +271,7 @@ class ProxyPoolManagerTests(unittest.TestCase):
         # Excluding the only clean proxy must return None (never fall back to bad proxies)
         self.assertIsNone(self.mgr.pick_proxy([], allow_sharing=True, exclude_servers={e_ok["server"]}))
 
-        # 6. Unknown country (e.g. ipinfo 429 -> ipify without country + CF trace failed) must fail
+        # 6. Unknown country (e.g. ipinfo 429 -> geojs without country + CF trace failed) warns without hard-disabling
         self.mgr.add_http_or_socks("http://10.0.0.16:8080", name="unknown-cc")
         e_unk = self.mgr.entries[-1]
         ip_429 = MagicMock(status_code=429, content=b"rate limited")
@@ -280,8 +279,11 @@ class ProxyPoolManagerTests(unittest.TestCase):
         ipify_ok.json.return_value = {"ip": "198.51.100.77"}
         with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[ip_429, ipify_ok, TimeoutError("cf down")]):
             r_unk = self.mgr.test_entry(e_unk["id"])
-        self.assertFalse(r_unk["enabled"])
+        self.assertTrue(r_unk["enabled"])
+        self.assertFalse(r_unk["status"]["ok"])
+        self.assertFalse(r_unk["status"]["auto_disabled"])
         self.assertEqual(r_unk["status"]["quality_code"], "country_unknown")
+        self.assertIsNone(self.mgr.pick_proxy([], allow_sharing=True, exclude_servers={e_ok["server"]}))
 
         # 7. Pure IPv6 proxy (ipinfo.io fails over IPv4, v6.ipinfo.io succeeds) and dual-stack IPv6 exit detection
         self.mgr.add_http_or_socks("http://10.0.0.18:8080", name="pure-ipv6-us")
@@ -331,12 +333,33 @@ class ProxyPoolManagerTests(unittest.TestCase):
         us_cf = MagicMock(status_code=200, text="loc=US\n")
         muse_200 = MagicMock(status_code=200, text="ok")
 
-        # 1. Transient ReadTimeout on attempt 1 recovers on retry without auto-disabling
+        # 1a. ipinfo.io ReadTimeout immediately falls back to geojs.io and passes on attempt 1
+        e_geojs = self.mgr.add_http_or_socks("http://10.0.0.20:8080", name="timeout-geojs-fallback")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[requests.exceptions.ReadTimeout("ipinfo timeout"), us_ip, us_cf, muse_200],
+            ) as get_mock,
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_geojs = self.mgr.test_entry(e_geojs["id"])
+        self.assertTrue(r_geojs["enabled"])
+        self.assertTrue(r_geojs["status"]["ok"])
+        self.assertIn("geojs.io", get_mock.call_args_list[1].args[0])
+        sleep_mock.assert_not_called()
+
+        # 1b. Transient ReadTimeout on both ipinfo and geojs recovers on retry without auto-disabling
         e_blip = self.mgr.add_http_or_socks("http://10.0.0.21:8080", name="blip-http")
         with (
             patch(
                 "muse2api.proxy_pool.requests.Session.get",
-                side_effect=[requests.exceptions.ReadTimeout("read timeout=10"), us_ip, us_cf, muse_200],
+                side_effect=[
+                    requests.exceptions.ReadTimeout("ipinfo timeout"),
+                    requests.exceptions.ReadTimeout("geojs timeout"),
+                    us_ip,
+                    us_cf,
+                    muse_200,
+                ],
             ),
             patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
         ):
@@ -359,7 +382,7 @@ class ProxyPoolManagerTests(unittest.TestCase):
         self.assertTrue(r_muse["status"]["ok"])
         sleep_mock.assert_called_once_with(1.0)
 
-        # 3. Persistent IPv4 proxy failure auto-disables after 2 retries and preserves ipinfo.io error (not v6.ipinfo.io)
+        # 3. Persistent transient IPv4 error retries twice, preserves ipinfo.io error, and warns without hard-disabling
         e_dead = self.mgr.add_http_or_socks("http://10.0.0.23:8080", name="dead-ipv4")
         v4_err = requests.exceptions.ProxyError("HTTPSConnectionPool(host='ipinfo.io', port=443): tunnel dropped")
         v6_err = requests.exceptions.ProxyError("HTTPSConnectionPool(host='v6.ipinfo.io', port=443): 502 Bad Gateway")
@@ -371,13 +394,14 @@ class ProxyPoolManagerTests(unittest.TestCase):
             patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
         ):
             r_dead = self.mgr.test_entry(e_dead["id"])
-        self.assertFalse(r_dead["enabled"])
-        self.assertTrue(r_dead["status"]["auto_disabled"])
+        self.assertTrue(r_dead["enabled"])
+        self.assertFalse(r_dead["status"]["ok"])
+        self.assertFalse(r_dead["status"]["auto_disabled"])
         self.assertIn("ipinfo.io", r_dead["status"]["error"])
         self.assertNotIn("v6.ipinfo.io", r_dead["status"]["error"])
         self.assertEqual(sleep_mock.call_count, 2)
 
-        # 4. Proxy 407 auth error fails immediately with zero retries
+        # 4. Proxy 407 auth error fails immediately with zero retries and auto-disables
         e_407 = self.mgr.add_http_or_socks("http://10.0.0.24:8080", name="bad-auth")
         with (
             patch(
@@ -388,8 +412,25 @@ class ProxyPoolManagerTests(unittest.TestCase):
         ):
             r_407 = self.mgr.test_entry(e_407["id"])
         self.assertFalse(r_407["enabled"])
+        self.assertTrue(r_407["status"]["auto_disabled"])
         self.assertEqual(get_mock.call_count, 1)
         sleep_mock.assert_not_called()
+
+        # 5. Temporary muse.ai HTTP 503 overload warns without hard-disabling the proxy
+        e_503 = self.mgr.add_http_or_socks("http://10.0.0.25:8080", name="muse-503")
+        muse_503 = MagicMock(status_code=503, text="Service Unavailable")
+        with (
+            patch(
+                "muse2api.proxy_pool.requests.Session.get",
+                side_effect=[us_ip, us_cf, muse_503, us_ip, us_cf, muse_503, us_ip, us_cf, muse_503],
+            ),
+            patch("muse2api.proxy_pool.time.sleep") as sleep_mock,
+        ):
+            r_503 = self.mgr.test_entry(e_503["id"])
+        self.assertTrue(r_503["enabled"])
+        self.assertFalse(r_503["status"]["ok"])
+        self.assertFalse(r_503["status"]["auto_disabled"])
+        self.assertEqual(sleep_mock.call_count, 2)
 
     def test_recover_auto_disabled_respects_eligibility_backoff_and_wireguard_cleanup(self):
         base_now = 1_800_000_000
@@ -644,68 +685,52 @@ class ProxyPoolManagerTests(unittest.TestCase):
             self.assertEqual(self.mgr.recover_auto_disabled(), [])
         probe_mock.assert_not_called()
 
-    def test_proxy_quality_scoring_recent_fails_decay_and_scheduler_ranking(self):
-        # 1. Pure score tiers: fast clean A, slower B/C, geo mismatch penalty, Muse /access bonus, failed F
-        self.assertEqual(score_proxy_status({"ok": False, "quality_ok": False}), (0, "F"))
-        sc_fast, gr_fast = score_proxy_status({"ok": True, "latency_ms": 600, "country": "US", "cf_country": "US"})
-        self.assertEqual((sc_fast, gr_fast), (100, "A"))
-        sc_mid, gr_mid = score_proxy_status({"ok": True, "latency_ms": 1800, "country": "GB", "cf_country": "GB"})
-        self.assertEqual(gr_mid, "B")
-        self.assertTrue(70 <= sc_mid < 85)
-        sc_slow, gr_slow = score_proxy_status({"ok": True, "latency_ms": 3400, "country": "US", "cf_country": "US"})
-        self.assertEqual(gr_slow, "C")
-        sc_geo, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "CA"})
-        sc_same, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US"})
-        self.assertLess(sc_geo, sc_same)
-        sc_bonus, _ = score_proxy_status({"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US", "muse_geo_ok": True})
-        self.assertEqual(sc_bonus, min(100, sc_same + 5))
-
-        # 2. Stable proxy beats slightly faster flapping proxy in pick_proxy
-        e_flap = self.mgr.add_http_or_socks("http://10.0.0.51:10001", name="ss-flap")
-        e_steady = self.mgr.add_http_or_socks("http://10.0.0.52:10002", name="ss-steady")
-        e_flap["status"] = {
+    def test_scheduler_ranks_by_load_and_latency_and_strips_legacy_scores(self):
+        # 1. With equal account load, pick_proxy chooses lowest latency
+        e_fast = self.mgr.add_http_or_socks("http://10.0.0.51:10001", name="ss-fast")
+        e_slow = self.mgr.add_http_or_socks("http://10.0.0.52:10002", name="ss-slow")
+        e_fast["status"] = {
             "ok": True,
             "quality_ok": True,
             "latency_ms": 900,
             "country": "US",
             "cf_country": "US",
-            "recent_fails": 2,
-            "quality_score": 78,
-            "quality_grade": "B",
         }
-        e_steady["status"] = {
+        e_slow["status"] = {
             "ok": True,
             "quality_ok": True,
-            "latency_ms": 1100,
+            "latency_ms": 1400,
             "country": "US",
             "cf_country": "US",
-            "recent_fails": 0,
-            "quality_score": 94,
-            "quality_grade": "A",
         }
         picked = self.mgr.pick_proxy([], allow_sharing=True)
-        self.assertEqual(picked["id"], e_steady["id"])
+        self.assertEqual(picked["id"], e_fast["id"])
 
-        # 3. Clean pass decays recent_fails and updates quality_score; public_entry backfills legacy statuses
-        us_ip = MagicMock(status_code=200, content=b'{"ip":"72.1.1.9","country":"US"}')
-        us_ip.json.return_value = {"ip": "72.1.1.9", "country": "US"}
-        us_cf = MagicMock(status_code=200, text="loc=US\n")
-        muse_200 = MagicMock(status_code=200, text="ok")
-        with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]):
-            r_heal = self.mgr.test_entry(e_flap["id"])
-        self.assertEqual(r_heal["status"]["recent_fails"], 1)
-        self.assertIn(r_heal["status"]["quality_grade"], ("A", "B"))
-        self.assertGreater(r_heal["status"]["quality_score"], 70)
+        # 2. Fewer assigned accounts beats lower latency when sharing
+        accounts = [{"id": "acc-1", "proxy": {"server": e_fast["server"]}}]
+        picked_balanced = self.mgr.pick_proxy(accounts, allow_sharing=True)
+        self.assertEqual(picked_balanced["id"], e_slow["id"])
 
+        # 3. public_entry strips legacy score fields and _summarize_proxy_tests omits score metrics
         legacy = self.mgr.add_http_or_socks("http://10.0.0.53:10003", name="ss-legacy")
-        legacy["status"] = {"ok": True, "latency_ms": 1200, "country": "US", "cf_country": "US"}
+        legacy["status"] = {
+            "ok": True,
+            "latency_ms": 1200,
+            "country": "US",
+            "cf_country": "US",
+            "quality_score": 92,
+            "quality_grade": "A",
+            "recent_fails": 1,
+        }
         pub = self.mgr.public_entry(legacy, [])
-        self.assertEqual(pub["status"]["quality_grade"], "A")
-        self.assertGreaterEqual(pub["status"]["quality_score"], 85)
+        self.assertNotIn("quality_score", pub["status"])
+        self.assertNotIn("quality_grade", pub["status"])
+        self.assertNotIn("recent_fails", pub["status"])
 
-        summary = app._summarize_proxy_tests([e_steady, legacy])
-        self.assertIsNotNone(summary["avg_score"])
-        self.assertEqual(summary["grade_counts"].get("A"), 2)
+        summary = app._summarize_proxy_tests([e_fast, legacy])
+        self.assertNotIn("avg_score", summary)
+        self.assertNotIn("grade_counts", summary)
+        self.assertEqual(summary["ok_count"], 2)
 
 
 class ProxyPoolRouteTests(unittest.TestCase):
@@ -715,6 +740,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
         self._orig_accounts = list(app.store.accounts)
         self._orig_max_per_proxy = app.proxy_pool.max_accounts_per_proxy
         self._orig_sweep_interval = app.proxy_pool.sweep_interval_minutes
+        self._orig_auto_switch = app.proxy_pool.auto_switch_proxy
         app.proxy_pool.entries = []
         app.store.accounts = [
             {
@@ -732,6 +758,7 @@ class ProxyPoolRouteTests(unittest.TestCase):
         app.proxy_pool.entries = self._orig_entries
         app.proxy_pool.set_max_accounts_per_proxy(self._orig_max_per_proxy)
         app.proxy_pool.set_sweep_interval_minutes(self._orig_sweep_interval)
+        app.proxy_pool.set_auto_switch_proxy(self._orig_auto_switch)
         app.store.accounts = self._orig_accounts
 
     def test_full_http_and_wireguard_routes(self):
@@ -897,6 +924,47 @@ class ProxyPoolRouteTests(unittest.TestCase):
             self.assertEqual(len(body2["disabled_accounts"]), 1)
             self.assertFalse(app.store.accounts[0]["enabled"])
             self.assertEqual(app.store.accounts[0]["proxy"]["server"], good_px["server"])
+
+        asyncio.run(_run())
+
+    def test_transient_timeout_keeps_proxy_and_bound_accounts_enabled_across_sweep(self):
+        async def _run():
+            r1 = await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "flaky-node", "server": "http://198.51.100.29:3128", "verify": False},
+            )
+            px = r1.json()["proxy"]
+            app.proxy_pool.get_entry(px["id"])["status"] = {
+                "ok": True,
+                "quality_ok": True,
+                "country": "US",
+                "latency_ms": 50,
+            }
+            app.store.accounts[0]["proxy"] = {"server": px["server"]}
+            app.store.accounts[0]["enabled"] = True
+
+            with (
+                patch(
+                    "muse2api.proxy_pool.requests.Session.get",
+                    side_effect=requests.exceptions.ReadTimeout("ipinfo timeout"),
+                ),
+                patch("muse2api.proxy_pool.time.sleep"),
+            ):
+                rt = await self.client.post(f"/admin/proxies/{px['id']}/test")
+                self.assertEqual(rt.status_code, 200)
+                body = rt.json()
+                self.assertFalse(body["ok"])
+                self.assertFalse(body["auto_disabled"])
+                self.assertTrue(body["proxy"]["enabled"])
+                self.assertEqual(body["migrated_accounts"], [])
+                self.assertEqual(body["disabled_accounts"], [])
+
+                # Background sweep & reconcile must NOT kick the bound account off a transiently-warning proxy
+                app._sweep_proxies_sync()
+
+            self.assertTrue(app.proxy_pool.get_entry(px["id"])["enabled"])
+            self.assertTrue(app.store.accounts[0]["enabled"])
+            self.assertEqual(app.store.accounts[0]["proxy"]["server"], px["server"])
 
         asyncio.run(_run())
 
@@ -1205,8 +1273,6 @@ class ProxyPoolRouteTests(unittest.TestCase):
                     "country": "US",
                     "exit_ip": ip,
                     "latency_ms": 40,
-                    "quality_score": 95,
-                    "quality_grade": "A",
                 }
 
             app.store.accounts = [
@@ -1259,8 +1325,6 @@ class ProxyPoolRouteTests(unittest.TestCase):
                     "country": "US",
                     "exit_ip": "72.14.148.72",
                     "latency_ms": 45,
-                    "quality_score": 94,
-                    "quality_grade": "A",
                     "auto_disabled": False,
                 }
                 return [e2]
@@ -1356,6 +1420,120 @@ class ProxyPoolRouteTests(unittest.TestCase):
             self.assertTrue(app.store.get_account("a_legacy")["enabled"])
             self.assertFalse(app.store.get_account("a_legacy")["proxy_auto_disabled"])
             self.assertEqual(app.store.get_account("a_legacy")["proxy"]["server"], p2["server"])
+
+        asyncio.run(_run())
+
+    def test_auto_switch_proxy_toggle_prevents_ip_jumping_and_preserves_same_proxy_recovery(self):
+        async def _run():
+            # Reject invalid non-bool values and verify persistence across ProxyPoolManager reload.
+            r_bad_str = await self.client.put("/admin/proxies/settings", json_data={"auto_switch_proxy": "false"})
+            self.assertEqual(r_bad_str.status_code, 422)
+            r_bad_int = await self.client.put("/admin/proxies/settings", json_data={"auto_switch_proxy": 0})
+            self.assertEqual(r_bad_int.status_code, 422)
+            with self.assertRaises(ProxyPoolError):
+                app.proxy_pool.set_auto_switch_proxy(0)  # type: ignore[arg-type]
+
+            r_off = await self.client.put("/admin/proxies/settings", json_data={"auto_switch_proxy": False})
+            self.assertEqual(r_off.status_code, 200)
+            self.assertFalse(r_off.json()["auto_switch_proxy"])
+            self.assertFalse(ProxyPoolManager(app.CFG).auto_switch_proxy)
+
+            p1 = (await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "px-stick-1", "server": "http://198.51.100.91:3128", "verify": False},
+            )).json()["proxy"]
+            p2 = (await self.client.post(
+                "/admin/proxies",
+                json_data={"name": "px-stick-2", "server": "http://198.51.100.92:3128", "verify": False},
+            )).json()["proxy"]
+            for pid, ip in ((p1["id"], "72.14.148.91"), (p2["id"], "72.14.148.92")):
+                app.proxy_pool.get_entry(pid)["status"] = {
+                    "ok": True,
+                    "quality_ok": True,
+                    "country": "US",
+                    "exit_ip": ip,
+                    "latency_ms": 35,
+                }
+
+            app.store.accounts = [
+                {
+                    "id": "a_stick",
+                    "label": "Stick1",
+                    "enabled": True,
+                    "ok": True,
+                    "cookies": {"hatch_sess": "s1"},
+                    "proxy": {"server": p1["server"]},
+                    "proxy_status": {},
+                },
+            ]
+
+            # 1) Failing p1 while p2 is healthy & free must pause a_stick on p1, NEVER jump to p2.
+            vn_resp = MagicMock(status_code=200, content=b'{"ip":"14.1.2.3","country":"VN"}')
+            vn_resp.json.return_value = {"ip": "14.1.2.3", "country": "VN"}
+            with patch("muse2api.proxy_pool.requests.Session.get", return_value=vn_resp):
+                r_fail = await self.client.post(f"/admin/proxies/{p1['id']}/test")
+            self.assertEqual(r_fail.status_code, 200)
+            self.assertEqual(r_fail.json()["migrated_accounts"], [])
+            self.assertEqual(len(r_fail.json()["disabled_accounts"]), 1)
+            acc = app.store.get_account("a_stick")
+            self.assertFalse(acc["enabled"])
+            self.assertTrue(acc["proxy_auto_disabled"])
+            self.assertEqual(acc["proxy"]["server"], p1["server"])
+            self.assertIn("auto-switch off", acc["note"])
+
+            # 2) Adding a new verified healthy proxy p3 must NOT pull a_stick off p1 onto p3.
+            us_ip = MagicMock(status_code=200, content=b'{"ip":"72.14.148.93","country":"US"}')
+            us_ip.json.return_value = {"ip": "72.14.148.93", "country": "US"}
+            us_cf = MagicMock(status_code=200, text="loc=US\n")
+            muse_200 = MagicMock(status_code=200, text="ok")
+            with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[us_ip, us_cf, muse_200]):
+                r_p3 = await self.client.post(
+                    "/admin/proxies",
+                    json_data={"name": "px-stick-3", "server": "http://198.51.100.93:3128", "verify": True},
+                )
+            self.assertEqual(r_p3.status_code, 200)
+            self.assertEqual(r_p3.json()["restored_accounts"], [])
+            self.assertFalse(app.store.get_account("a_stick")["enabled"])
+            self.assertEqual(app.store.get_account("a_stick")["proxy"]["server"], p1["server"])
+
+            # 3) AutoImportManager._resolve_proxy must NOT jump an existing account off its disabled proxy.
+            from muse2api.auto_import import AutoImportManager, parse_import_lines
+            cred = parse_import_lines("stick1@example.com|Pw1!")[0][0]
+            _, _, _, resolve_err = AutoImportManager._resolve_proxy(
+                cred, app.store.get_account("a_stick"), app.proxy_pool, app.store.accounts, "pool", True
+            )
+            self.assertIsNotNone(resolve_err)
+
+            # 4) Recovering p1 itself MUST restore a_stick on p1 (same IP).
+            us_ip1 = MagicMock(status_code=200, content=b'{"ip":"72.14.148.91","country":"US"}')
+            us_ip1.json.return_value = {"ip": "72.14.148.91", "country": "US"}
+            with patch("muse2api.proxy_pool.requests.Session.get", side_effect=[us_ip1, us_cf, muse_200]):
+                r_en1 = await self.client.patch(f"/admin/proxies/{p1['id']}", json_data={"enabled": True})
+            self.assertEqual(r_en1.status_code, 200)
+            self.assertEqual(len(r_en1.json()["restored_accounts"]), 1)
+            self.assertTrue(app.store.get_account("a_stick")["enabled"])
+            self.assertEqual(app.store.get_account("a_stick")["proxy"]["server"], p1["server"])
+            self.assertIn("Auto-restored on recovered proxy px-stick-1", app.store.get_account("a_stick")["note"])
+
+            # 5) Force-deleting p1 with auto_switch_proxy=False must disable+unbind instead of migrating to p2/p3.
+            r_del1 = await self.client.delete(f"/admin/proxies/{p1['id']}?force=true")
+            self.assertEqual(r_del1.status_code, 200)
+            self.assertEqual(r_del1.json()["migrated_count"], 0)
+            self.assertEqual(r_del1.json()["disabled_count"], 1)
+            self.assertEqual(r_del1.json()["unbound_count"], 1)
+            acc_after_del = app.store.get_account("a_stick")
+            self.assertFalse(acc_after_del["enabled"])
+            self.assertEqual(acc_after_del["proxy"], {})
+            self.assertIn("auto-switch off", acc_after_del["note"])
+
+            # 6) Turning auto_switch_proxy back ON immediately restores the paused account onto a healthy proxy.
+            r_on = await self.client.put("/admin/proxies/settings", json_data={"auto_switch_proxy": True})
+            self.assertEqual(r_on.status_code, 200)
+            self.assertTrue(r_on.json()["auto_switch_proxy"])
+            self.assertEqual(len(r_on.json()["restored_accounts"]), 1)
+            acc_restored = app.store.get_account("a_stick")
+            self.assertTrue(acc_restored["enabled"])
+            self.assertIn(acc_restored["proxy"]["server"], {p2["server"], r_p3.json()["proxy"]["server"]})
 
         asyncio.run(_run())
 

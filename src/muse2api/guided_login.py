@@ -1920,7 +1920,7 @@ class GuidedLoginManager:
                     await asyncio.sleep(1.5)
                     return
                 if isinstance(res, dict):
-                    for key in ("vpn_account", "added_count", "ok_count", "auto_disabled_count", "avg_score", "grade_counts", "errors"):
+                    for key in ("vpn_account", "added_count", "ok_count", "auto_disabled_count", "errors"):
                         if key in res:
                             session[key] = res[key]
                     if res.get("vpn_account") and isinstance(res["vpn_account"], dict):

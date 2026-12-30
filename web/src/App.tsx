@@ -162,6 +162,7 @@ export function App() {
   const [portRange, setPortRange] = useState<[number, number]>([18801, 18900])
   const [maxAccountsPerProxy, setMaxAccountsPerProxy] = useState(5)
   const [proxySweepInterval, setProxySweepInterval] = useState(5)
+  const [autoSwitchProxy, setAutoSwitchProxy] = useState(true)
 
   const [tasks, setTasks] = useState<TaskItem[]>([])
   const [tasksRefreshTick, setTasksRefreshTick] = useState(0)
@@ -272,6 +273,9 @@ export function App() {
     }
     if (typeof d.sweep_interval_minutes === "number" && d.sweep_interval_minutes >= 1) {
       setProxySweepInterval(d.sweep_interval_minutes)
+    }
+    if (typeof d.auto_switch_proxy === "boolean") {
+      setAutoSwitchProxy(d.auto_switch_proxy)
     }
   }, [])
 
@@ -1298,6 +1302,7 @@ export function App() {
                   portRange={portRange}
                   maxAccountsPerProxy={maxAccountsPerProxy}
                   sweepIntervalMinutes={proxySweepInterval}
+                  autoSwitchProxy={autoSwitchProxy}
                   sourceFilter={proxySourceFilter}
                   onSourceFilterChange={setProxySourceFilter}
                   lang={lang}
@@ -1320,6 +1325,7 @@ export function App() {
                   vpnAccounts={vpnAccounts}
                   proxies={proxies}
                   vpnLoginAvailable={vpnLoginAvailable}
+                  autoSwitchProxy={autoSwitchProxy}
                   lang={lang}
                   api={api}
                   tr={tr}
