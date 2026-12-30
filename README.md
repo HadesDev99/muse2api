@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.4.0-brightgreen" alt="Version 2.4.0" />
+  <img src="https://img.shields.io/badge/Version-2.5.0-brightgreen" alt="Version 2.5.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,9 +22,11 @@ Muse2API dùng **Rust Tokio Noise Worker (`muse-noise-worker`)** kết nối tr�
 
 ---
 
-## Tính năng nổi bật (v2.4.0)
+## Tính năng nổi bật (v2.5.0)
 
-- **Proxy tùy chọn cho đăng nhập VPN, điểm chất lượng proxy 0 đến 100 & tự hồi phục tài khoản (`v2.4.0`)**: Cho phép chọn proxy từ kho hoặc nhập tay HTTP/SOCKS5 khi đăng nhập, đăng nhập lại và tự gia hạn cookie ngầm cho Surfshark/Proton, hỗ trợ đổi hoặc gỡ proxy 1 chạm, kiểm tra nhanh proxy trong 6 giây trước khi mở Chrome, tách rõ lỗi proxy với lỗi phiên và cảnh báo khi proxy nguồn bị xóa/tắt/rớt; tự chấm điểm chất lượng proxy 0 đến 100 (hạng A đến F) và tự động mở lại các tài khoản Muse bị tạm tắt tạm thời do mất proxy ngay khi mạng hồi phục.
+- **Sao lưu mã hóa & Khôi phục nạp nóng 1 chạm (`v2.5.0`)**: Xuất toàn bộ cấu hình vận hành (tài khoản Muse, proxy, tệp WireGuard, tài khoản VPN, cài đặt runtime/hàng đợi và Cloudflare Tunnel) thành `.zip` thường hoặc `.m2abak` mã hóa mật khẩu ngay trong **Cài đặt > Sao lưu & Khôi phục** (và Desktop Tauri) hoặc qua `/admin/backup/*`, tự kiểm tra toàn vẹn SHA-256, kiểm tương thích phiên bản, tạo bản dự phòng `data/backups/pre-restore-*.zip`, nạp nóng không cần khởi động lại và tự hoàn tác khi lỗi.
+- **Gia cố độ ổn định phiên, tải Media nối tiếp & tinh gọn Proxy / Cài đặt (`v2.5.0`)**: Đồng bộ bộ header Chrome TLS/UA/Client Hints và múi giờ Falco theo vùng proxy, hỗ trợ tải media nối lại bằng HTTP Range trên cả Rust lẫn Python Noise worker, ưu tiên lập lịch tài khoản khỏe và xoay dự phòng khi lỗi xác thực; tinh gọn kho Proxy về 3 trạng thái thực tế (`Tốt` kèm ms, `Tạm lỗi`, `Bị chặn vùng`), không tự tắt cứng proxy khi gặp timeout/5xx tạm thời, gộp `auto_switch_proxy` về 1 công tắc chung; hợp nhất `queue_timeout` vào `data/runtime-settings.json`, hiển thị các mục đang ghi đè `.env` kèm nút khôi phục mặc định (`POST /admin/runtime-settings/reset`), gộp lưu media thành 1 chế độ 3 mức, cảnh báo khi `Public Base URL` ghi đè Tunnel và đồng bộ luồng mặc định của Tự động nhập theo Cài đặt.
+- **Proxy tùy chọn cho đăng nhập VPN & tự hồi phục tài khoản (`v2.4.0`)**: Cho phép chọn proxy từ kho hoặc nhập tay HTTP/SOCKS5 khi đăng nhập, đăng nhập lại và tự gia hạn cookie ngầm cho Surfshark/Proton, hỗ trợ đổi hoặc gỡ proxy 1 chạm, kiểm tra nhanh proxy trong 6 giây trước khi mở Chrome, tách rõ lỗi proxy với lỗi phiên và cảnh báo khi proxy nguồn bị xóa/tắt/rớt; tự động mở lại các tài khoản Muse bị tạm tắt tạm thời do mất proxy ngay khi mạng hồi phục.
 - **Tự nhập / Tự đăng nhập lại song song & ổn định tạo video (`v2.4.0`)**: Nâng cấp Auto-Import và Auto Re-Login chạy song song 1 đến 10 luồng (mặc định 3) có giữ chỗ proxy chống trùng slot; bổ sung dự phòng GeoJS, phân loại lỗi `budget_exhausted` và định dạng video trên cả Rust lẫn Python worker, hạ ưu tiên tự hồi theo `video_fail_streak`, tự xóa tạm nghỉ vùng khi đổi proxy, hỗ trợ trường `seconds` trên `POST /v1/videos` và phân tầng timeout video mặc định theo độ dài clip.
 - **Quản lý tài khoản VPN Surfshark / Proton & tự giữ phiên (`v2.3.0`)**: Đăng nhập 1 chạm ngay trong bảng quản trị (mở Chrome thật trên máy hoặc chạy Xvfb trong Docker) để tự động sinh và kiểm tra IP hàng loạt cấu hình WireGuard; lưu hồ sơ Chromium riêng theo từng tài khoản để tự hồi sinh phiên ngầm khi cookie hết hạn hoặc gặp Cloudflare, tự đọc và theo dõi ngày hết hạn gói (subscription) kèm cảnh báo 7 ngày và ghi chú tay; bổ sung tìm kiếm, lọc theo nguồn/trạng thái, phân trang và thao tác hàng loạt trên tab Proxy (mở dải cổng `18801 đến 18900`).
 - **Tùy chọn bỏ mật khẩu quản trị cục bộ, khôi phục 1 lệnh & nâng cấp an toàn (`v2.3.0`)**: Cho phép chọn bỏ mật khẩu quản trị trên máy cục bộ (API `/v1/*` và truy cập từ xa qua Tunnel vẫn luôn khóa bằng `MUSE2API_KEY`), bổ sung script khôi phục khẩn cấp 1 lệnh chạy 100% cục bộ cho macOS/Linux/Windows, tự đăng nhập lại tài khoản Muse hết phiên nối tiếp theo từng đợt 5 tài khoản, và thêm cổng kiểm tra tác vụ nền (`/admin/update/preflight`) cùng dọn sạch tiến trình trình duyệt và xả SQLite trước khi nâng cấp trên cả Web lẫn Desktop App.
@@ -275,7 +277,7 @@ curl -L "http://127.0.0.1:18610/v1/videos/<task_id>/content" -H "Authorization: 
 
 ## Biến môi trường chính
 
-Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng và lưu bền vững ngay trong tab **Cài đặt** (`/admin`, `GET/PUT /admin/runtime-settings`) mà không cần khởi động lại. Xem đầy đủ chú thích trong [.env.example](.env.example).
+Hầu hết thông số vận hành bên dưới còn có thể chỉnh nóng và lưu bền vững ngay trong tab **Cài đặt** (`/admin`, `GET/PUT /admin/runtime-settings`, và khôi phục về mặc định `.env` qua `POST /admin/runtime-settings/reset`) mà không cần khởi động lại. Xem đầy đủ chú thích trong [.env.example](.env.example).
 
 | Tên biến | Mặc định | Mô tả |
 |---|---|---|

@@ -1087,9 +1087,7 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 page.js("(() => { const el = document.querySelector('[data-testid=\"input-media-retention\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '7'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
-                end = time.monotonic() + 3
-                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" for e in events) and time.monotonic() < end:
-                    time.sleep(0.05)
+                wait("document.querySelector('[data-testid=\"settings-card-runtime\"]')?.innerText.includes('Media: 7 ngày')")
                 wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 mr_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
                 check(len(mr_puts) == 1 and mr_puts[0]["body"] == {"media_retention_days": 7}, f"Media retention PUT mismatch: {mr_puts}")
@@ -1104,18 +1102,22 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                     time.sleep(0.05)
                 wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 page.js("document.querySelector('[data-nav=\"pool\"]').click()")
-                wait("!!document.querySelector('[data-testid=\"btn-auto-import\"]')")
+                wait("getComputedStyle(document.querySelector('[data-tab-panel=\"pool\"]')).display !== 'none' && !!document.querySelector('[data-testid=\"btn-auto-import\"]')")
                 page.js("document.querySelector('[data-testid=\"btn-auto-import\"]').click()")
-                wait("!!document.querySelector('[data-testid=\"ai-concurrency-input\"]')")
-                check(page.js("document.querySelector('[data-testid=\"ai-concurrency-input\"]').value") == "5", "AutoImport concurrency should inherit Settings default 5")
+                wait("document.querySelector('[data-testid=\"ai-concurrency-input\"]')?.value === '5'")
                 page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
                 wait("!document.querySelector('[data-testid=\"auto-import-dialog\"]')")
                 page.js("document.querySelector('[data-nav=\"settings\"]').click()")
-                wait("!!document.querySelector('[data-testid=\"input-relogin-concurrency\"]')")
+                wait("getComputedStyle(document.querySelector('[data-tab-panel=\"settings\"]')).display !== 'none' && document.querySelector('[data-testid=\"input-relogin-concurrency\"]')?.value === '5'")
+                events.clear()
                 page.js("(() => { const el = document.querySelector('[data-testid=\"input-relogin-concurrency\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '3'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
                 wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" and e["body"] == {"auto_relogin_concurrency": 3} for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
                 wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                time.sleep(0.15)
 
                 # Verify auto-renewal timing inputs save live and reflect on Pool badge
                 for tid in ("input-keepalive-interval", "input-relogin-batch", "input-relogin-concurrency", "input-relogin-cooldown"):

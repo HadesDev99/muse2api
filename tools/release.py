@@ -79,6 +79,8 @@ RELEASE_PYTHON_TESTS = (
     "test_keepalive_scheduling.py",
     "test_video_rolling_cooldown.py",
     "test_timeout_failover.py",
+    "test_auth_failover_and_pool_health.py",
+    "test_browser_header_consistency.py",
     "test_busy_retry.py",
     "test_refusal_rotation.py",
     "test_proxy_pool.py",

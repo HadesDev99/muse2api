@@ -1,7 +1,7 @@
 # MUSE2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.4.0-brightgreen" alt="Version 2.4.0" />
+  <img src="https://img.shields.io/badge/Version-2.5.0-brightgreen" alt="Version 2.5.0" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -22,9 +22,11 @@ Muse2API uses a **Rust Tokio Noise Worker (`muse-noise-worker`)** that connects 
 
 ---
 
-## Key Features (v2.4.0)
+## Key Features (v2.5.0)
 
-- **Optional VPN Login Proxy, 0 to 100 Proxy Quality Scoring & Account Auto-Restore (`v2.4.0`)**: Supports optional Pool or custom HTTP/SOCKS5 proxies for Surfshark/Proton login, re-authentication, and silent cookie refresh with 1-click proxy edit/removal, 6-second preflight before Chrome launch, clean proxy vs session error separation, and pool issue alerts; scores proxy quality from 0 to 100 (grades A to F) and automatically restores Muse accounts paused solely by temporary proxy outages once proxies recover or capacity opens.
+- **One-Click Encrypted Backup & Zero-Restart Hot Restore (`v2.5.0`)**: Exports all operational state (Muse accounts, proxies, WireGuard configs, VPN accounts, runtime/queue settings, and Cloudflare Tunnel config/credentials) as a plain `.zip` or password-encrypted `.m2abak` archive directly from **Settings > Backup & Restore** (Web & Desktop App) or `/admin/backup/*`, with per-file SHA-256 verification, schema compatibility checks, automatic `data/backups/pre-restore-*.zip` safety snapshots, zero-restart hot-reload, and automatic rollback on failure.
+- **Session Hardening, Resumable Downloads & Streamlined Proxy / Settings (`v2.5.0`)**: Aligns Chrome TLS/UA/Client Hints headers and Falco telemetry timezone with each proxy region, adds resumable HTTP Range media downloads across Rust and Python Noise workers, schedules healthy accounts first with multi-account auth failover; simplifies Proxy Pool status to 3 clear states (`Good` with ms, `Temporary error`, `Region blocked`), never hard-disabling proxies on transient timeout/5xx errors, with a single global `auto_switch_proxy` toggle; unifies `queue_timeout` into `data/runtime-settings.json`, exposes overridden `.env` keys with `POST /admin/runtime-settings/reset`, merges media storage into 1 unified 3-mode selector, warns when `Public Base URL` overrides an active Tunnel, and syncs Auto-Import default concurrency from Settings.
+- **Optional VPN Login Proxy & Account Auto-Restore (`v2.4.0`)**: Supports optional Pool or custom HTTP/SOCKS5 proxies for Surfshark/Proton login, re-authentication, and silent cookie refresh with 1-click proxy edit/removal, 6-second preflight before Chrome launch, clean proxy vs session error separation, and pool issue alerts; automatically restores Muse accounts paused solely by temporary proxy outages once proxies recover or capacity opens.
 - **Parallel Auto-Import / Auto Re-Login & Video Stability (`v2.4.0`)**: Runs Auto-Import and Auto Re-Login in parallel (1 to 10 threads, default 3) with in-flight proxy slot locking; adds GeoJS fallback, video `budget_exhausted` and formatting error detection across Rust and Python workers, decaying `video_fail_streak` demotion, automatic region cooldown reset on proxy change, `seconds` alias on `POST /v1/videos`, and duration-tiered default video timeouts.
 - **In-App Surfshark / Proton VPN Management & Auto Session Refresh (`v2.3.0`)**: 1-click browser login (real Chrome on host/Desktop or virtual Xvfb display inside Docker) to auto-provision and IP-check WireGuard tunnels; persists an isolated Chromium profile per VPN account to silently refresh expired cookies or Cloudflare blocks, auto-fetches subscription expiry and auto-renew status with 7-day warnings and manual notes, and upgrades the Proxy Pool tab with search, filters, pagination, batch actions, and port range `18801 to 18900`.
 - **Passwordless Local Admin, 1-Command Recovery & Safe Upgrades (`v2.3.0`)**: Lets local deployments skip the admin password while keeping `/v1/*` and remote Tunnel access protected by `MUSE2API_KEY`, ships 100% local emergency recovery scripts for macOS/Linux/Windows, chains expired Muse account auto re-login in batches of 5, and guards upgrades across Web and Desktop App with `/admin/update/preflight`, browser process cleanup, and SQLite checkpointing.
@@ -275,7 +277,7 @@ curl -L "http://127.0.0.1:18610/v1/videos/<task_id>/content" -H "Authorization: 
 
 ## Key Environment Variables
 
-Most operational parameters below can also be updated live and persisted inside the **Settings** tab (`/admin`, `GET/PUT /admin/runtime-settings`) without restarting. See [.env.example](.env.example) for full annotations.
+Most operational parameters below can also be updated live and persisted inside the **Settings** tab (`/admin`, `GET/PUT /admin/runtime-settings`, and reset back to `.env` defaults via `POST /admin/runtime-settings/reset`) without restarting. See [.env.example](.env.example) for full annotations.
 
 | Variable | Default | Description |
 |---|---|---|
