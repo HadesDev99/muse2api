@@ -1120,7 +1120,7 @@ class RuntimeSettingsManager:
         if "busy_retries" in values:
             BUSY_RETRIES = int(values["busy_retries"])
         if "queue_timeout" in values:
-            QUEUE_POLICY.save(QueueSettings(queue_timeout=int(values["queue_timeout"])))
+            QUEUE_POLICY.set_value(QueueSettings(queue_timeout=int(values["queue_timeout"])))
         if "keepalive_interval_min" in values:
             ks = globals().get("KEEPALIVE_STATE")
             if isinstance(ks, dict) and ks.get("last_run"):
@@ -1145,12 +1145,22 @@ class RuntimeSettingsManager:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
-    def sync_queue_timeout(self, queue_timeout: int) -> None:
+    def override_keys(self) -> list[str]:
         with self.lock:
-            if "queue_timeout" in self._overrides:
-                next_overrides = {**self._overrides, "queue_timeout": int(queue_timeout)}
-                self._write_locked(next_overrides)
-                self._overrides = next_overrides
+            return sorted(self._overrides.keys())
+
+    def reset_overrides(self) -> dict[str, Any]:
+        """Clear persisted UI overrides and restore defaults from environment / docker-compose."""
+        with self.lock:
+            self._apply_dict(self._defaults)
+            self._overrides = {}
+            for path_str in (self.path, str(QUEUE_POLICY.path)):
+                try:
+                    if path_str and os.path.isfile(path_str):
+                        os.unlink(path_str)
+                except OSError:
+                    pass
+            return self.snapshot()
 
     def update(self, patch: RuntimeSettingsPatch) -> dict[str, Any]:
         updates = patch.model_dump(exclude_none=True)
@@ -1184,13 +1194,18 @@ class RuntimeSettingsManager:
             if isinstance(queue_settings, dict) and queue_settings
             else None
         )
+        if parsed_queue is not None and "queue_timeout" not in clean:
+            clean["queue_timeout"] = int(parsed_queue.queue_timeout)
         with self.lock:
             self._apply_dict(self._defaults)
             self._write_locked(clean)
             if clean:
                 self._apply_dict(clean)
-            if parsed_queue is not None and "queue_timeout" not in clean:
-                QUEUE_POLICY.save(parsed_queue)
+            try:
+                if os.path.isfile(str(QUEUE_POLICY.path)):
+                    os.unlink(str(QUEUE_POLICY.path))
+            except OSError:
+                pass
             self._overrides = clean
             return self.snapshot()
 
@@ -5490,7 +5505,7 @@ def _extract_session_key(request: Request | None, req: Any = None) -> str | None
 def _schedule_session_delete(account_id: str | None, session_id: str | None) -> None:
     if not account_id or not session_id:
         return
-    if not getattr(CFG, "auto_delete_threads", True) or getattr(CFG, "keep_threads", False):
+    if not getattr(CFG, "auto_delete_threads", True):
         return
     acc = store.get_account(account_id)
     if not acc or not acc.get("cookies"):
@@ -7863,8 +7878,7 @@ def get_generation_queue(_=Depends(auth)):
 
 @app.put("/admin/generation-queue")
 def save_generation_queue(req: QueueSettings, _=Depends(auth)):
-    QUEUE_POLICY.save(req)
-    RUNTIME_SETTINGS.sync_queue_timeout(req.queue_timeout)
+    RUNTIME_SETTINGS.update(RuntimeSettingsPatch(queue_timeout=req.queue_timeout))
     return QUEUE_POLICY.settings()
 
 
@@ -7873,6 +7887,7 @@ def get_runtime_settings(_=Depends(auth)):
     base = _public_base()
     return {
         "settings": RUNTIME_SETTINGS.snapshot(),
+        "overrides": RUNTIME_SETTINGS.override_keys(),
         "base_url": f"{base}/v1" if base else "",
     }
 
@@ -7884,6 +7899,19 @@ def save_runtime_settings(req: RuntimeSettingsPatch, _=Depends(auth)):
     return {
         "ok": True,
         "settings": snap,
+        "overrides": RUNTIME_SETTINGS.override_keys(),
+        "base_url": f"{base}/v1" if base else "",
+    }
+
+
+@app.post("/admin/runtime-settings/reset")
+def reset_runtime_settings(_=Depends(auth)):
+    snap = RUNTIME_SETTINGS.reset_overrides()
+    base = _public_base()
+    return {
+        "ok": True,
+        "settings": snap,
+        "overrides": RUNTIME_SETTINGS.override_keys(),
         "base_url": f"{base}/v1" if base else "",
     }
 
@@ -7925,6 +7953,7 @@ def admin_status(accounts_limit: int | None = None, accounts_offset: int = 0, _=
         "stats": st,
         "generation_queue": QUEUE_POLICY.settings(),
         "runtime_settings": RUNTIME_SETTINGS.snapshot(),
+        "runtime_overrides": RUNTIME_SETTINGS.override_keys(),
         "tasks": store.list_tasks(20),
         "media_count": len(os.listdir(CFG.media_dir))
         if os.path.isdir(CFG.media_dir) else 0,

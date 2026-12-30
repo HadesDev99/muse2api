@@ -156,8 +156,6 @@ class Config:
         default_factory=lambda: max(1, int(_env("MUSE2API_THREAD_CACHE_MAX", "32"))))
     auto_delete_threads: bool = field(
         default_factory=lambda: _env("MUSE2API_AUTO_DELETE_THREADS", "1").strip() != "0")
-    keep_threads: bool = field(
-        default_factory=lambda: _env("MUSE2API_KEEP_THREADS", "0").strip() == "1")
 
     # Built-in zero-dependency MCP server (POST /mcp + mcp_server.py stdio CLI)
     mcp_enabled: bool = field(

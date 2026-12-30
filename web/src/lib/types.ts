@@ -98,10 +98,6 @@ export interface AccountsResponse {
   stats: PoolStats
 }
 
-export interface GenerationQueueSettings {
-  queue_timeout: number
-}
-
 export interface RuntimeSettings {
   tool_protocol: boolean
   stream_reasoning: boolean
@@ -167,8 +163,8 @@ export interface TunnelStatus {
 export interface AdminStatusResponse {
   accounts?: Account[]
   stats?: PoolStats
-  generation_queue?: GenerationQueueSettings
   runtime_settings?: RuntimeSettings
+  runtime_overrides?: string[]
   media_count?: number
   browser_running: boolean
   browser_fallback_count?: number

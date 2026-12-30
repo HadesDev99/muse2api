@@ -237,6 +237,29 @@ class RuntimeSettingsTests(unittest.TestCase):
                 app.RUNTIME_SETTINGS.update(app.RuntimeSettingsPatch(chat_timeout=111))
         self.assertEqual(app.CFG.chat_timeout, prev_timeout)
 
+        # Verify queue_timeout persists only in runtime-settings.json (no duplicate generation-queue.json)
+        self.assertFalse(os.path.exists(str(app.QUEUE_POLICY.path)))
+        st_q, b_q = asyncio.run(_asgi_req("PUT", "/admin/generation-queue", {"queue_timeout": 900}))
+        self.assertEqual(st_q, 200, b_q)
+        self.assertEqual(json.loads(b_q)["queue_timeout"], 900)
+        self.assertFalse(os.path.exists(str(app.QUEUE_POLICY.path)))
+        self.assertEqual(app.RUNTIME_SETTINGS.snapshot()["queue_timeout"], 900)
+
+        # Verify overrides list + POST /admin/runtime-settings/reset restores defaults and removes JSON file
+        st_g, b_g = asyncio.run(_asgi_req("GET", "/admin/runtime-settings"))
+        self.assertEqual(st_g, 200)
+        self.assertIn("queue_timeout", json.loads(b_g)["overrides"])
+        self.assertIn("max_tasks", json.loads(b_g)["overrides"])
+
+        st_rst, b_rst = asyncio.run(_asgi_req("POST", "/admin/runtime-settings/reset"))
+        self.assertEqual(st_rst, 200, b_rst)
+        rst_data = json.loads(b_rst)
+        self.assertTrue(rst_data["ok"])
+        self.assertEqual(rst_data["overrides"], [])
+        self.assertFalse(os.path.exists(app.RUNTIME_SETTINGS.path))
+        self.assertEqual(app.QUEUE_POLICY.settings()["queue_timeout"], 3600)
+        self.assertFalse(hasattr(app.CFG, "keep_threads"))
+
     def test_save_media_disabled_prunes_ephemeral_and_sync_b64(self):
         import time
 

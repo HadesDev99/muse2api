@@ -29,6 +29,7 @@ interface AutoImportDialogProps {
   open: boolean
   proxies: ProxyPoolEntry[]
   maxAccountsPerProxy: number
+  defaultConcurrency?: number
   apiKey: string
   lang: Lang
   api: ApiFn
@@ -51,6 +52,7 @@ export function AutoImportDialog({
   open,
   proxies,
   maxAccountsPerProxy,
+  defaultConcurrency = 3,
   apiKey,
   lang,
   api,
@@ -96,11 +98,8 @@ export function AutoImportDialog({
     "300",
     (v): v is string => typeof v === "string"
   )
-  const [concurrency, setConcurrency] = usePersistedState<string>(
-    "muse2api_ai_concurrency",
-    "3",
-    (v): v is string => typeof v === "string"
-  )
+  const resolvedDefaultConcurrency = Math.max(1, Math.min(10, Math.round(defaultConcurrency || 3)))
+  const [concurrency, setConcurrency] = useState<string>(String(resolvedDefaultConcurrency))
 
   const [error, setError] = useState("")
   const [parsedPreview, setParsedPreview] = useState<ParsedItem[] | null>(null)
@@ -149,6 +148,12 @@ export function AutoImportDialog({
       }
     }, 2000)
   }
+
+  useEffect(() => {
+    if (!open) {
+      setConcurrency(String(resolvedDefaultConcurrency))
+    }
+  }, [open, resolvedDefaultConcurrency])
 
   useEffect(() => {
     if (!open) {
@@ -227,7 +232,10 @@ export function AutoImportDialog({
     setError("")
     setStarting(true)
     try {
-      const parsedConc = Math.max(1, Math.min(10, Math.round(Number(concurrency) || 3)))
+      const parsedConc = Math.max(
+        1,
+        Math.min(10, Math.round(Number(concurrency) || resolvedDefaultConcurrency))
+      )
       const started = await api<AutoImportJob>("/admin/auto-import/start", {
         method: "POST",
         body: {

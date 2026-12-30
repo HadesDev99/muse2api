@@ -65,7 +65,6 @@ import type {
   AdminTab,
   AutoImportJob,
   AutoImportSummary,
-  GenerationQueueSettings,
   Lang,
   MediaItem,
   PoolStats,
@@ -139,8 +138,8 @@ export function App() {
   const [engineLabel, setEngineLabel] = useState("")
   const [baseUrl, setBaseUrl] = useState("")
   const [realApiKey, setRealApiKey] = useState("")
-  const [queueSettings, setQueueSettings] = useState<GenerationQueueSettings | null>(null)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
+  const [runtimeOverrides, setRuntimeOverrides] = useState<string[]>([])
   const [statusConfig, setStatusConfig] = useState<StatusConfig | null>(null)
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null)
   const [statusMeta, setStatusMeta] = useState<{
@@ -387,8 +386,8 @@ export function App() {
     try {
       const d = await api<AdminStatusResponse>("/admin/status")
       setServiceOk(true)
-      if (d.generation_queue) setQueueSettings(d.generation_queue)
       if (d.runtime_settings) setRuntimeSettings(d.runtime_settings)
+      if (Array.isArray(d.runtime_overrides)) setRuntimeOverrides(d.runtime_overrides)
       if (d.config) setStatusConfig(d.config)
       setStatusMeta({
         transport: d.transport,
@@ -1397,7 +1396,7 @@ export function App() {
                 media={media}
                 accounts={accounts}
                 serverMaxConcurrency={runtimeSettings?.max_concurrency ?? statusMeta.maxConcurrency}
-                serverQueueTimeout={runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout}
+                serverQueueTimeout={runtimeSettings?.queue_timeout}
                 serverVideoTimeout={runtimeSettings?.video_timeout ?? statusConfig?.video_timeout}
                 serverImageTimeout={runtimeSettings?.image_timeout ?? statusConfig?.image_timeout}
                 tr={tr}
@@ -1429,8 +1428,8 @@ export function App() {
                   realApiKey={realApiKey}
                   passwordConfigured={passwordConfigured}
                   noAuth={noAuth}
-                  queueSettings={queueSettings}
                   runtimeSettings={runtimeSettings}
+                  runtimeOverrides={runtimeOverrides}
                   statusConfig={statusConfig}
                   maxConcurrency={statusMeta.maxConcurrency}
                   tunnel={tunnelStatus}
@@ -1459,13 +1458,10 @@ export function App() {
                     setPasswordConfigured(nextPwConfigured)
                     setAuthRequired(!(enabled && localRequest))
                   }}
-                  onRuntimeSaved={(next, nextBaseUrl) => {
+                  onRuntimeSaved={(next, nextBaseUrl, nextOverrides) => {
                     setRuntimeSettings(next)
-                    setQueueSettings({ queue_timeout: next.queue_timeout })
+                    if (Array.isArray(nextOverrides)) setRuntimeOverrides(nextOverrides)
                     if (typeof nextBaseUrl === "string") setBaseUrl(nextBaseUrl)
-                  }}
-                  onQueueSaved={async () => {
-                    await loadStatus()
                   }}
                   onTunnelChange={handleTunnelChange}
                   onConfirm={setConfirmState}
@@ -1537,6 +1533,7 @@ export function App() {
           open={autoImportOpen}
           proxies={proxies}
           maxAccountsPerProxy={maxAccountsPerProxy}
+          defaultConcurrency={runtimeSettings?.auto_relogin_concurrency ?? 3}
           apiKey={apiKey}
           lang={lang}
           api={api}
