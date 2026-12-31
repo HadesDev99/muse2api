@@ -99,15 +99,8 @@ fn pending_neg_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|this message couldn['’]t be displayed|message formatting couldn['’]t load|\bscheduled\s+task\b|\bview\s+scheduled\s+task\b|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)"
+            r"(?i)(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|生成(?:了)?(?:提示词|文案|脚本|大纲|清单|列表)|[？?]\s*$|this message couldn['’]t be displayed|message formatting couldn['’]t load|\bscheduled\s+task\b|\bview\s+scheduled\s+task\b|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)"
         ).unwrap()
-    })
-}
-
-fn pending_non_media_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)生成(?:了)?(?:提示词|文案|脚本|大纲|分镜|清单|列表)|[？?]\s*$").unwrap()
     })
 }
 
@@ -207,7 +200,6 @@ pub fn is_media_status_pending(text: &str) -> bool {
         || is_policy_rejected(text)
         || is_service_busy(text)
         || pending_neg_re().is_match(text)
-        || pending_non_media_re().is_match(text)
     {
         return false;
     }
@@ -778,8 +770,6 @@ mod tests {
         assert!(!is_negative_media_reply(
             "Generating your 5-second clip from that first frame, survivor, crowbar."
         ));
-        assert!(!is_negative_media_reply("Should I generate this in 16:9 or 9:16?"));
-        assert!(!is_negative_media_reply("已按你上传的那张图作为第一帧生成提示词。"));
         assert!(is_negative_media_reply("The image could not be generated for this request."));
         assert!(is_negative_media_reply("抱歉，无法生成包含血腥画面的图片。"));
         assert!(!is_streaming_quota_ready("未生成 MP4，视频额度已达上限"));

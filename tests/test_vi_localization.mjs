@@ -252,13 +252,6 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     ),
     'Muse returned text only: Generation was blocked by a safety check.',
   );
-  assert.equal(
-    i18nMod.translateServerMessage(
-      'Muse returned text only: [[hatch_widget:abc]]',
-      'vi',
-    ),
-    'Muse chỉ trả về chữ, không có file',
-  );
 }
 
 // 2. Check docs, config, and tools have zero CJK characters

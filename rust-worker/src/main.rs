@@ -937,12 +937,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                 "items": [{"type": "text", "text": EXECUTION_NUDGE}],
                             })
                             .to_string();
-                            if matches!(
-                                conn
-                                    .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
-                                    .await,
-                                Ok((200 | 201 | 202, _, _))
-                            ) {
+                            if conn
+                                .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
+                                .await
+                                .is_ok()
+                            {
                                 break 'push;
                             }
                         }
@@ -1279,12 +1278,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             "items": [{"type": "text", "text": EXECUTION_NUDGE}],
                         })
                         .to_string();
-                        if matches!(
-                            conn
-                                .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
-                                .await,
-                            Ok((200 | 201 | 202, _, _))
-                        ) {
+                        if conn
+                            .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
+                            .await
+                            .is_ok()
+                        {
                             last_txt.clear();
                             txt_stable = 0;
                             idle_polls = 0;

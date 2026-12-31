@@ -2673,7 +2673,7 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       : "Muse media service overloaded (503), retry later"
   }
 
-  const policyWithDetail = trimmed.match(/^Prompt rejected by Muse content policy[:：]\s*(.*)$/i)
+  const policyWithDetail = trimmed.match(/^Prompt rejected by Muse content policy[:：]\s*(.+)$/i)
   if (policyWithDetail) {
     const rawDetail = stripWidgetMarkup(policyWithDetail[1]).slice(0, 420)
     if (!rawDetail) {
@@ -2684,7 +2684,7 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       : `Prompt rejected by Muse content policy: ${rawDetail}`
   }
 
-  const ackWithDetail = trimmed.match(/^Muse acknowledged without returning media[:：]\s*(.*)$/i)
+  const ackWithDetail = trimmed.match(/^Muse acknowledged without returning media[:：]\s*(.+)$/i)
   if (ackWithDetail) {
     const rawDetail = stripWidgetMarkup(ackWithDetail[1]).slice(0, 420)
     if (!rawDetail) {
@@ -2697,12 +2697,9 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       : `Muse acknowledged without returning media: ${rawDetail}`
   }
 
-  const textOnlyEn = trimmed.match(/^Muse returned text only[:：]\s*(.*)$/i)
+  const textOnlyEn = trimmed.match(/^Muse returned text only[:：]\s*(.+)$/i)
   if (textOnlyEn) {
     const rawDetail = stripWidgetMarkup(textOnlyEn[1]).slice(0, 420)
-    if (!rawDetail) {
-      return lang === "vi" ? "Muse chỉ trả về chữ, không có file" : "Muse returned text only without media"
-    }
     const inner = summarizeModelText(rawDetail, lang)
     const isPoolInternal =
       lang === "vi"

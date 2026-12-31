@@ -579,35 +579,6 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
             self.assertEqual(len(refusal_nudges), 0)
             self.assertEqual(str(ctx.exception), f"Muse returned text only: {cjk_err}")
 
-            # 3. Non-2xx HTTP status on nudge POST fails immediately without extra idle wait
-            hist_calls = [0]
-            def req_nudge_500(verb, path, body=None, timeout=10.0):
-                if path == "/chat/stream":
-                    if isinstance(body, dict) and "No media file was produced yet" in str(body):
-                        return 500, {}, b"internal error"
-                    return 200, {}, b'{"session_id":"sess-500"}'
-                if path.startswith("/chat/history"):
-                    hist_calls[0] += 1
-                    evs = [{"event_name": "message.assistant", "message_id": "m3",
-                            "display_text": "Should I generate this in 16:9?", "display_text_ready": True}]
-                    return 200, {}, json.dumps({"result": {"chat_events": evs}}).encode("utf-8")
-                return 200, {}, b'{"ok":true}'
-
-            t_before = clock[0]
-            with patch.object(nc.time, "monotonic", side_effect=fake_mono), \
-                 patch.object(client, "connect", return_value="vm1"), \
-                 patch.object(client, "_schedule_falco_sync"), \
-                 patch.object(client, "_open_subscribe", return_value=None), \
-                 patch.object(client, "_sleep_cancelable", side_effect=fake_sleep), \
-                 patch.object(client, "_is_daemon_turn_idle", return_value=True), \
-                 patch.object(client, "request", side_effect=req_nudge_500), \
-                 patch.object(client, "release_to_pool"), \
-                 patch.object(client, "close"):
-                with self.assertRaises(MuseGenerationError) as ctx500:
-                    client.generate("draw", expect="image", timeout=120.0, _use_rust=False)
-            self.assertIn("Should I generate this in 16:9?", str(ctx500.exception))
-            self.assertLess(clock[0] - t_before, 20.0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

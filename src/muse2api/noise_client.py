@@ -2541,12 +2541,11 @@ class NoiseClient:
                                         nudge_at = time.monotonic()
                                         log.info("[Noise Nudge] VM idle without media on session %s, nudging execution", session_id[:8])
                                         try:
-                                            n_code, _, _ = self.request("POST", "/chat/stream", {
+                                            self.request("POST", "/chat/stream", {
                                                 "session_id": session_id,
                                                 "items": [{"type": "text", "text": nudge_prompt}],
                                             }, timeout=20.0)
-                                            if n_code in (200, 201, 202):
-                                                break
+                                            break
                                         except Exception:
                                             pass
                                     raise
@@ -2756,13 +2755,12 @@ class NoiseClient:
                                 nudge_at = time.monotonic()
                                 log.info("[Noise Nudge] Poll idle without media on session %s, nudging execution", session_id[:8])
                                 try:
-                                    n_code, _, _ = self.request("POST", "/chat/stream", {
+                                    self.request("POST", "/chat/stream", {
                                         "session_id": session_id,
                                         "items": [{"type": "text", "text": nudge_prompt}],
                                     }, timeout=20.0)
-                                    if n_code in (200, 201, 202):
-                                        last_txt, txt_stable, idle_polls = "", 0, 0
-                                        continue
+                                    last_txt, txt_stable, idle_polls = "", 0, 0
+                                    continue
                                 except Exception:
                                     pass
                             raise
