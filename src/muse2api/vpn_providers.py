@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
@@ -1910,6 +1911,16 @@ class VpnAccountManager:
 
     def _save(self) -> None:
         _write_json(self.cfg.vpn_accounts_file, self.accounts)
+
+    def export_accounts(self) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(self.accounts)
+
+    def replace_all(self, accounts: list[dict]) -> int:
+        with self._lock:
+            self.accounts = copy.deepcopy(accounts)
+            self._save()
+            return len(self.accounts)
 
     def get_account(self, vid: str) -> dict | None:
         with self._lock:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import copy
 import heapq
 import json
 import logging
@@ -970,6 +971,18 @@ class Store:
                 return True
             return any(aid not in exclude_ids for aid in self._live_ids)
 
+    def has_healthy_account(self, exclude_ids: set[str] | None = None) -> bool:
+        with _LOCK:
+            self._ensure_index()
+            self._sync_small_pool_if_mutated(time.time())
+            if not self._healthy_ids:
+                return False
+            if not exclude_ids:
+                return True
+            if len(self._healthy_ids) > len(exclude_ids):
+                return True
+            return any(aid not in exclude_ids for aid in self._healthy_ids)
+
     def ready_counts(self, busy_ids: set[str] | None = None) -> dict[str, int]:
         """O(1 + |busy|) pool counts for /readyz and hedge checks without copying accounts."""
         with _LOCK:
@@ -1118,6 +1131,56 @@ class Store:
         with _LOCK:
             raw = self._snapshot_backup_json_locked()
         self._write_accounts_backup_raw(raw)
+
+    def snapshot_accounts(self) -> list[dict]:
+        """Flush pending account updates and return a deep copy for backup export."""
+        self._flush_pending_accounts_once()
+        with _LOCK:
+            return copy.deepcopy(self.accounts)
+
+    def replace_all_accounts(self, accounts: list[dict]) -> int:
+        """Atomically replace all accounts in memory, SQLite, and the JSON mirror."""
+        cleaned: list[dict] = []
+        for raw_acc in accounts:
+            acc = copy.deepcopy(raw_acc)
+            ck, ce = clean_auth_cookies(acc.get("cookies"), acc.get("cookies_exp"))
+            acc["cookies"] = ck
+            acc["cookies_exp"] = ce
+            if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
+                acc["expires_at"] = account_expiry(
+                    ce, acc.get("expiry_anchor") or acc.get("created_at")
+                )
+            cleaned.append(acc)
+
+        with _LOCK, self._db_lock:
+            old_ids = {a.get("id") for a in self.accounts if a.get("id")}
+            new_ids = {a.get("id") for a in cleaned if a.get("id")}
+            self._account_seq_gen += 1
+            seq = self._account_seq_gen
+            self._dirty_account_ids.clear()
+            self._account_dirty_seq.clear()
+            for aid in old_ids | new_ids:
+                self._persisted_account_seq[aid] = seq
+            self.accounts = cleaned
+            self._db_replace_all_accounts()
+            with self._db:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('accounts_imported', '1')"
+                )
+            self._rebuild_account_index()
+            self._accounts_len_snap = len(self.accounts)
+            self._last_acc_use_write = time.monotonic()
+            backup_raw = self._snapshot_backup_json_locked()
+
+        if backup_raw is not None:
+            self._write_accounts_backup_raw(backup_raw)
+        elif os.path.isfile(self._accounts_backup_path):
+            with self._backup_lock:
+                try:
+                    os.unlink(self._accounts_backup_path)
+                except OSError:
+                    pass
+        return len(cleaned)
 
     def _mark_account_dirty_locked(self, aid: str) -> int:
         self._account_seq_gen += 1
@@ -2261,13 +2324,15 @@ class Store:
                     acc = self._pop_best_video(blocked, now)
                 else:
                     acc = self._pop_best_image(self._image_healthy_heap, blocked, now, need_healthy=True)
-                    if acc is None:
+                    # Wait for a healthy account to free up whenever healthy accounts exist; only fall back to unhealthy as last resort.
+                    if acc is None and not self._healthy_ids:
                         acc = self._pop_best_image(self._image_unhealthy_heap, blocked, now, need_healthy=False)
                     # Fallback for legacy exclude_id-only calls when only that single live account exists.
                     if acc is None and exclude_ids is None and exclude_id:
                         fallback_blocked: set[str] = set()
-                        acc = (self._pop_best_image(self._image_healthy_heap, fallback_blocked, now, need_healthy=True)
-                               or self._pop_best_image(self._image_unhealthy_heap, fallback_blocked, now, need_healthy=False))
+                        acc = self._pop_best_image(self._image_healthy_heap, fallback_blocked, now, need_healthy=True)
+                        if acc is None and not self._healthy_ids:
+                            acc = self._pop_best_image(self._image_unhealthy_heap, fallback_blocked, now, need_healthy=False)
 
             if acc is None:
                 return None

@@ -88,6 +88,9 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     'Auto-restored on recovered proxy ss-uk-lon',
     'Auto-restored on proxy ss-us-ash',
     'Disabled: proxy us-wg-16 failed IP check, no healthy fallback',
+    'Disabled: proxy us-wg-16 unavailable, auto-switch off',
+    'Disabled: proxy us-wg-16 removed, auto-switch off',
+    'Disabled: VPN account Surfshark 1 removed, auto-switch off',
     '7-day video limit reached',
     '24h video limit reached',
     'Video quota reached',
@@ -200,10 +203,54 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     ),
     '24h video limit reached',
   );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Task error: download failed: timeout downloading /fs/raw/workspace/video-projects/abc/clip.mp4',
+      'vi',
+    ),
+    'Đã tạo xong nhưng tải file bị quá thời gian',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Task error: download failed: timeout downloading /fs/raw/workspace/video-projects/abc/clip.mp4',
+      'en',
+    ),
+    'Media generated, download timed out',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage('Media generated, download timed out', 'vi'),
+    'Đã tạo xong nhưng tải file bị quá thời gian',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage('download failed: ws_closed: Noise WebSocket closed', 'vi'),
+    'Đã tạo xong nhưng không tải được file về',
+  );
   const longTextOnly = `Muse returned text only: ${'a'.repeat(300)}`;
   assert.ok(
     i18nMod.translateServerMessage(longTextOnly, 'vi').length > 250,
     'text_only errors must keep up to 420 chars for copy/diagnostics',
+  );
+  // Verbatim customer-facing Muse replies preserve raw text in any language (including CJK)
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Prompt rejected by Muse content policy: 该请求触发了安全检查，未生成图片。',
+      'vi',
+    ),
+    'Nội dung bị Muse từ chối theo chính sách: 该请求触发了安全检查，未生成图片。',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: 该请求包含敏感画面，未生成图片。',
+      'vi',
+    ),
+    'Muse chỉ trả về chữ, không có file: 该请求包含敏感画面，未生成图片。',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: Generation was blocked by a safety check.',
+      'en',
+    ),
+    'Muse returned text only: Generation was blocked by a safety check.',
   );
 }
 

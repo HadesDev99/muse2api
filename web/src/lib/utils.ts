@@ -44,9 +44,6 @@ export function getPickablePoolProxies(
       const okRankA = a.status?.ok === true ? 0 : 1
       const okRankB = b.status?.ok === true ? 0 : 1
       if (okRankA !== okRankB) return okRankA - okRankB
-      const scoreA = typeof a.status?.quality_score === "number" ? a.status.quality_score : -1
-      const scoreB = typeof b.status?.quality_score === "number" ? b.status.quality_score : -1
-      if (scoreA !== scoreB) return scoreB - scoreA
       const latA =
         typeof a.status?.latency_ms === "number" ? a.status.latency_ms : Number.POSITIVE_INFINITY
       const latB =
@@ -63,9 +60,6 @@ export function getVpnPoolProxies(proxies: ProxyPoolEntry[]): ProxyPoolEntry[] {
       const okRankA = a.status?.ok === true ? 0 : a.status?.reachable === true ? 1 : 2
       const okRankB = b.status?.ok === true ? 0 : b.status?.reachable === true ? 1 : 2
       if (okRankA !== okRankB) return okRankA - okRankB
-      const scoreA = typeof a.status?.quality_score === "number" ? a.status.quality_score : -1
-      const scoreB = typeof b.status?.quality_score === "number" ? b.status.quality_score : -1
-      if (scoreA !== scoreB) return scoreB - scoreA
       const latA =
         typeof a.status?.latency_ms === "number" ? a.status.latency_ms : Number.POSITIVE_INFINITY
       const latB =

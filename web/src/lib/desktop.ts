@@ -45,6 +45,24 @@ export async function openDesktopUrl(url: string): Promise<boolean> {
   }
 }
 
+export async function saveDesktopDownload(
+  filename: string,
+  blob: Blob
+): Promise<string | null> {
+  const tauri = getTauri()
+  if (!tauri?.core) return null
+  try {
+    const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()))
+    const savedPath = await tauri.core.invoke<string>("desktop_save_download", {
+      filename,
+      data: bytes,
+    })
+    return savedPath || null
+  } catch {
+    return null
+  }
+}
+
 export async function checkDesktopUpdate(): Promise<DesktopUpdateInfo> {
   const tauri = getTauri()
   if (!tauri?.core) throw new Error("Not running inside Desktop app")

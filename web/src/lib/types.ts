@@ -98,10 +98,6 @@ export interface AccountsResponse {
   stats: PoolStats
 }
 
-export interface GenerationQueueSettings {
-  queue_timeout: number
-}
-
 export interface RuntimeSettings {
   tool_protocol: boolean
   stream_reasoning: boolean
@@ -167,8 +163,8 @@ export interface TunnelStatus {
 export interface AdminStatusResponse {
   accounts?: Account[]
   stats?: PoolStats
-  generation_queue?: GenerationQueueSettings
   runtime_settings?: RuntimeSettings
+  runtime_overrides?: string[]
   media_count?: number
   browser_running: boolean
   browser_fallback_count?: number
@@ -196,9 +192,6 @@ export interface ProxyPoolStatus {
   muse_reachable?: boolean | null
   muse_geo_ok?: boolean | null
   latency_ms?: number | null
-  quality_score?: number | null
-  quality_grade?: "A" | "B" | "C" | "D" | "F" | string | null
-  recent_fails?: number | null
   error?: string | null
   checked_at?: number | null
   auto_disabled?: boolean | null
@@ -267,8 +260,6 @@ export interface VpnConnectStatus {
   added_count?: number
   ok_count?: number
   auto_disabled_count?: number
-  avg_score?: number | null
-  grade_counts?: Record<string, number>
   needs_reauth?: boolean
   errors?: string[]
   proxies?: ProxyPoolEntry[]
@@ -285,6 +276,7 @@ export interface ProxyPoolResponse {
   port_range?: [number, number]
   max_accounts_per_proxy?: number
   sweep_interval_minutes?: number
+  auto_switch_proxy?: boolean
   stats?: {
     total?: number
     enabled?: number
@@ -297,8 +289,6 @@ export interface ProxyPoolResponse {
   tested_count?: number
   auto_disabled_count?: number
   auto_disabled?: string[]
-  avg_score?: number | null
-  grade_counts?: Record<string, number>
   migrated_accounts?: Array<{
     account_id: string
     label: string
@@ -309,6 +299,12 @@ export interface ProxyPoolResponse {
     account_id: string
     label: string
     from_proxy: string
+  }>
+  restored_accounts?: Array<{
+    account_id: string
+    label: string
+    proxy: string
+    same_proxy?: boolean
   }>
   assigned_count?: number
   remaining_unassigned?: number
@@ -466,4 +462,62 @@ export interface CliToolEntry {
 export interface CliToolsResponse {
   local_supported: boolean
   tools: CliToolEntry[]
+}
+
+export interface BackupCounts {
+  accounts: number
+  proxies: number
+  wireguard_configs: number
+  vpn_accounts: number
+  has_runtime_settings: boolean
+  has_tunnel_config: boolean
+}
+
+export interface SafetyBackupItem {
+  name: string
+  size: number
+  created_at: number
+}
+
+export interface BackupInfo {
+  counts: BackupCounts
+  excludes: string[]
+  safety_backups: SafetyBackupItem[]
+}
+
+export interface BackupCompatibility {
+  status: "compatible" | "migrated" | "warning" | string
+  backup_schema_version: number
+  current_schema_version: number
+  migrated_from?: number | null
+  backup_app_version?: string
+  current_app_version?: string
+  integrity_verified: boolean
+  skipped_fields: string[]
+  unknown_files: string[]
+  warnings: string[]
+}
+
+export interface BackupInspectResponse {
+  ok: boolean
+  encrypted: boolean
+  needs_password: boolean
+  manifest?: {
+    format?: string
+    schema_version?: number
+    app_version?: string
+    created_at?: number
+  }
+  counts?: BackupCounts
+  compatibility?: BackupCompatibility
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean
+  encrypted: boolean
+  safety_backup: string
+  restored: BackupCounts
+  compatibility?: BackupCompatibility
+  warnings: string[]
+  safety_backups: SafetyBackupItem[]
 }

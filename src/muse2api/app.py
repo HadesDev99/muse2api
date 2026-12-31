@@ -52,14 +52,29 @@ import uuid
 
 from urllib.parse import urlparse
 
-from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
-                     WebSocket, WebSocketDisconnect)
+from fastapi import (Body, Depends, FastAPI, File, Form, Header, HTTPException, Request,
+                     UploadFile, WebSocket, WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import ConfigDict, ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import ConfigDict, ValidationError, model_validator, BaseModel, Field, SecretStr, StrictBool, field_validator
 
 from muse2api.config import CFG
+from muse2api.backup import (
+    ENC_MIN_PASSWORD_LEN,
+    EXCLUDED_ITEMS,
+    MAX_BACKUP_BYTES,
+    BackupPasswordError,
+    BackupPasswordRequiredError,
+    BackupPayload,
+    BackupValidationError,
+    build_backup_zip,
+    encrypt_backup,
+    list_safety_backups,
+    parse_backup_bytes,
+    resolve_safety_backup_path,
+    save_safety_backup,
+)
 from muse2api.chat_protocol import (
     build_repair_prompt,
     build_structured_output_prompt,
@@ -126,8 +141,7 @@ from muse2api.proxy import (
     split_proxy_url,
 )
 from muse2api.proxy_pool import (MUSE_SUPPORTED_COUNTRIES, ProxyPoolError, ProxyPoolManager,
-                        guess_timezone, is_proxy_quality_eligible,
-                        score_proxy_status)
+                        guess_timezone, is_proxy_hard_blocked, is_proxy_quality_eligible)
 from muse2api.vpn_providers import (
     PROTON_DEFAULT_PLUS_MAX,
     PROTON_MAX_BATCH,
@@ -288,6 +302,7 @@ def _trim_memory(force: bool = False):
 BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
 QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
 PROXY_RETRIES = max(0, int(os.environ.get("MUSE2API_PROXY_RETRIES", "4")))
+AUTH_RETRIES = max(0, int(os.environ.get("MUSE2API_AUTH_RETRIES", "4")))
 PROXY_BACKOFF_SEQ = (3.0, 7.0, 14.0)
 _PROXY_COOLDOWN_BASE_SEC = 20.0
 _PROXY_COOLDOWN_MAX_SEC = 60.0
@@ -537,6 +552,21 @@ proxy_pool = ProxyPoolManager(CFG)
 vpn_accounts = VpnAccountManager(CFG)
 tunnel_mgr = TunnelManager(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
+
+
+def _resolve_proxy_timezone(proxy: dict | None) -> str:
+    srv = str((proxy or {}).get("server") or "").strip()
+    if srv:
+        pe = proxy_pool.find_by_server(srv)
+        if pe:
+            st = pe.get("status") or {}
+            cc = str(st.get("country") or st.get("cf_country") or "").strip().upper()
+            if cc:
+                return guess_timezone(cc, str(st.get("region") or ""))
+    return "America/Los_Angeles"
+
+
+engine.timezone_resolver = _resolve_proxy_timezone
 app.add_middleware(_TunnelAccessGuardMiddleware, manager=tunnel_mgr)
 
 
@@ -659,6 +689,7 @@ class AccountPoolManager:
     def __init__(self, store_instance):
         self.store = store_instance
         self.busy_accounts: set[str] = set()
+        self.restore_paused: bool = False
         self.cond = threading.Condition()
         self._targeted_sync_waiters: int = 0
         self._async_waiters: collections.deque[
@@ -712,6 +743,8 @@ class AccountPoolManager:
         kind: str | None,
         extra: set[str],
     ) -> dict | None:
+        if self.restore_paused:
+            return None
         if account_id:
             acc = self.store.get_account(account_id)
             if not acc or not acc.get("enabled", True):
@@ -721,14 +754,15 @@ class AccountPoolManager:
                 return acc
             return None
         excl = self.busy_accounts | extra
-        # O(1) fast-path when every live account is already busy, avoiding O(|busy| log N) heap churn under waiter storms.
+        # O(1) fast-path when every eligible account is already busy, avoiding O(|busy| log N) heap churn under waiter storms.
         if (
             kind != "video"
             and getattr(self.store, "_accounts_list_ref", None) is getattr(self.store, "accounts", None)
             and len(getattr(self.store, "accounts", ())) == getattr(self.store, "_accounts_len_snap", -1)
         ):
-            live_ids = getattr(self.store, "_live_ids", None)
-            if live_ids is not None and len(live_ids) > 0 and len(excl) >= len(live_ids) and live_ids.issubset(excl):
+            healthy_ids = getattr(self.store, "_healthy_ids", None)
+            eligible_ids = healthy_ids if healthy_ids else getattr(self.store, "_live_ids", None)
+            if eligible_ids and len(excl) >= len(eligible_ids) and eligible_ids.issubset(excl):
                 return None
         pref = preferred_id if preferred_id not in excl else None
         pick_kw = dict(
@@ -762,10 +796,17 @@ class AccountPoolManager:
                 raise MuseAuthError("No available accounts, all enabled accounts are blocked or expired")
             raise MuseAuthError("No available accounts, import cookies first")
         if not account_id and extra:
-            has_non_extra = (self.store.has_live_account(extra)
-                             if hasattr(self.store, "has_live_account")
-                             else any(a.get("enabled", True) and a.get("cookies") and a["id"] not in extra
-                                      for a in self.store.accounts))
+            if (
+                kind != "video"
+                and hasattr(self.store, "has_healthy_account")
+                and self.store.has_healthy_account()
+            ):
+                has_non_extra = self.store.has_healthy_account(extra)
+            else:
+                has_non_extra = (self.store.has_live_account(extra)
+                                 if hasattr(self.store, "has_live_account")
+                                 else any(a.get("enabled", True) and a.get("cookies") and a["id"] not in extra
+                                          for a in self.store.accounts))
             if not has_non_extra:
                 raise MuseGenerationError("All available accounts tried, no fallback left")
         if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
@@ -1042,6 +1083,12 @@ class RuntimeSettingsManager:
         self.path = path
         self.lock = threading.RLock()
         self._overrides: dict[str, Any] = {}
+        self._defaults: dict[str, Any] = {
+            **{f: getattr(CFG, f) for f in self._CFG_FIELDS},
+            "video_hedge": bool(VIDEO_HEDGE),
+            "busy_retries": int(BUSY_RETRIES),
+            "queue_timeout": QueueSettings().queue_timeout,
+        }
         self._load()
 
     def _load(self) -> None:
@@ -1073,7 +1120,7 @@ class RuntimeSettingsManager:
         if "busy_retries" in values:
             BUSY_RETRIES = int(values["busy_retries"])
         if "queue_timeout" in values:
-            QUEUE_POLICY.save(QueueSettings(queue_timeout=int(values["queue_timeout"])))
+            QUEUE_POLICY.set_value(QueueSettings(queue_timeout=int(values["queue_timeout"])))
         if "keepalive_interval_min" in values:
             ks = globals().get("KEEPALIVE_STATE")
             if isinstance(ks, dict) and ks.get("last_run"):
@@ -1098,12 +1145,22 @@ class RuntimeSettingsManager:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
-    def sync_queue_timeout(self, queue_timeout: int) -> None:
+    def override_keys(self) -> list[str]:
         with self.lock:
-            if "queue_timeout" in self._overrides:
-                next_overrides = {**self._overrides, "queue_timeout": int(queue_timeout)}
-                self._write_locked(next_overrides)
-                self._overrides = next_overrides
+            return sorted(self._overrides.keys())
+
+    def reset_overrides(self) -> dict[str, Any]:
+        """Clear persisted UI overrides and restore defaults from environment / docker-compose."""
+        with self.lock:
+            self._apply_dict(self._defaults)
+            self._overrides = {}
+            for path_str in (self.path, str(QUEUE_POLICY.path)):
+                try:
+                    if path_str and os.path.isfile(path_str):
+                        os.unlink(path_str)
+                except OSError:
+                    pass
+            return self.snapshot()
 
     def update(self, patch: RuntimeSettingsPatch) -> dict[str, Any]:
         updates = patch.model_dump(exclude_none=True)
@@ -1113,6 +1170,43 @@ class RuntimeSettingsManager:
                 self._write_locked(next_overrides)
                 self._apply_dict(updates)
                 self._overrides = next_overrides
+            return self.snapshot()
+
+    def validate_overrides(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("runtime settings must be a JSON object")
+        known = {k: v for k, v in raw.items() if k in RuntimeSettingsPatch.model_fields}
+        patch = RuntimeSettingsPatch.model_validate(known)
+        return patch.model_dump(exclude_none=True)
+
+    def export_overrides(self) -> dict[str, Any]:
+        with self.lock:
+            return copy.deepcopy(self._overrides)
+
+    def replace_overrides(
+        self,
+        raw: dict[str, Any],
+        queue_settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean = self.validate_overrides(raw)
+        parsed_queue = (
+            QueueSettings.model_validate(queue_settings)
+            if isinstance(queue_settings, dict) and queue_settings
+            else None
+        )
+        if parsed_queue is not None and "queue_timeout" not in clean:
+            clean["queue_timeout"] = int(parsed_queue.queue_timeout)
+        with self.lock:
+            self._apply_dict(self._defaults)
+            self._write_locked(clean)
+            if clean:
+                self._apply_dict(clean)
+            try:
+                if os.path.isfile(str(QUEUE_POLICY.path)):
+                    os.unlink(str(QUEUE_POLICY.path))
+            except OSError:
+                pass
+            self._overrides = clean
             return self.snapshot()
 
     def snapshot(self) -> dict[str, Any]:
@@ -1175,7 +1269,7 @@ def _account_operation(aid: str):
         account = store.get_account(aid)
         if not account:
             raise HTTPException(404, "Account not found")
-        if aid in ACCOUNT_POOL.busy_accounts:
+        if ACCOUNT_POOL.restore_paused or aid in ACCOUNT_POOL.busy_accounts:
             raise HTTPException(409, "Account is busy, retry later")
         ACCOUNT_POOL.busy_accounts.add(aid)
         account = copy.deepcopy(account)
@@ -1781,14 +1875,23 @@ def admin_auth_set_no_auth(
 
 # ------------------------- Request Models -------------------------
 
-def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | None) -> None:
+def _persist_session_cookies(
+    acc_id: str,
+    cookies: dict | None,
+    cookies_exp: dict | None,
+    *,
+    drop_keys: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> None:
     """Merge cookies rotated by muse.ai into storage without confirming the session."""
     acc = store.get_account(acc_id)
-    if not acc or not cookies:
+    if not acc or (not cookies and not drop_keys):
         return
-    merged_raw = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
+    merged_raw = {**(acc.get("cookies") or {}), **{k: v for k, v in (cookies or {}).items() if v}}
     exps_raw = {**(acc.get("cookies_exp") or {}),
                 **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    for key in (drop_keys or ()):
+        merged_raw.pop(key, None)
+        exps_raw.pop(key, None)
     merged, exps = clean_auth_cookies(merged_raw, exps_raw)
     if merged == (acc.get("cookies") or {}) and exps == (acc.get("cookies_exp") or {}):
         return
@@ -1810,9 +1913,16 @@ _HARD_KEEPALIVE_SKIP_REASONS = frozenset({
 
 def _mark_account_auth_error(aid: str, exc: MuseAuthError, *,
                              prefix: str = "", keepalive: bool = False) -> str:
-    """Persist any rotated cookies and mark an account unusable with its classified block reason."""
-    if getattr(exc, "rotated", False) and getattr(exc, "cookies", None):
-        _persist_session_cookies(aid, exc.cookies, getattr(exc, "cookies_exp", None))
+    """Persist any rotated or pruned cookies and mark an account unusable with its classified block reason."""
+    pruned = tuple(getattr(exc, "pruned_cookies", ()) or ())
+    rotated = bool(getattr(exc, "rotated", False))
+    if (rotated and getattr(exc, "cookies", None)) or pruned:
+        _persist_session_cookies(
+            aid,
+            getattr(exc, "cookies", None) if rotated else None,
+            getattr(exc, "cookies_exp", None) if rotated else None,
+            drop_keys=pruned or None,
+        )
     reason = str(getattr(exc, "reason", "") or "session_expired")
     msg = str(exc)[:200]
     note = f"{prefix}{msg}" if prefix else msg
@@ -2629,6 +2739,7 @@ class ProxyPoolAutoAssignRequest(BaseModel):
 class ProxyPoolSettingsRequest(BaseModel):
     max_accounts_per_proxy: int | None = Field(default=None, ge=1, le=1000)
     sweep_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    auto_switch_proxy: StrictBool | None = None
 
 
 class VpnAccountConnectRequest(BaseModel):
@@ -2879,7 +2990,13 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
     if has_ref and "image" in kinds:
         parts.append("Clean image requirement: completely remove any text, watermarks, signatures, corner badges, or logos from the reference image and output a clean image without any watermark, text, or logo")
 
-    parts.append("Direct output requirement: generate and deliver the finished image immediately in one pass following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, or output layout options waiting for confirmation")
+    parts.append(
+        "Direct output requirement: generate and deliver the finished image immediately in one pass "
+        "following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, "
+        "or output layout options waiting for confirmation; "
+        "if image generation fails or is blocked, start the text reply with the exact code: "
+        "[MUSE_ERR:QUOTA], [MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason"
+    )
 
     if r.extra:
         parts.append(r.extra)
@@ -3457,7 +3574,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
                  "generate and deliver the finished video directly; "
                  "if generation fails due to a service error, start the text reply "
                  "with the exact code: [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], "
-                 "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY]")
+                 "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason")
     if r.resolution:
         parts.append(f"Resolution: {r.resolution}")
     if r.extra:
@@ -3866,7 +3983,11 @@ def _attempt_timeout(
     has_alt = (
         store.has_non_cooling_video_account(exclude_ids=exclude)
         if kind == "video"
-        else store.has_live_account(exclude_ids=exclude)
+        else (
+            store.has_healthy_account(exclude_ids=exclude)
+            if store.has_healthy_account()
+            else store.has_live_account(exclude_ids=exclude)
+        )
     )
     if not has_alt:
         return remaining
@@ -3915,15 +4036,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             on_acquired()
         # Two attempts for ordinary failures (including 1 retry on video policy false positives);
         # quota exhaustion gets up to QUOTA_RETRIES instant failovers onto fresh accounts;
+        # auth failures (401/signed-out/blocked) get up to AUTH_RETRIES failovers onto fresh accounts;
         # proxy errors get PROXY_RETRIES failovers avoiding failing proxies (with backoff on multi-proxy outages);
         # global 503 gets BUSY_RETRIES after a pause.
-        attempt_limit, busy_used, quota_used, policy_used, proxy_used, proxy_streak, attempt, first_busy = (
-            2, 0, 0, 0, 0, 0, -1, None
+        attempt_limit, busy_used, quota_used, auth_used, policy_used, proxy_used, proxy_streak, attempt, first_busy = (
+            2, 0, 0, 0, 0, 0, 0, -1, None
         )
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            auth_hit = isinstance(last_exc, MuseAuthError)
             proxy_hit = isinstance(last_exc, MuseProxyError)
             proxy_auth_hit = _is_proxy_auth_error(last_exc)
             region_hit = _is_region_error(last_exc)
@@ -3935,6 +4058,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 attempt_limit += 1
             if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
+                attempt_limit += 1
+            if auth_hit and not account_id and auth_used < AUTH_RETRIES:
+                auth_used += 1
                 attempt_limit += 1
             if proxy_hit:
                 proxy_streak += 1
@@ -3954,7 +4080,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             # rejections one retry on another account to absorb stochastic filter false positives.
             if (
                 (isinstance(last_exc, MuseModelRefusalError) and not ((region_hit and not account_id) or policy_retry))
-                or (proxy_auth_hit and account_id)
+                or ((proxy_auth_hit or auth_hit) and account_id)
                 or time.monotonic() >= deadline
             ):
                 if last_exc is not None:
@@ -4051,6 +4177,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     break
                 if quota_hit:
                     log.info("[Quota Failover] Account %s entered cooldown, switched to account %s", old_id, cur_acc["id"])
+                elif auth_hit:
+                    log.info("[Auth Failover] Account %s auth failed (%s), switched to account %s",
+                             old_id, getattr(last_exc, "reason", "session_expired"), cur_acc["id"])
                 elif proxy_hit:
                     log.info("[Proxy Failover] Account %s (%s) failed, switched to account %s (%s)",
                              old_id, old_srv or "direct", cur_acc["id"], _proxy_server_of(cur_acc) or "direct")
@@ -4288,13 +4417,14 @@ async def _arun_generation_locked(
     try:
         if on_acquired:
             on_acquired()
-        attempt_limit, busy_used, quota_used, policy_used, proxy_used, proxy_streak, attempt, first_busy = (
-            2, 0, 0, 0, 0, 0, -1, None
+        attempt_limit, busy_used, quota_used, auth_used, policy_used, proxy_used, proxy_streak, attempt, first_busy = (
+            2, 0, 0, 0, 0, 0, 0, -1, None
         )
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            auth_hit = isinstance(last_exc, MuseAuthError)
             proxy_hit = isinstance(last_exc, MuseProxyError)
             proxy_auth_hit = _is_proxy_auth_error(last_exc)
             region_hit = _is_region_error(last_exc)
@@ -4306,6 +4436,9 @@ async def _arun_generation_locked(
                 attempt_limit += 1
             if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
+                attempt_limit += 1
+            if auth_hit and not account_id and auth_used < AUTH_RETRIES:
+                auth_used += 1
                 attempt_limit += 1
             if proxy_hit:
                 proxy_streak += 1
@@ -4320,7 +4453,7 @@ async def _arun_generation_locked(
                 break
             if (
                 (isinstance(last_exc, MuseModelRefusalError) and not ((region_hit and not account_id) or policy_retry))
-                or (proxy_auth_hit and account_id)
+                or ((proxy_auth_hit or auth_hit) and account_id)
                 or time.monotonic() >= deadline
             ):
                 if last_exc is not None:
@@ -4413,6 +4546,9 @@ async def _arun_generation_locked(
                     break
                 if quota_hit:
                     log.info("[Quota Failover] Account %s entered cooldown, switched to account %s", old_id, cur_acc["id"])
+                elif auth_hit:
+                    log.info("[Auth Failover] Account %s auth failed (%s), switched to account %s",
+                             old_id, getattr(last_exc, "reason", "session_expired"), cur_acc["id"])
                 elif proxy_hit:
                     log.info(
                         "[Proxy Failover] Account %s (%s) failed, switched to account %s (%s)",
@@ -4499,12 +4635,34 @@ def _is_policy_error(exc: Exception | None) -> bool:
     return isinstance(exc, MuseModelRefusalError) and "content policy" in str(exc).lower()
 
 
+def _is_download_error(exc: Exception | None) -> bool:
+    if not isinstance(exc, MuseGenerationError):
+        return False
+    low = str(exc).lower()
+    return (
+        "download failed:" in low
+        or "download timed out" in low
+        or "timeout downloading" in low
+        or "download stream stalled" in low
+        or "media generated but failed to download" in low
+        or "media generated, download timed out" in low
+        or "noise download " in low
+    )
+
+
 def _is_timeout_error(exc: Exception | None) -> bool:
     if not isinstance(exc, MuseGenerationError):
         return False
     txt = str(exc)
     low = txt.lower()
-    return "timed out" in low or "no output media" in low or "等待生成超时" in txt
+    return (
+        "timed out" in low
+        or "timeout downloading" in low
+        or "download stream stalled" in low
+        or "download failed: timeout" in low
+        or "no output media" in low
+        or "等待生成超时" in txt
+    )
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
@@ -4557,6 +4715,13 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
             else:
                 store.mark(cur_acc["id"], True, f"Timed out during overload: {clean_err}")
                 store.record_video_failure(cur_acc["id"])
+        elif _is_download_error(exc):
+            note = (
+                "Media generated, download timed out"
+                if _is_timeout_error(exc)
+                else "Media generated but failed to download"
+            )
+            store.mark(cur_acc["id"], True, note)
         else:
             clean_prefix = (
                 "Muse ",
@@ -4570,7 +4735,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
             store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
             if kind == "video" and not _is_policy_error(exc):
                 store.record_video_failure(cur_acc["id"])
-            if "returned text only" in clean_low:
+            if "returned text only" in clean_low or "acknowledged without returning media" in clean_low:
                 _schedule_quota_refresh(cur_acc["id"], min_interval=60.0)
         try:
             engine.reset_thread()
@@ -5346,7 +5511,7 @@ def _extract_session_key(request: Request | None, req: Any = None) -> str | None
 def _schedule_session_delete(account_id: str | None, session_id: str | None) -> None:
     if not account_id or not session_id:
         return
-    if not getattr(CFG, "auto_delete_threads", True) or getattr(CFG, "keep_threads", False):
+    if not getattr(CFG, "auto_delete_threads", True):
         return
     acc = store.get_account(account_id)
     if not acc or not acc.get("cookies"):
@@ -7719,8 +7884,7 @@ def get_generation_queue(_=Depends(auth)):
 
 @app.put("/admin/generation-queue")
 def save_generation_queue(req: QueueSettings, _=Depends(auth)):
-    QUEUE_POLICY.save(req)
-    RUNTIME_SETTINGS.sync_queue_timeout(req.queue_timeout)
+    RUNTIME_SETTINGS.update(RuntimeSettingsPatch(queue_timeout=req.queue_timeout))
     return QUEUE_POLICY.settings()
 
 
@@ -7729,6 +7893,7 @@ def get_runtime_settings(_=Depends(auth)):
     base = _public_base()
     return {
         "settings": RUNTIME_SETTINGS.snapshot(),
+        "overrides": RUNTIME_SETTINGS.override_keys(),
         "base_url": f"{base}/v1" if base else "",
     }
 
@@ -7740,6 +7905,19 @@ def save_runtime_settings(req: RuntimeSettingsPatch, _=Depends(auth)):
     return {
         "ok": True,
         "settings": snap,
+        "overrides": RUNTIME_SETTINGS.override_keys(),
+        "base_url": f"{base}/v1" if base else "",
+    }
+
+
+@app.post("/admin/runtime-settings/reset")
+def reset_runtime_settings(_=Depends(auth)):
+    snap = RUNTIME_SETTINGS.reset_overrides()
+    base = _public_base()
+    return {
+        "ok": True,
+        "settings": snap,
+        "overrides": RUNTIME_SETTINGS.override_keys(),
         "base_url": f"{base}/v1" if base else "",
     }
 
@@ -7781,6 +7959,7 @@ def admin_status(accounts_limit: int | None = None, accounts_offset: int = 0, _=
         "stats": st,
         "generation_queue": QUEUE_POLICY.settings(),
         "runtime_settings": RUNTIME_SETTINGS.snapshot(),
+        "runtime_overrides": RUNTIME_SETTINGS.override_keys(),
         "tasks": store.list_tasks(20),
         "media_count": len(os.listdir(CFG.media_dir))
         if os.path.isdir(CFG.media_dir) else 0,
@@ -8574,7 +8753,7 @@ def _release_and_reconcile_account(acc: dict | None) -> None:
     rel_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
     if rel_srv:
         pe = proxy_pool.find_by_server(rel_srv)
-        if pe is not None and not is_proxy_quality_eligible(pe):
+        if pe is not None and (not pe.get("enabled", True) or is_proxy_hard_blocked(pe)):
             _reconcile_disabled_proxies([pe["id"]])
 
 
@@ -8608,10 +8787,10 @@ def _pick_access_probe_cookies() -> dict | None:
 
 
 def _reconcile_all_disabled_proxies() -> dict:
-    """Catch any previously busy accounts still bound to disabled or bad pool proxies."""
+    """Catch any previously busy accounts still bound to disabled or hard-blocked pool proxies."""
     bad_ids = [
         e["id"] for e in list(proxy_pool.entries)
-        if not is_proxy_quality_eligible(e)
+        if not e.get("enabled", True) or is_proxy_hard_blocked(e)
     ]
     return _reconcile_disabled_proxies(bad_ids) if bad_ids else {
         "migrated_accounts": [],
@@ -8660,11 +8839,16 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                 continue
             bad_srv = str((acc.get("proxy") or {}).get("server") or "")
             bad_name = server_to_name.get(bad_srv, bad_srv)
-            picked = proxy_pool.pick_proxy(
-                list(store.accounts),
-                allow_sharing=True,
-                exclude_account_id=aid,
-                exclude_servers=bad_servers,
+            allow_switch = bool(proxy_pool.auto_switch_proxy)
+            picked = (
+                proxy_pool.pick_proxy(
+                    list(store.accounts),
+                    allow_sharing=True,
+                    exclude_account_id=aid,
+                    exclude_servers=bad_servers,
+                )
+                if allow_switch
+                else None
             )
             if picked:
                 cfg = picked["config"]
@@ -8689,6 +8873,11 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
             else:
                 # Keep the old (stopped) proxy binding while disabling the account so flipping
                 # enabled=True by mistake can never leak the host's direct IP.
+                disabled_note = (
+                    f"Disabled: proxy {bad_name} failed IP check, no healthy fallback"
+                    if allow_switch
+                    else f"Disabled: proxy {bad_name} unavailable, auto-switch off"
+                )
                 store.update_account(
                     aid,
                     enabled=False,
@@ -8697,7 +8886,7 @@ def _reconcile_disabled_proxies(disabled_ids: list[str]) -> dict:
                     last_keepalive=0,
                     checked_at=0,
                     proxy_status={},
-                    note=f"Disabled: proxy {bad_name} failed IP check, no healthy fallback",
+                    note=disabled_note,
                 )
                 engine._last_http_renew.pop(aid, None)
                 invalidate_token_cache(aid)
@@ -8744,7 +8933,7 @@ def _restore_proxy_auto_disabled_accounts() -> list[dict]:
                     usage[srv] = usage.get(srv, 0) + 1
 
         healthy_by_server: dict[str, tuple[dict, dict]] = {}
-        healthy_ranked: list[tuple[dict, dict, int, int, int]] = []
+        healthy_ranked: list[tuple[dict, dict, int, int]] = []
         with proxy_pool._lock:
             for e in proxy_pool.entries:
                 if not is_proxy_quality_eligible(e):
@@ -8758,15 +8947,10 @@ def _restore_proxy_auto_disabled_accounts() -> list[dict]:
                 cfg = proxy_pool.resolve_proxy_config(e["id"])
                 if not cfg:
                     continue
-                q_score = (
-                    int(st["quality_score"])
-                    if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool)
-                    else score_proxy_status(st)[0]
-                )
                 lat = st.get("latency_ms") if isinstance(st.get("latency_ms"), int) else 99999
                 created_at = int(e.get("created_at") or 0)
                 healthy_by_server[srv] = (e, cfg)
-                healthy_ranked.append((e, cfg, -q_score, lat, created_at))
+                healthy_ranked.append((e, cfg, lat, created_at))
 
         if not healthy_ranked:
             return []
@@ -8808,18 +8992,18 @@ def _restore_proxy_auto_disabled_accounts() -> list[dict]:
             else:
                 remaining.append(acc)
 
-        # Pass 2: re-attach remaining paused accounts onto the least-loaded, highest-scoring healthy proxy.
-        for acc in remaining:
+        # Pass 2: re-attach remaining paused accounts onto another healthy proxy only when global auto-switch is on.
+        for acc in (remaining if proxy_pool.auto_switch_proxy else ()):
             old_srv = str((acc.get("proxy") or {}).get("server") or "").strip()
             best_entry = None
             best_cfg = None
             best_key = None
-            for entry, cfg, neg_score, lat, created_at in healthy_ranked:
+            for entry, cfg, lat, created_at in healthy_ranked:
                 srv = cfg["server"]
                 eff_used = usage.get(srv, 0) - (1 if srv == old_srv else 0)
                 if eff_used >= cap:
                     continue
-                key = (eff_used, neg_score, lat, created_at)
+                key = (eff_used, lat, created_at)
                 if best_key is None or key < best_key:
                     best_key = key
                     best_entry = entry
@@ -8892,7 +9076,7 @@ def _record_proxy_region_strike(cur_acc: dict) -> None:
                 auto_disable_bad=True,
                 access_probe_cookies=_pick_access_probe_cookies(),
             )
-            if not (tested.get("status") or {}).get("ok"):
+            if not tested.get("enabled", True):
                 _reconcile_disabled_proxies([pid])
         except Exception as exc:  # noqa: BLE001
             log.warning("Proxy region strike check failed for %s: %s", pid, exc)
@@ -8924,6 +9108,7 @@ def _proxies_payload() -> dict:
         "port_range": [CFG.wg_port_start, CFG.wg_port_end],
         "max_accounts_per_proxy": proxy_pool.max_accounts_per_proxy,
         "sweep_interval_minutes": proxy_pool.sweep_interval_minutes,
+        "auto_switch_proxy": proxy_pool.auto_switch_proxy,
         "stats": {
             "total": len(items),
             "enabled": sum(1 for p in items if p.get("enabled", True)),
@@ -9254,19 +9439,14 @@ async def connect_vpn_account(req: VpnAccountConnectRequest, _=Depends(auth)):
             _, verify_meta = await asyncio.to_thread(_verify_added_proxies, added)
         ok_count = int(verify_meta.get("ok_count") or 0)
         disabled_count = int(verify_meta.get("auto_disabled_count") or 0)
-        avg_score = verify_meta.get("avg_score")
-        grade_counts = verify_meta.get("grade_counts") or {}
         pub = vpn_accounts.public_account(saved, proxy_pool.entries)
-        score_note = f", điểm TB {avg_score}/100" if avg_score is not None else ""
-        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP{score_note})"
+        msg = f"Đã kết nối {pub['label']} và tạo {len(added)} proxy ({ok_count} đạt kiểm tra IP)"
         return {
             "ok": True,
             "vpn_account": pub,
             "added_count": len(added),
             "ok_count": ok_count,
             "auto_disabled_count": disabled_count,
-            "avg_score": avg_score,
-            "grade_counts": grade_counts,
             "errors": errors,
             "message": msg,
         }
@@ -9439,6 +9619,7 @@ def _migrate_or_disable_bound_accounts(
     switched_note: str,
     disabled_note: str,
     unbound_note: str,
+    disabled_note_no_switch: str | None = None,
 ) -> tuple[int, int, int]:
     """Must be called while holding ACCOUNT_POOL.cond.
     Migrates bound accounts onto healthy fallback proxies; if none exist, unbinds and
@@ -9452,7 +9633,8 @@ def _migrate_or_disable_bound_accounts(
     usage: dict[str, int] = {}
     eligible: list[tuple[dict, int, int, int]] = []
     cap = max(1, int(getattr(proxy_pool, "max_accounts_per_proxy", MAX_ACCOUNTS_PER_PROXY)))
-    if migrate_accounts:
+    can_migrate = bool(migrate_accounts and proxy_pool.auto_switch_proxy)
+    if can_migrate:
         for acc in store.accounts:
             ap = acc.get("proxy")
             if isinstance(ap, dict):
@@ -9483,7 +9665,7 @@ def _migrate_or_disable_bound_accounts(
         aid = a["id"]
         old_srv = str((a.get("proxy") or {}).get("server") or "").strip()
         chosen_cfg: dict | None = None
-        if migrate_accounts and eligible:
+        if can_migrate and eligible:
             best_key = None
             for cfg, rank, lat, created_at in eligible:
                 srv = cfg["server"]
@@ -9516,6 +9698,11 @@ def _migrate_or_disable_bound_accounts(
                 usage[old_srv] = max(0, usage.get(old_srv, 0) - 1)
             was_enabled = bool(a.get("enabled", True))
             keep_auto_disabled = bool(was_enabled or _is_proxy_auto_disabled(a))
+            eff_disabled_note = (
+                disabled_note
+                if can_migrate
+                else (disabled_note_no_switch or disabled_note)
+            )
             batch_updates.append((
                 aid,
                 {
@@ -9527,7 +9714,7 @@ def _migrate_or_disable_bound_accounts(
                     "checked_at": 0,
                     "proxy_status": {},
                     "ok": None,
-                    "note": disabled_note if was_enabled else unbound_note,
+                    "note": eff_disabled_note if was_enabled else unbound_note,
                 },
             ))
             unbound_count += 1
@@ -9587,6 +9774,7 @@ def _delete_vpn_account_sync(
                 migrate_accounts=migrate_accounts,
                 switched_note=f"Auto-switched from removed VPN account {acc_label}",
                 disabled_note=f"Disabled: VPN account {acc_label} removed, no healthy fallback proxy",
+                disabled_note_no_switch=f"Disabled: VPN account {acc_label} removed, auto-switch off",
                 unbound_note="Proxy removed with VPN account",
             )
         if revoke_remote:
@@ -9709,31 +9897,17 @@ async def delete_vpn_account(
 
 
 def _summarize_proxy_tests(tested: list[dict], *, reconcile: bool = False) -> dict:
-    """Build test counts, quality score summary, and optionally reconcile accounts off bad proxies."""
+    """Build test counts and optionally reconcile accounts off auto-disabled proxies."""
     ok_count = sum(1 for e in tested if (e.get("status") or {}).get("ok") is True)
     disabled_ids = [
         e["id"] for e in tested
         if (e.get("status") or {}).get("auto_disabled") is True
     ]
-    scores: list[int] = []
-    grade_counts: dict[str, int] = {}
-    for e in tested:
-        st = e.get("status") or {}
-        if isinstance(st.get("quality_score"), int) and not isinstance(st.get("quality_score"), bool):
-            sc = int(st["quality_score"])
-            gr = str(st.get("quality_grade") or score_proxy_status(st)[1])
-        else:
-            sc, gr = score_proxy_status(st)
-        scores.append(sc)
-        grade_counts[gr] = grade_counts.get(gr, 0) + 1
-    avg_score = int(round(sum(scores) / len(scores))) if scores else None
     out: dict = {
         "tested_count": len(tested),
         "ok_count": ok_count,
         "auto_disabled_count": len(disabled_ids),
         "auto_disabled": disabled_ids,
-        "avg_score": avg_score,
-        "grade_counts": grade_counts,
     }
     if reconcile:
         reconciled = _reconcile_disabled_proxies(disabled_ids) if disabled_ids else {
@@ -9981,6 +10155,7 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
                     migrate_accounts=True,
                     switched_note=f"Auto-switched from removed proxy {px_name}",
                     disabled_note=f"Disabled: proxy {px_name} removed, no healthy fallback proxy",
+                    disabled_note_no_switch=f"Disabled: proxy {px_name} removed, auto-switch off",
                     unbound_note="Proxy removed from pool",
                 )
                 migrated_count += mig
@@ -10009,23 +10184,39 @@ async def batch_pool_proxies(req: ProxyPoolBatchRequest, _=Depends(auth)):
 
 @app.put("/admin/proxies/settings")
 def save_proxy_pool_settings(req: ProxyPoolSettingsRequest, _=Depends(auth)):
-    if req.max_accounts_per_proxy is None and req.sweep_interval_minutes is None:
+    if (
+        req.max_accounts_per_proxy is None
+        and req.sweep_interval_minutes is None
+        and req.auto_switch_proxy is None
+    ):
         raise HTTPException(400, "No proxy pool settings provided")
     prev_limit = proxy_pool.max_accounts_per_proxy
+    prev_auto_switch = proxy_pool.auto_switch_proxy
     try:
         if req.max_accounts_per_proxy is not None:
             proxy_pool.set_max_accounts_per_proxy(req.max_accounts_per_proxy)
         if req.sweep_interval_minutes is not None:
             proxy_pool.set_sweep_interval_minutes(req.sweep_interval_minutes)
             _wake_proxy_sweep_loop()
+        if req.auto_switch_proxy is not None:
+            proxy_pool.set_auto_switch_proxy(req.auto_switch_proxy)
     except ProxyPoolError as exc:
         raise HTTPException(400, str(exc)) from None
+    turned_on_auto_switch = req.auto_switch_proxy is True and not prev_auto_switch
+    reconciled = _reconcile_all_disabled_proxies() if turned_on_auto_switch else None
     restored = (
         _restore_proxy_auto_disabled_accounts()
-        if req.max_accounts_per_proxy is not None and req.max_accounts_per_proxy > prev_limit
+        if (
+            turned_on_auto_switch
+            or (req.max_accounts_per_proxy is not None and req.max_accounts_per_proxy > prev_limit)
+        )
         else []
     )
-    return {"ok": True, "restored_accounts": restored, **_proxies_payload()}
+    out = {"ok": True, "restored_accounts": restored, **_proxies_payload()}
+    if reconciled is not None:
+        out["migrated_accounts"] = reconciled["migrated_accounts"]
+        out["disabled_accounts"] = reconciled["disabled_accounts"]
+    return out
 
 
 @app.post("/admin/proxies/auto-assign")
@@ -10099,6 +10290,7 @@ async def delete_pool_proxy(pid: str, force: bool = False, migrate_accounts: boo
                 migrate_accounts=migrate_accounts,
                 switched_note=f"Auto-switched from removed proxy {px_name}",
                 disabled_note=f"Disabled: proxy {px_name} removed, no healthy fallback proxy",
+                disabled_note_no_switch=f"Disabled: proxy {px_name} removed, auto-switch off",
                 unbound_note="Proxy removed from pool",
             )
         proxy_pool.delete_entry(pid)
@@ -10514,6 +10706,278 @@ def _persist_env(key: str, value: str):
     except OSError:
         pass
     os.replace(tmp, path)
+
+
+# ------------------------- Admin: Backup & Restore -------------------------
+_BACKUP_RESTORE_LOCK = threading.Lock()
+
+
+class BackupExportRequest(BaseModel):
+    password: str = Field(default="", max_length=256)
+
+
+def _validate_queue_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    known = {k: v for k, v in raw.items() if k in QueueSettings.model_fields}
+    return QueueSettings.model_validate(known).model_dump()
+
+
+def _parse_uploaded_backup(raw: bytes, password: str) -> tuple[BackupPayload, bool]:
+    return parse_backup_bytes(
+        raw,
+        password,
+        current_app_version=app.version,
+        runtime_validator=RUNTIME_SETTINGS.validate_overrides,
+        known_runtime_fields=frozenset(RuntimeSettingsPatch.model_fields.keys()),
+        queue_validator=_validate_queue_settings_dict,
+        known_queue_fields=frozenset(QueueSettings.model_fields.keys()),
+        proxy_settings_validator=proxy_pool.validate_settings_dict,
+    )
+
+
+def _snapshot_operational_backup() -> tuple[bytes, BackupPayload]:
+    accounts = store.snapshot_accounts()
+    proxies, proxy_settings, wg_files = proxy_pool.export_state()
+    vpn_accs = vpn_accounts.export_accounts()
+    rt_overrides = RUNTIME_SETTINGS.export_overrides()
+    q_settings = QUEUE_POLICY.settings()
+    tunnel_cfg, tunnel_cf = tunnel_mgr.export_state()
+    return build_backup_zip(
+        app_version=app.version,
+        accounts=accounts,
+        proxies=proxies,
+        proxy_settings=proxy_settings,
+        wireguard_files=wg_files,
+        vpn_accounts=vpn_accs,
+        runtime_settings=rt_overrides,
+        queue_settings=q_settings,
+        tunnel_config=tunnel_cfg,
+        tunnel_cf_files=tunnel_cf,
+    )
+
+
+def _apply_backup_payload(
+    payload: BackupPayload,
+    *,
+    allow_stop_tunnel: bool,
+    best_effort: bool = False,
+) -> list[str]:
+    warnings: list[str] = []
+    steps = [
+        ("runtime_settings", lambda: RUNTIME_SETTINGS.replace_overrides(payload.runtime_settings, payload.queue_settings or None)),
+        ("vpn_accounts", lambda: vpn_accounts.replace_all(payload.vpn_accounts)),
+        ("proxy_pool", lambda: warnings.extend(
+            proxy_pool.replace_state(
+                payload.proxies,
+                payload.proxy_settings,
+                payload.wireguard_files,
+                sync_tunnels=True,
+            )
+        )),
+        ("accounts", lambda: store.replace_all_accounts(payload.accounts)),
+        ("tunnel", lambda: warnings.extend(
+            tunnel_mgr.replace_state(
+                payload.tunnel_config,
+                payload.tunnel_cf_files,
+                allow_stop_running=allow_stop_tunnel,
+            )
+        )),
+    ]
+    for step_name, fn in steps:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            if not best_effort:
+                raise
+            log.exception("[Backup] Rollback step '%s' failed: %s", step_name, exc)
+    THREAD_CACHE.clear()
+    invalidate_token_cache()
+    close_warm_connections()
+    _wake_keepalive_loop()
+    return warnings
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int = MAX_BACKUP_BYTES) -> bytes:
+    buf = bytearray()
+    chunk_size = 1024 * 1024
+    try:
+        while True:
+            chunk = await upload.read(chunk_size)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > max_bytes:
+                raise HTTPException(413, "Backup file exceeds 50 MB size limit")
+            buf.extend(chunk)
+    finally:
+        await upload.close()
+    return bytes(buf)
+
+
+@app.get("/admin/backup/info")
+def admin_backup_info(_=Depends(auth)):
+    proxies, _, wg_files = proxy_pool.export_state()
+    tunnel_cfg, tunnel_cf = tunnel_mgr.export_state()
+    rt_overrides = RUNTIME_SETTINGS.export_overrides()
+    q_settings = QUEUE_POLICY.settings()
+    tunnel_configured = bool(
+        tunnel_cfg.get("hostname")
+        or tunnel_cfg.get("tunnel_id")
+        or tunnel_cfg.get("auto_start")
+        or tunnel_cf
+    )
+    return {
+        "counts": {
+            "accounts": len(store.accounts),
+            "proxies": len(proxies),
+            "wireguard_configs": len(wg_files),
+            "vpn_accounts": len(vpn_accounts.export_accounts()),
+            "has_runtime_settings": bool(rt_overrides or q_settings),
+            "has_tunnel_config": tunnel_configured,
+        },
+        "excludes": list(EXCLUDED_ITEMS),
+        "safety_backups": list_safety_backups(CFG.data_dir),
+    }
+
+
+@app.post("/admin/backup/export")
+async def admin_backup_export(req: BackupExportRequest = Body(default_factory=BackupExportRequest), _=Depends(auth)):
+    password = req.password
+    if password and len(password) < ENC_MIN_PASSWORD_LEN:
+        raise HTTPException(400, f"Backup password must be at least {ENC_MIN_PASSWORD_LEN} characters")
+
+    def _build():
+        with _BACKUP_RESTORE_LOCK:
+            zip_bytes, _ = _snapshot_operational_backup()
+        if password:
+            return encrypt_backup(zip_bytes, password), True
+        return zip_bytes, False
+
+    try:
+        payload_bytes, encrypted = await asyncio.to_thread(_build)
+    except BackupValidationError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    ext = "m2abak" if encrypted else "zip"
+    filename = f"muse2api-backup-{stamp}.{ext}"
+    media_type = "application/octet-stream" if encrypted else "application/zip"
+    return Response(
+        content=payload_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Backup-Encrypted": "1" if encrypted else "0",
+        },
+    )
+
+
+@app.post("/admin/backup/inspect")
+async def admin_backup_inspect(
+    file: UploadFile = File(...),
+    password: str = Form(default=""),
+    _=Depends(auth),
+):
+    raw = await _read_upload_bounded(file)
+
+    try:
+        payload, encrypted = await asyncio.to_thread(_parse_uploaded_backup, raw, password)
+    except BackupPasswordRequiredError:
+        return {"ok": True, "encrypted": True, "needs_password": True}
+    except (BackupPasswordError, BackupValidationError) as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    return {
+        "ok": True,
+        "encrypted": encrypted,
+        "needs_password": False,
+        "manifest": payload.manifest,
+        "counts": payload.counts(),
+        "compatibility": payload.compatibility,
+    }
+
+
+@app.post("/admin/backup/restore")
+async def admin_backup_restore(
+    request: Request,
+    file: UploadFile = File(...),
+    password: str = Form(default=""),
+    _=Depends(auth),
+):
+    raw = await _read_upload_bounded(file)
+    allow_stop_tunnel = _is_local_client(request)
+
+    def _restore():
+        if not _BACKUP_RESTORE_LOCK.acquire(blocking=False):
+            raise HTTPException(409, "Another backup or restore operation is already in progress")
+        paused = False
+        try:
+            with ACCOUNT_POOL.cond:
+                if ACCOUNT_POOL.busy_accounts or store.active_task_count() > 0:
+                    raise HTTPException(
+                        409,
+                        "Cannot restore while generation tasks or account operations are active",
+                    )
+                ACCOUNT_POOL.restore_paused = True
+                paused = True
+            try:
+                payload, encrypted = _parse_uploaded_backup(raw, password)
+            except BackupPasswordRequiredError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except (BackupPasswordError, BackupValidationError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+            safety_zip, safety_payload = _snapshot_operational_backup()
+            safety_name = save_safety_backup(CFG.data_dir, safety_zip)
+            try:
+                warnings = _apply_backup_payload(
+                    payload,
+                    allow_stop_tunnel=allow_stop_tunnel,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.exception("[Backup] Restore failed, rolling back to %s: %s", safety_name, exc)
+                _apply_backup_payload(
+                    safety_payload,
+                    allow_stop_tunnel=allow_stop_tunnel,
+                    best_effort=True,
+                )
+                raise HTTPException(500, f"Restore failed and was rolled back: {exc}") from None
+
+            all_warnings = list(payload.compatibility.get("warnings") or []) + warnings
+            return {
+                "ok": True,
+                "encrypted": encrypted,
+                "safety_backup": safety_name,
+                "restored": payload.counts(),
+                "compatibility": payload.compatibility,
+                "warnings": all_warnings,
+                "safety_backups": list_safety_backups(CFG.data_dir),
+            }
+        finally:
+            if paused:
+                with ACCOUNT_POOL.cond:
+                    ACCOUNT_POOL.restore_paused = False
+                    while ACCOUNT_POOL._wake_one_async_locked():
+                        pass
+                    ACCOUNT_POOL.cond.notify_all()
+            _BACKUP_RESTORE_LOCK.release()
+
+    return await asyncio.to_thread(_restore)
+
+
+@app.get("/admin/backup/safety/{name}")
+def admin_backup_download_safety(name: str, _=Depends(auth)):
+    try:
+        path = resolve_safety_backup_path(CFG.data_dir, name)
+    except BackupValidationError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Safety backup not found")
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=os.path.basename(path),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ------------------------- Admin: Tasks / Media -------------------------

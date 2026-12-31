@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
 import {
+  AlertTriangle,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -9,10 +10,12 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
+import { BackupRestoreCard } from "@/components/BackupRestoreCard"
 import { InfoHint } from "@/components/InfoHint"
 import { TunnelCard } from "@/components/TunnelCard"
 import { Badge } from "@/components/ui/badge"
@@ -20,12 +23,18 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import type { ApiFn } from "@/lib/api"
 import type { TextKey } from "@/lib/i18n"
 import { usePersistedState } from "@/lib/storage"
 import type {
-  GenerationQueueSettings,
   Lang,
   RuntimeSettings,
   StatusConfig,
@@ -38,8 +47,8 @@ interface SettingsTabProps {
   realApiKey: string
   passwordConfigured: boolean
   noAuth: boolean
-  queueSettings: GenerationQueueSettings | null
   runtimeSettings: RuntimeSettings | null
+  runtimeOverrides?: string[]
   statusConfig: StatusConfig | null
   maxConcurrency?: number
   tunnel: TunnelStatus | null
@@ -49,14 +58,15 @@ interface SettingsTabProps {
   onKeyRotated: (newKey: string) => void
   onPasswordChanged: () => void
   onNoAuthChanged: (enabled: boolean, passwordConfigured: boolean) => void
-  onRuntimeSaved: (next: RuntimeSettings, nextBaseUrl?: string) => void
-  onQueueSaved: () => Promise<void> | void
+  onRuntimeSaved: (next: RuntimeSettings, nextBaseUrl?: string, nextOverrides?: string[]) => void
   onTunnelChange: (next: TunnelStatus) => void
   onConfirm: (cfg: ConfirmState) => void
+  onRestored: () => Promise<void> | void
   onCopyDiagnostics?: () => Promise<void> | void
 }
 
-type SectionId = "tunnel" | "chat" | "conn" | "auth" | "runtime"
+type SectionId = "tunnel" | "chat" | "conn" | "auth" | "backup" | "runtime"
+type MediaStorageMode = "off" | "days" | "forever"
 
 interface CollapsibleCardProps {
   id: SectionId
@@ -137,8 +147,8 @@ export function SettingsTab({
   realApiKey,
   passwordConfigured,
   noAuth,
-  queueSettings,
   runtimeSettings,
+  runtimeOverrides = [],
   statusConfig,
   maxConcurrency,
   tunnel,
@@ -149,9 +159,9 @@ export function SettingsTab({
   onPasswordChanged,
   onNoAuthChanged,
   onRuntimeSaved,
-  onQueueSaved,
   onTunnelChange,
   onConfirm,
+  onRestored,
   onCopyDiagnostics,
 }: SettingsTabProps) {
   const [collapseMap, setCollapseMap] = usePersistedState<Record<string, boolean>>(
@@ -162,6 +172,7 @@ export function SettingsTab({
   const [showKey, setShowKey] = useState(false)
   const [savingSwitches, setSavingSwitches] = useState<Record<string, boolean>>({})
   const [savingRuntimeForm, setSavingRuntimeForm] = useState(false)
+  const [resettingRuntime, setResettingRuntime] = useState(false)
   const [savingPublicBase, setSavingPublicBase] = useState(false)
 
   const eff: RuntimeSettings & { max_concurrency: number; save_media: boolean } = {
@@ -172,7 +183,7 @@ export function SettingsTab({
     mcp_enabled: runtimeSettings?.mcp_enabled ?? true,
     rtk_compress_enabled: runtimeSettings?.rtk_compress_enabled ?? true,
     estimate_usage: runtimeSettings?.estimate_usage ?? false,
-    queue_timeout: runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout ?? 3600,
+    queue_timeout: runtimeSettings?.queue_timeout ?? 3600,
     max_concurrency: runtimeSettings?.max_concurrency ?? maxConcurrency ?? 8,
     image_timeout: runtimeSettings?.image_timeout ?? statusConfig?.image_timeout ?? 240,
     video_timeout: runtimeSettings?.video_timeout ?? statusConfig?.video_timeout ?? 600,
@@ -190,13 +201,22 @@ export function SettingsTab({
     public_base: runtimeSettings?.public_base ?? "",
   }
 
+  const effMediaMode: MediaStorageMode = !eff.save_media
+    ? "off"
+    : eff.media_retention_days > 0
+      ? "days"
+      : "forever"
+
   const [publicBaseInput, setPublicBaseInput] = useState(eff.public_base)
   const [queueTimeout, setQueueTimeout] = useState(String(eff.queue_timeout))
   const [maxConcurrencyInput, setMaxConcurrencyInput] = useState(String(eff.max_concurrency))
   const [imageTimeout, setImageTimeout] = useState(String(eff.image_timeout))
   const [videoTimeout, setVideoTimeout] = useState(String(eff.video_timeout))
   const [chatTimeout, setChatTimeout] = useState(String(eff.chat_timeout))
-  const [mediaRetention, setMediaRetention] = useState(String(eff.media_retention_days))
+  const [mediaMode, setMediaMode] = useState<MediaStorageMode>(effMediaMode)
+  const [mediaDaysInput, setMediaDaysInput] = useState(
+    String(eff.media_retention_days > 0 ? eff.media_retention_days : 3)
+  )
   const [maxTasksInput, setMaxTasksInput] = useState(String(eff.max_tasks))
   const [busyRetriesInput, setBusyRetriesInput] = useState(String(eff.busy_retries))
   const [keepaliveIntervalInput, setKeepaliveIntervalInput] = useState(
@@ -231,7 +251,10 @@ export function SettingsTab({
     setImageTimeout(String(eff.image_timeout))
     setVideoTimeout(String(eff.video_timeout))
     setChatTimeout(String(eff.chat_timeout))
-    setMediaRetention(String(eff.media_retention_days))
+    setMediaMode(effMediaMode)
+    if (eff.media_retention_days > 0) {
+      setMediaDaysInput(String(eff.media_retention_days))
+    }
     setMaxTasksInput(String(eff.max_tasks))
     setBusyRetriesInput(String(eff.busy_retries))
     setKeepaliveIntervalInput(String(eff.keepalive_interval_min ?? 15))
@@ -243,7 +266,9 @@ export function SettingsTab({
     eff.image_timeout,
     eff.video_timeout,
     eff.chat_timeout,
+    eff.save_media,
     eff.media_retention_days,
+    effMediaMode,
     eff.max_tasks,
     eff.busy_retries,
     eff.keepalive_interval_min,
@@ -276,6 +301,11 @@ export function SettingsTab({
     [setSectionOpen]
   )
 
+  const handleBackupOpenChange = useCallback(
+    (nextOpen: boolean) => setSectionOpen("backup", nextOpen),
+    [setSectionOpen]
+  )
+
   const effectiveBase = baseUrl || `${window.location.origin}/v1`
 
   const copy = (val: string) => {
@@ -290,7 +320,12 @@ export function SettingsTab({
   ): Promise<RuntimeSettings | null> => {
     if (keyName) setSavingSwitches((prev) => ({ ...prev, [keyName]: true }))
     try {
-      const r = await api<{ ok?: boolean; settings?: RuntimeSettings; base_url?: string }>(
+      const r = await api<{
+        ok?: boolean
+        settings?: RuntimeSettings
+        overrides?: string[]
+        base_url?: string
+      }>(
         "/admin/runtime-settings",
         {
           method: "PUT",
@@ -298,7 +333,7 @@ export function SettingsTab({
         }
       )
       const resolved = r.settings ?? { ...eff, ...patch }
-      onRuntimeSaved(resolved, r.base_url)
+      onRuntimeSaved(resolved, r.base_url, r.overrides)
       toast.success(tr("toast_settings_saved"))
       return resolved
     } catch (err) {
@@ -326,57 +361,101 @@ export function SettingsTab({
     }
   }
 
+  const handleClearPublicBaseForTunnel = async () => {
+    setSavingPublicBase(true)
+    try {
+      const saved = await patchRuntimeSetting({ public_base: "" })
+      if (saved) setPublicBaseInput(saved.public_base)
+    } finally {
+      setSavingPublicBase(false)
+    }
+  }
+
+  const handleResetRuntimeDefaults = () => {
+    onConfirm({
+      title: tr("btn_reset_runtime_defaults"),
+      message: tr("confirm_reset_runtime_defaults"),
+      confirmLabel: tr("btn_reset_runtime_defaults"),
+      cancelLabel: tr("btn_cancel"),
+      destructive: true,
+      onConfirm: async () => {
+        setResettingRuntime(true)
+        try {
+          const r = await api<{
+            ok?: boolean
+            settings?: RuntimeSettings
+            overrides?: string[]
+            base_url?: string
+          }>("/admin/runtime-settings/reset", { method: "POST" })
+          if (r.settings) onRuntimeSaved(r.settings, r.base_url, r.overrides ?? [])
+          toast.success(tr("toast_runtime_reset"))
+        } finally {
+          setResettingRuntime(false)
+        }
+      },
+    })
+  }
+
+  const targetSaveMedia = mediaMode !== "off"
+  const parsedMediaDays = Math.max(1, Math.min(365, Math.round(Number(mediaDaysInput) || 1)))
+  const targetMediaRetentionDays =
+    mediaMode === "off"
+      ? eff.media_retention_days
+      : mediaMode === "forever"
+        ? 0
+        : parsedMediaDays
+
   const handleSaveRuntimeNumbers = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (mediaMode === "days") {
+      const rawDays = Number(mediaDaysInput)
+      if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 365) return
+    }
     setSavingRuntimeForm(true)
     try {
       const nextQueue = Number(queueTimeout)
-      if (runtimeSettings) {
-        const body: Partial<RuntimeSettings> = {}
-        if (nextQueue !== eff.queue_timeout) body.queue_timeout = nextQueue
-        if (Number(maxConcurrencyInput) !== eff.max_concurrency) {
-          body.max_concurrency = Number(maxConcurrencyInput)
-        }
-        if (Number(imageTimeout) !== eff.image_timeout) body.image_timeout = Number(imageTimeout)
-        if (Number(videoTimeout) !== eff.video_timeout) body.video_timeout = Number(videoTimeout)
-        if (Number(chatTimeout) !== eff.chat_timeout) body.chat_timeout = Number(chatTimeout)
-        if (Number(mediaRetention) !== eff.media_retention_days) {
-          body.media_retention_days = Number(mediaRetention)
-        }
-        if (Number(maxTasksInput) !== eff.max_tasks) body.max_tasks = Number(maxTasksInput)
-        if (Number(busyRetriesInput) !== eff.busy_retries) {
-          body.busy_retries = Number(busyRetriesInput)
-        }
-        if (Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15)) {
-          body.keepalive_interval_min = Number(keepaliveIntervalInput)
-        }
-        if (Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5)) {
-          body.auto_relogin_batch_size = Number(reloginBatchInput)
-        }
-        if (Number(reloginConcurrencyInput) !== (eff.auto_relogin_concurrency ?? 3)) {
-          body.auto_relogin_concurrency = Number(reloginConcurrencyInput)
-        }
-        if (Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)) {
-          body.auto_relogin_cooldown_hours = Number(reloginCooldownInput)
-        }
-        if (Object.keys(body).length === 0) return
-        const r = await api<{ settings?: RuntimeSettings; base_url?: string }>(
-          "/admin/runtime-settings",
-          {
-            method: "PUT",
-            body,
-          }
-        )
-        if (r.settings) onRuntimeSaved(r.settings, r.base_url)
-        toast.success(tr("toast_settings_saved"))
-      } else {
-        await api("/admin/generation-queue", {
-          method: "PUT",
-          body: { queue_timeout: nextQueue },
-        })
-        toast.success(tr("toast_queue_saved"))
-        await onQueueSaved()
+      const body: Partial<RuntimeSettings> = {}
+      if (nextQueue !== eff.queue_timeout) body.queue_timeout = nextQueue
+      if (Number(maxConcurrencyInput) !== eff.max_concurrency) {
+        body.max_concurrency = Number(maxConcurrencyInput)
       }
+      if (Number(imageTimeout) !== eff.image_timeout) body.image_timeout = Number(imageTimeout)
+      if (Number(videoTimeout) !== eff.video_timeout) body.video_timeout = Number(videoTimeout)
+      if (Number(chatTimeout) !== eff.chat_timeout) body.chat_timeout = Number(chatTimeout)
+      if (targetSaveMedia !== eff.save_media) body.save_media = targetSaveMedia
+      if (targetSaveMedia && targetMediaRetentionDays !== eff.media_retention_days) {
+        body.media_retention_days = targetMediaRetentionDays
+      }
+      if (Number(maxTasksInput) !== eff.max_tasks) body.max_tasks = Number(maxTasksInput)
+      if (Number(busyRetriesInput) !== eff.busy_retries) {
+        body.busy_retries = Number(busyRetriesInput)
+      }
+      if (Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15)) {
+        body.keepalive_interval_min = Number(keepaliveIntervalInput)
+      }
+      if (Number(reloginBatchInput) !== (eff.auto_relogin_batch_size ?? 5)) {
+        body.auto_relogin_batch_size = Number(reloginBatchInput)
+      }
+      if (Number(reloginConcurrencyInput) !== (eff.auto_relogin_concurrency ?? 3)) {
+        body.auto_relogin_concurrency = Number(reloginConcurrencyInput)
+      }
+      if (Number(reloginCooldownInput) !== (eff.auto_relogin_cooldown_hours ?? 6)) {
+        body.auto_relogin_cooldown_hours = Number(reloginCooldownInput)
+      }
+      if (Object.keys(body).length === 0) return
+      const r = await api<{
+        settings?: RuntimeSettings
+        overrides?: string[]
+        base_url?: string
+      }>(
+        "/admin/runtime-settings",
+        {
+          method: "PUT",
+          body,
+        }
+      )
+      if (r.settings) onRuntimeSaved(r.settings, r.base_url, r.overrides)
+      toast.success(tr("toast_settings_saved"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
     } finally {
@@ -492,6 +571,10 @@ export function SettingsTab({
     void applyNoAuth(false)
   }
 
+  const activeTunnelUrl = (tunnel?.public_url || "").trim().replace(/\/+$/, "")
+  const publicBaseOverridesTunnel = Boolean(
+    eff.public_base && activeTunnelUrl && eff.public_base.replace(/\/+$/, "") !== activeTunnelUrl
+  )
   const publicBaseDirty = publicBaseInput.trim().replace(/\/+$/, "") !== eff.public_base
   const runtimeNumbersDirty =
     Number(queueTimeout) !== eff.queue_timeout ||
@@ -499,7 +582,8 @@ export function SettingsTab({
     Number(imageTimeout) !== eff.image_timeout ||
     Number(videoTimeout) !== eff.video_timeout ||
     Number(chatTimeout) !== eff.chat_timeout ||
-    Number(mediaRetention) !== eff.media_retention_days ||
+    targetSaveMedia !== eff.save_media ||
+    (targetSaveMedia && targetMediaRetentionDays !== eff.media_retention_days) ||
     Number(maxTasksInput) !== eff.max_tasks ||
     Number(busyRetriesInput) !== eff.busy_retries ||
     Number(keepaliveIntervalInput) !== (eff.keepalive_interval_min ?? 15) ||
@@ -570,6 +654,7 @@ export function SettingsTab({
   const chatOpen = isSectionOpen("chat", false)
   const connOpen = isSectionOpen("conn", true)
   const authOpen = isSectionOpen("auth", !passwordConfigured && !noAuth)
+  const backupOpen = isSectionOpen("backup", true)
   const runtimeOpen = isSectionOpen("runtime", false)
 
   return (
@@ -733,6 +818,29 @@ export function SettingsTab({
                 {tr("btn_save")}
               </Button>
             </div>
+            {publicBaseOverridesTunnel && (
+              <div
+                data-testid="public-base-tunnel-warning"
+                className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+              >
+                <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                  <AlertTriangle className="size-3.5 shrink-0 mt-0.5" />
+                  <span className="break-all">
+                    {tr("public_base_overrides_tunnel", { url: activeTunnelUrl })}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={savingPublicBase}
+                  onClick={() => void handleClearPublicBaseForTunnel()}
+                  data-testid="btn-use-tunnel-url"
+                >
+                  {tr("btn_use_tunnel_url")}
+                </Button>
+              </div>
+            )}
           </form>
 
           {onCopyDiagnostics && (
@@ -787,61 +895,81 @@ export function SettingsTab({
             />
           </div>
 
-          <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
-            {passwordConfigured && (
-              <div className="grid gap-1.5">
-                <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
-                <Input
-                  id="settings-cur-pw"
-                  type="password"
-                  value={currentPw}
-                  onChange={(e) => setCurrentPw(e.target.value)}
-                  placeholder={tr("auth_pin_placeholder")}
-                  autoComplete="current-password"
-                />
+          {noAuth ? (
+            <p
+              data-testid="auth-no-auth-hidden-hint"
+              className="text-xs text-muted-foreground leading-relaxed"
+            >
+              {tr("auth_no_auth_form_hidden_hint")}
+            </p>
+          ) : (
+            <form onSubmit={(e) => void handleChangePassword(e)} className="flex flex-col gap-3">
+              {passwordConfigured && (
+                <div className="grid gap-1.5">
+                  <Label htmlFor="settings-cur-pw">{tr("auth_current_pin_label")}</Label>
+                  <Input
+                    id="settings-cur-pw"
+                    type="password"
+                    value={currentPw}
+                    onChange={(e) => setCurrentPw(e.target.value)}
+                    placeholder={tr("auth_pin_placeholder")}
+                    autoComplete="current-password"
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="grid gap-1.5">
+                  <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
+                  <Input
+                    id="settings-new-pw"
+                    type="password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    placeholder={tr("auth_pin_placeholder")}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
+                  <Input
+                    id="settings-confirm-pw"
+                    type="password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    placeholder={tr("auth_pin_placeholder")}
+                    autoComplete="new-password"
+                  />
+                </div>
               </div>
-            )}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="grid gap-1.5">
-                <Label htmlFor="settings-new-pw">{tr("auth_new_pin_label")}</Label>
-                <Input
-                  id="settings-new-pw"
-                  type="password"
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  placeholder={tr("auth_pin_placeholder")}
-                  autoComplete="new-password"
-                />
+              <div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={
+                    savingPw ||
+                    !newPw.trim() ||
+                    !confirmPw.trim() ||
+                    (passwordConfigured && !currentPw.trim())
+                  }
+                >
+                  {passwordConfigured ? tr("auth_change_pw_btn") : tr("auth_set_pw_btn")}
+                </Button>
               </div>
-              <div className="grid gap-1.5">
-                <Label htmlFor="settings-confirm-pw">{tr("auth_confirm_pin_label")}</Label>
-                <Input
-                  id="settings-confirm-pw"
-                  type="password"
-                  value={confirmPw}
-                  onChange={(e) => setConfirmPw(e.target.value)}
-                  placeholder={tr("auth_pin_placeholder")}
-                  autoComplete="new-password"
-                />
-              </div>
-            </div>
-            <div>
-              <Button
-                type="submit"
-                size="sm"
-                disabled={
-                  savingPw ||
-                  !newPw.trim() ||
-                  !confirmPw.trim() ||
-                  (passwordConfigured && !currentPw.trim())
-                }
-              >
-                {passwordConfigured ? tr("auth_change_pw_btn") : tr("auth_set_pw_btn")}
-              </Button>
-            </div>
-          </form>
+            </form>
+          )}
         </div>
       </CollapsibleCard>
+
+      <BackupRestoreCard
+        realApiKey={realApiKey}
+        open={backupOpen}
+        onOpenChange={handleBackupOpenChange}
+        lang={lang}
+        api={api}
+        tr={tr}
+        onConfirm={onConfirm}
+        onRestored={onRestored}
+      />
 
       <CollapsibleCard
         id="runtime"
@@ -953,30 +1081,12 @@ export function SettingsTab({
               </div>
 
               <div className="grid gap-1.5">
-                <div className="flex items-center gap-1.5">
-                  <Label htmlFor="settings-media-retention">{tr("label_media_retention")}</Label>
-                  <InfoHint text={tr("media_retention_hint")} />
-                </div>
-                <Input
-                  id="settings-media-retention"
-                  type="number"
-                  min={0}
-                  max={365}
-                  required
-                  disabled={!eff.save_media}
-                  value={mediaRetention}
-                  onChange={(e) => setMediaRetention(e.target.value)}
-                  className="font-mono"
-                />
-              </div>
-
-              <div className="grid gap-1.5">
                 <Label htmlFor="settings-max-tasks">{tr("label_max_tasks")}</Label>
                 <Input
                   id="settings-max-tasks"
                   type="number"
                   min={50}
-                  max={20000}
+                  max={100000}
                   required
                   value={maxTasksInput}
                   onChange={(e) => setMaxTasksInput(e.target.value)}
@@ -1077,7 +1187,90 @@ export function SettingsTab({
               </div>
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-1 min-w-0">
+                <Label htmlFor="settings-media-storage" className="text-xs font-medium">
+                  {tr("label_media_storage")}
+                </Label>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {mediaMode === "off"
+                    ? tr("media_storage_desc_off")
+                    : mediaMode === "days"
+                      ? tr("media_storage_desc_days")
+                      : tr("media_storage_desc_forever")}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Select
+                  value={mediaMode}
+                  onValueChange={(val) => {
+                    const next = val as MediaStorageMode
+                    if (next === "days" && !(Number(mediaDaysInput) >= 1)) {
+                      setMediaDaysInput("3")
+                    }
+                    setMediaMode(next)
+                  }}
+                >
+                  <SelectTrigger
+                    id="settings-media-storage"
+                    data-testid="select-media-storage"
+                    className="h-8.5 w-full sm:w-56 text-xs bg-background"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off">{tr("media_storage_off")}</SelectItem>
+                    <SelectItem value="days">{tr("media_storage_days")}</SelectItem>
+                    <SelectItem value="forever">{tr("media_storage_forever")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                {mediaMode === "days" && (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id="settings-media-retention"
+                      data-testid="input-media-retention"
+                      type="number"
+                      min={1}
+                      max={365}
+                      required
+                      value={mediaDaysInput}
+                      onChange={(e) => setMediaDaysInput(e.target.value)}
+                      className="h-8.5 w-20 font-mono text-xs bg-background"
+                    />
+                    <span className="text-xs text-muted-foreground">{tr("unit_days")}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {runtimeOverrides.length > 0 ? (
+                <div
+                  data-testid="runtime-overrides-banner"
+                  className="flex flex-wrap items-center gap-2 text-[11px] text-amber-700 dark:text-amber-300"
+                >
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span>
+                    {tr("runtime_overrides_note", {
+                      n: runtimeOverrides.length,
+                      keys: runtimeOverrides.join(", "),
+                    })}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={resettingRuntime || savingRuntimeForm}
+                    onClick={handleResetRuntimeDefaults}
+                    data-testid="btn-reset-runtime-defaults"
+                  >
+                    <RotateCcw className="size-3" />
+                    {tr("btn_reset_runtime_defaults")}
+                  </Button>
+                </div>
+              ) : (
+                <div />
+              )}
               <Button
                 type="submit"
                 size="sm"
@@ -1089,25 +1282,7 @@ export function SettingsTab({
             </div>
           </form>
 
-          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2 lg:grid-cols-3">
-            <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
-              <div className="flex flex-col gap-1 min-w-0">
-                <div className="text-xs font-medium">{tr("opt_save_media_label")}</div>
-                <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  {tr("opt_save_media_desc")}
-                </p>
-              </div>
-              <Switch
-                checked={eff.save_media}
-                disabled={Boolean(savingSwitches.save_media)}
-                onCheckedChange={(checked) =>
-                  void patchRuntimeSetting({ save_media: checked }, "save_media")
-                }
-                aria-label={tr("opt_save_media_label")}
-                data-testid="switch-save-media"
-              />
-            </div>
-
+          <div className="grid grid-cols-1 gap-3 border-t pt-3 md:grid-cols-2">
             <div className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
               <div className="flex flex-col gap-1 min-w-0">
                 <div className="text-xs font-medium">{tr("opt_video_hedge_label")}</div>

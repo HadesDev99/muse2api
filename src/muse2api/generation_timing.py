@@ -21,6 +21,10 @@ class QueuePolicy:
         with self.lock:
             return self.value.model_dump()
 
+    def set_value(self, value: QueueSettings) -> None:
+        with self.lock:
+            self.value = value.model_copy(deep=True)
+
     def save(self, value):
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)

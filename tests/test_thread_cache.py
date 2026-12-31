@@ -240,8 +240,7 @@ class AppThreadCacheIntegrationTests(unittest.TestCase):
         with patch.object(app, "safe_chat_stream", side_effect=fake_chat_stream), \
              patch.object(app, "_pick_chat_account", side_effect=lambda preferred_id=None: self.a1), \
              patch.object(app.CFG, "thread_cache_enabled", True), \
-             patch.object(app.CFG, "auto_delete_threads", True), \
-             patch.object(app.CFG, "keep_threads", False):
+             patch.object(app.CFG, "auto_delete_threads", True):
             # Turn 1
             st1, body1 = asyncio.run(_asgi_post("/v1/chat/completions", {
                 "model": "muse-spark",
@@ -323,8 +322,7 @@ class AppThreadCacheIntegrationTests(unittest.TestCase):
         with patch.object(app, "safe_chat_stream", side_effect=fake_chat_stream), \
              patch.object(app.engine, "delete_chat_session", side_effect=fake_delete), \
              patch.object(app.CFG, "thread_cache_enabled", False), \
-             patch.object(app.CFG, "auto_delete_threads", True), \
-             patch.object(app.CFG, "keep_threads", False):
+             patch.object(app.CFG, "auto_delete_threads", True):
             st, body = asyncio.run(_asgi_post("/v1/chat/completions", {
                 "model": "muse-spark",
                 "messages": [{"role": "user", "content": "Ephemeral"}],

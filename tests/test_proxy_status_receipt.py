@@ -77,27 +77,38 @@ with tempfile.TemporaryDirectory(prefix='muse-proxy-status-') as home:
  response.status_code=200
  print('PASS: failed tests remain failed after saving; never manufacture a green result')
 
-# Exercise the actual account-row proxy status helper, including empty and failed records.
+# Exercise the actual account-row proxy status helper (exception-only indicator).
 import subprocess
 pool_tab=(args.source/'web'/'src'/'components'/'tabs'/'PoolTab.tsx').read_text()
 start=pool_tab.index('export function getProxyStatusMeta(');end=pool_tab.index('\nexport function PoolTab(',start)
 renderer=pool_tab[start:end].replace('export function getProxyStatusMeta(','function getProxyStatusMeta(')
 # Strip TypeScript parameter/return annotations for direct Node execution
 import re
-renderer=re.sub(r'account:\s*Account,\s*tr:\s*\(key:\s*TextKey\)\s*=>\s*string\s*\):\s*\{[^}]+\}\s*\|\s*null','account, tr)',renderer)
+renderer=re.sub(
+ r'account:\s*Account,\s*tr:\s*\(key:\s*TextKey\)\s*=>\s*string,\s*matchedProxy\?:\s*ProxyPoolEntry\s*\):\s*\{[^}]+\}\s*\|\s*null',
+ 'account, tr, matchedProxy)',
+ renderer,
+)
 script="const vm=require('node:vm');const renderer="+json.dumps(renderer)+";"+"""
 const cases=[
- [{}, 'proxy_untested'],
- [{checked_at:1,proxy_reachable:true}, 'proxy_reachable'],
- [{checked_at:1,proxy_reachable:false}, 'proxy_failed'],
- [{checked_at:1,proxy_reachable:null}, 'proxy_unconfirmed']
+ [{}, undefined, null],
+ [{checked_at:1,proxy_reachable:true}, undefined, null],
+ [{checked_at:1,proxy_reachable:null}, undefined, null],
+ [{checked_at:1,proxy_reachable:false}, undefined, 'proxy_failed'],
+ [{}, {kind:'wireguard',enabled:true,running:true,status:{ok:true,checked_at:10}}, null],
+ [{}, {kind:'wireguard',enabled:true,running:false,status:{ok:true,checked_at:10}}, 'proxy_failed'],
+ [{}, {kind:'http',enabled:false,status:{ok:false,auto_disabled:true,checked_at:10}}, 'proxy_failed'],
+ [{checked_at:5,proxy_reachable:true}, {kind:'http',enabled:true,status:{ok:false,checked_at:10}}, 'proxy_failed'],
+ [{checked_at:5,proxy_reachable:false}, {kind:'http',enabled:true,status:{ok:true,checked_at:10}}, null],
+ [{checked_at:15,proxy_reachable:false}, {kind:'http',enabled:true,status:{ok:true,checked_at:10}}, 'proxy_failed']
 ];
-for(const [status,key] of cases){
- const ctx={account:{proxy:{server:'socks5://fixture:1080'},proxy_status:status},tr:k=>k};
- const value=vm.runInNewContext(renderer+';getProxyStatusMeta(account, tr)',ctx);
- if(!value || value.label!==key)throw Error('Wrong label: '+key+' got '+JSON.stringify(value));
+for(const [status,matchedProxy,expected] of cases){
+ const ctx={account:{proxy:{server:'socks5://fixture:1080'},proxy_status:status},tr:k=>k,matchedProxy};
+ const value=vm.runInNewContext(renderer+';getProxyStatusMeta(account, tr, matchedProxy)',ctx);
+ const got=value?value.label:null;
+ if(got!==expected)throw Error('Wrong label: expected '+expected+' got '+JSON.stringify(value));
 }
-console.log('PASS: empty, successful, failed and inconclusive proxy status rendering');
+console.log('PASS: exception-only proxy status rendering across manual and pool states');
 """
 done=subprocess.run(['node','-e',script],capture_output=True,text=True)
 print(done.stdout,end='');assert done.returncode==0,done.stderr

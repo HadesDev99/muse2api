@@ -593,11 +593,18 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+const MAX_DESKTOP_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+
 fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
-    let clean_name = Path::new(filename)
+    let tail = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let clean_name = Path::new(tail)
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or("muse2api-download");
     let candidate = dir.join(clean_name);
     if !candidate.exists() {
@@ -619,6 +626,52 @@ fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     candidate
+}
+
+fn write_download_bytes(dir: &Path, filename: &str, data: &[u8]) -> Result<PathBuf, String> {
+    if data.is_empty() {
+        return Err("Download payload is empty".to_string());
+    }
+    if data.len() > MAX_DESKTOP_DOWNLOAD_BYTES {
+        return Err("Download exceeds 50 MB size limit".to_string());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to prepare downloads folder: {e}"))?;
+    let target = unique_download_path(dir, filename);
+    let mut rnd = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rnd);
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = dir.join(format!(".muse2api-dl-{suffix}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write file: {err}"));
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+fn desktop_save_download(
+    app: AppHandle,
+    filename: String,
+    data: Vec<u8>,
+) -> Result<String, String> {
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Could not resolve Downloads directory: {e}"))?;
+    let saved = write_download_bytes(&dl_dir, &filename, &data)?;
+    Ok(saved.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -926,6 +979,7 @@ pub fn run() {
             restart_backend,
             open_data_dir,
             copy_diagnostic_report,
+            desktop_save_download,
             desktop_check_update,
             desktop_install_update
         ])
@@ -1163,7 +1217,7 @@ pub fn run() {
 mod tests {
     use super::{
         is_external_openable_scheme, is_port_free, pick_available_port, redact_sensitive_text,
-        should_emit_download_progress, PROGRESS_EMIT_INTERVAL,
+        should_emit_download_progress, write_download_bytes, PROGRESS_EMIT_INTERVAL,
     };
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -1230,5 +1284,30 @@ mod tests {
         let picked = pick_available_port(busy_port, 10);
         assert_ne!(picked, busy_port);
         drop(occupied);
+    }
+
+    #[test]
+    fn write_download_bytes_sanitizes_and_avoids_collisions() {
+        let base = std::env::temp_dir().join(format!("muse2api-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let p1 = write_download_bytes(&base, "../../muse2api-backup.m2abak", b"payload-1")
+            .expect("first write");
+        assert_eq!(p1.parent(), Some(base.as_path()));
+        assert_eq!(
+            p1.file_name().and_then(|s| s.to_str()),
+            Some("muse2api-backup.m2abak")
+        );
+        assert_eq!(std::fs::read(&p1).expect("read p1"), b"payload-1");
+
+        let p2 = write_download_bytes(&base, "muse2api-backup.m2abak", b"payload-2")
+            .expect("second write");
+        assert_eq!(
+            p2.file_name().and_then(|s| s.to_str()),
+            Some("muse2api-backup-1.m2abak")
+        );
+        assert_eq!(std::fs::read(&p2).expect("read p2"), b"payload-2");
+
+        assert!(write_download_bytes(&base, "empty.zip", b"").is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

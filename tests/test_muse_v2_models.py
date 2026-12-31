@@ -88,6 +88,7 @@ def main():
         assert "image-to-video" not in single_tag_vid
         assert "Direct execution rule:" in single_tag_vid
         single_tag_img = app.build_image_prompt(app.ImageRequest(prompt="Put @Image1 on a neon billboard", images=["a"]), ["image"])
+        assert "[MUSE_ERR:POLICY]" in single_tag_img and "[MUSE_ERR:QUOTA]" in single_tag_img
         assert "Attachment map: @Image1 is attachment 1 (image)" in single_tag_img
         assert "Direct output requirement:" in single_tag_img
         print("PASS: single-image @Image1 tags and direct-generation rules")

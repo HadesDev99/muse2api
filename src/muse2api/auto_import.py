@@ -1702,7 +1702,7 @@ class AutoImportManager:
             )
             if pool_entry is None or is_proxy_quality_eligible(pool_entry):
                 return dict(existing_proxy), False, "existing", None
-            if proxy_mode != "pool":
+            if proxy_mode != "pool" or not getattr(proxy_pool, "auto_switch_proxy", True):
                 return None, False, None, "Selected pool proxy failed IP quality check or is disabled"
         if proxy_mode == "pool":
             picked = proxy_pool.pick_proxy(

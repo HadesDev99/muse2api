@@ -114,6 +114,16 @@ async def _read_async_error_body(reader: asyncio.StreamReader, headers: dict[str
         return ""
 
 
+def _rust_creds(creds: dict) -> dict[str, str]:
+    from muse2api.engine import MUSE_CHROME_UA
+    return {
+        "vm_id": creds["vm_id"],
+        "token": creds["token"],
+        "notary_token": creds.get("notary_token") or "",
+        "user_agent": MUSE_CHROME_UA,
+    }
+
+
 def _get_session() -> requests.Session:
     global _SESSION
     sess = _SESSION
@@ -625,6 +635,12 @@ def _raise_worker_error(kind: str, message: str):
     raise MuseGenerationError(message)
 
 
+def _generate_http_timeout(timeout: float, expect: str) -> float:
+    """Allow Rust worker its post-generation download grace window before Python times out."""
+    grace = 90.0 if expect == "video" else 45.0
+    return max(30.0, float(timeout) + grace + 30.0)
+
+
 def generate_via_rust(
     client,
     creds: dict,
@@ -646,11 +662,7 @@ def generate_via_rust(
                 pass
         payload = {
             "account_id": client.account_id or client._cache_key()[0],
-            "creds": {
-                "vm_id": creds["vm_id"],
-                "token": creds["token"],
-                "notary_token": creds.get("notary_token") or "",
-            },
+            "creds": _rust_creds(creds),
             "proxy": client.proxy,
             "prompt": prompt,
             "expect": expect,
@@ -658,10 +670,11 @@ def generate_via_rust(
             "media_dir": client.engine.cfg.media_dir,
             "refs": refs_payload,
         }
+        http_timeout = _generate_http_timeout(timeout, expect)
         resp = _get_session().post(
             f"{worker_url(client.engine.cfg)}/v1/generate",
             json=payload,
-            timeout=max(30.0, float(timeout) + 30.0),
+            timeout=http_timeout,
         )
         if (
             resp.status_code == 422
@@ -673,7 +686,7 @@ def generate_via_rust(
             resp = _get_session().post(
                 f"{worker_url(client.engine.cfg)}/v1/generate",
                 json=payload,
-                timeout=max(30.0, float(timeout) + 30.0),
+                timeout=http_timeout,
             )
         resp.raise_for_status()
         data = resp.json()
@@ -770,11 +783,7 @@ def chat_stream_via_rust(
             )
         payload = {
             "account_id": client.account_id or client._cache_key()[0],
-            "creds": {
-                "vm_id": creds["vm_id"],
-                "token": creds["token"],
-                "notary_token": creds.get("notary_token") or "",
-            },
+            "creds": _rust_creds(creds),
             "proxy": client.proxy,
             "prompt": prompt,
             "timeout": max(5.0, float(timeout)),
@@ -792,7 +801,7 @@ def chat_stream_via_rust(
                 f"{worker_url(client.engine.cfg)}/v1/chat/stream",
                 json=payload,
                 stream=True,
-                timeout=(10.0, max(30.0, float(timeout) + 15.0)),
+                timeout=(10.0, max(30.0, float(timeout) + 90.0)),
             ) as resp:
                 if (
                     schema_retry == 0
@@ -888,11 +897,7 @@ async def agenerate_via_rust(
                 pass
         payload = {
             "account_id": client.account_id or client._cache_key()[0],
-            "creds": {
-                "vm_id": creds["vm_id"],
-                "token": creds["token"],
-                "notary_token": creds.get("notary_token") or "",
-            },
+            "creds": _rust_creds(creds),
             "proxy": client.proxy,
             "prompt": prompt,
             "expect": expect,
@@ -900,12 +905,13 @@ async def agenerate_via_rust(
             "media_dir": client.engine.cfg.media_dir,
             "refs": refs_payload,
         }
+        http_timeout = _generate_http_timeout(timeout, expect)
         try:
             data = await _async_post_json(
                 client.engine.cfg,
                 "/v1/generate",
                 payload,
-                timeout=max(30.0, float(timeout) + 30.0),
+                timeout=http_timeout,
             )
         except _RustWorkerHTTPError as exc:
             if _is_legacy_ref_schema_422(exc.status, exc.body_text) and _has_path_refs(refs_payload):
@@ -915,7 +921,7 @@ async def agenerate_via_rust(
                     client.engine.cfg,
                     "/v1/generate",
                     payload,
-                    timeout=max(30.0, float(timeout) + 30.0),
+                    timeout=http_timeout,
                 )
             else:
                 raise
@@ -978,11 +984,7 @@ async def achat_stream_via_rust(
 
         payload: dict = {
             "account_id": client.account_id or client._cache_key()[0],
-            "creds": {
-                "vm_id": creds["vm_id"],
-                "token": creds["token"],
-                "notary_token": creds.get("notary_token") or "",
-            },
+            "creds": _rust_creds(creds),
             "proxy": client.proxy,
             "prompt": prompt,
             "timeout": max(5.0, float(timeout)),
@@ -998,7 +1000,7 @@ async def achat_stream_via_rust(
 
         host, port = _parse_worker_host_port(client.engine.cfg)
         pool = _get_async_pool()
-        deadline = time.monotonic() + max(30.0, float(timeout) + 15.0)
+        deadline = time.monotonic() + max(30.0, float(timeout) + 90.0)
         reader = writer = None
         headers: dict[str, str] = {}
         status = 0
@@ -1179,11 +1181,7 @@ async def adelete_session_via_rust(
     """Async best-effort delete of a Muse side-chat session via Rust worker."""
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
-        "creds": {
-            "vm_id": creds["vm_id"],
-            "token": creds["token"],
-            "notary_token": creds.get("notary_token") or "",
-        },
+        "creds": _rust_creds(creds),
         "proxy": client.proxy,
         "session_id": session_id,
         "timeout": max(3.0, float(timeout)),
@@ -1206,11 +1204,7 @@ def delete_session_via_rust(
     """Best-effort delete of a Muse side-chat session via Rust worker."""
     payload = {
         "account_id": client.account_id or client._cache_key()[0],
-        "creds": {
-            "vm_id": creds["vm_id"],
-            "token": creds["token"],
-            "notary_token": creds.get("notary_token") or "",
-        },
+        "creds": _rust_creds(creds),
         "proxy": client.proxy,
         "session_id": session_id,
         "timeout": max(3.0, float(timeout)),

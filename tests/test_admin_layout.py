@@ -94,6 +94,8 @@ server_state = {
     "seq_vid_release": False,
     "upgrade_release": False,
     "auto_import_job": None,
+    "no_auth": False,
+    "password_configured": True,
 }
 feature_errors = []
 
@@ -114,7 +116,13 @@ class Handler(BaseHTTPRequestHandler):
             data = html
             kind = "text/html; charset=utf-8"
         elif path == "/admin/auth/status":
-            data = {"authenticated": True, "password_configured": True, "auth_required": True, "setup_needs_key": False}
+            data = {
+                "authenticated": True,
+                "password_configured": server_state["password_configured"],
+                "no_auth": server_state["no_auth"],
+                "auth_required": not server_state["no_auth"],
+                "setup_needs_key": False,
+            }
             kind = "application/json"
         elif path == "/admin/accounts":
             data = {"accounts": accounts, "stats": {"total": 8, "healthy": 8}}
@@ -255,6 +263,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/admin/cli-tools":
             data = {"local_supported": False, "tools": []}
             kind = "application/json"
+        elif path == "/admin/backup/info":
+            data = {
+                "counts": {
+                    "accounts": len(accounts),
+                    "proxies": 0,
+                    "wireguard_configs": 0,
+                    "vpn_accounts": 0,
+                    "has_runtime_settings": True,
+                    "has_tunnel_config": False,
+                },
+                "excludes": ["media", "tasks", "admin_auth", "api_key"],
+                "safety_backups": [],
+            }
+            kind = "application/json"
         elif path == "/admin/tasks":
             data = {
                 "tasks": [
@@ -374,6 +396,15 @@ class Handler(BaseHTTPRequestHandler):
             if server_state["auto_import_job"]:
                 server_state["auto_import_job"]["status"] = "cancelled"
             data = json.dumps(server_state["auto_import_job"] or {"job_id": "ai-fixture-1", "status": "cancelled", "counts": {"total": 3}, "rows": []}).encode()
+        elif path == "/admin/auth/no-auth":
+            enabled = bool(body.get("enabled"))
+            server_state["no_auth"] = enabled
+            server_state["password_configured"] = not enabled
+            data = json.dumps({"ok": True, "no_auth": enabled, "password_configured": not enabled}).encode()
+        elif path == "/admin/auth/password":
+            server_state["no_auth"] = False
+            server_state["password_configured"] = True
+            data = json.dumps({"ok": True, "no_auth": False, "password_configured": True}).encode()
         elif path == "/admin/tunnel/start":
             data = json.dumps({
                 "status": "running",
@@ -1018,6 +1049,8 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
             check(not re.search(r"[\u3400-\u9fff]", all_settings_text), f"{lang}: CJK leaked into settings tab")
             if lang == "vi":
                 # Smart collapse defaults: tunnel, configured password, advanced chat/agent, and runtime start collapsed
+                check(bool(page.js("!!document.querySelector('[data-testid=\"settings-card-backup\"]')")), "Backup & Restore card should render in Settings")
+                check(bool(page.js("!!document.querySelector('[data-testid=\"btn-backup-export\"]')")), "Backup export button should be visible by default")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-tunnel\"]')?.getAttribute('aria-expanded') === 'false'"), "Stopped tunnel should start collapsed")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'false'"), "Configured password card should start collapsed")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-chat\"]')?.getAttribute('aria-expanded') === 'false'"), "Chat & Tool Call card should start collapsed")
@@ -1045,6 +1078,46 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
                 conc_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
                 check(len(conc_puts) == 1 and conc_puts[0]["body"] == {"max_concurrency": 6}, f"Max concurrency PUT mismatch: {conc_puts}")
+
+                # Verify unified media storage control (no split save_media switch)
+                check(bool(page.js("!!document.querySelector('[data-testid=\"select-media-storage\"]')")), "Missing unified media storage select")
+                check(not page.js("!!document.querySelector('[data-testid=\"switch-save-media\"]')"), "Legacy switch-save-media should be removed")
+                check(page.js("document.querySelector('[data-testid=\"input-media-retention\"]')?.value") == "3", "Media retention days input should start at 3")
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"input-media-retention\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '7'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                wait("document.querySelector('[data-testid=\"settings-card-runtime\"]')?.innerText.includes('Media: 7 ngày')")
+                wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                mr_puts = [e for e in events if e["method"] == "PUT" and e["path"] == "/admin/runtime-settings"]
+                check(len(mr_puts) == 1 and mr_puts[0]["body"] == {"media_retention_days": 7}, f"Media retention PUT mismatch: {mr_puts}")
+
+                # Verify Settings relogin concurrency syncs as AutoImportDialog default
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"input-relogin-concurrency\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '5'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
+                wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-nav=\"pool\"]').click()")
+                wait("getComputedStyle(document.querySelector('[data-tab-panel=\"pool\"]')).display !== 'none' && !!document.querySelector('[data-testid=\"btn-auto-import\"]')")
+                page.js("document.querySelector('[data-testid=\"btn-auto-import\"]').click()")
+                wait("document.querySelector('[data-testid=\"ai-concurrency-input\"]')?.value === '5'")
+                page.js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+                wait("!document.querySelector('[data-testid=\"auto-import-dialog\"]')")
+                page.js("document.querySelector('[data-nav=\"settings\"]').click()")
+                wait("getComputedStyle(document.querySelector('[data-tab-panel=\"settings\"]')).display !== 'none' && document.querySelector('[data-testid=\"input-relogin-concurrency\"]')?.value === '5'")
+                events.clear()
+                page.js("(() => { const el = document.querySelector('[data-testid=\"input-relogin-concurrency\"]'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '3'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                wait("!document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                page.js("document.querySelector('[data-testid=\"runtime-numbers-save\"]').click()")
+                end = time.monotonic() + 3
+                while not any(e["method"] == "PUT" and e["path"] == "/admin/runtime-settings" and e["body"] == {"auto_relogin_concurrency": 3} for e in events) and time.monotonic() < end:
+                    time.sleep(0.05)
+                wait("document.querySelector('[data-testid=\"runtime-numbers-save\"]').disabled")
+                time.sleep(0.15)
 
                 # Verify auto-renewal timing inputs save live and reflect on Pool badge
                 for tid in ("input-keepalive-interval", "input-relogin-batch", "input-relogin-concurrency", "input-relogin-cooldown"):
@@ -1081,9 +1154,20 @@ with tempfile.TemporaryDirectory(prefix="muse-layout-", dir=Path.home()) as home
                 page.js("document.querySelector('[data-testid=\"tunnel-cf-login-btn\"]').click()")
                 wait("!!document.querySelector('[data-testid=\"tunnel-cf-open-link\"]')")
 
-                # Verify activeTab & collapse persistence across full page reload
+                # Verify activeTab & collapse persistence across full page reload, plus password form hides when no_auth is ON
                 page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]').click()")
                 wait("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'")
+                check(bool(page.js("!!document.querySelector('#settings-new-pw')")), "Password form should show when no_auth is off")
+                page.js("document.querySelector('[data-testid=\"switch-admin-no-auth\"]').click()")
+                wait("!!document.querySelector('#confirm-secret-input')")
+                page.js("(() => { const el = document.querySelector('#confirm-secret-input'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '1234'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"confirm-dialog-submit\"]').click()")
+                wait("!!document.querySelector('[data-testid=\"auth-no-auth-hidden-hint\"]') && !document.querySelector('#settings-new-pw')")
+                page.js("document.querySelector('[data-testid=\"switch-admin-no-auth\"]').click()")
+                wait("!!document.querySelector('#confirm-secret-input')")
+                page.js("(() => { const el = document.querySelector('#confirm-secret-input'); const s = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; s.call(el, '1234'); el.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                page.js("document.querySelector('[data-testid=\"confirm-dialog-submit\"]').click()")
+                wait("!!document.querySelector('#settings-new-pw') && !document.querySelector('[data-testid=\"auth-no-auth-hidden-hint\"]')")
                 page.js("window.__reload_check=true;location.reload()")
                 wait("!window.__reload_check && !!document.querySelector('[data-tab-panel=\"settings\"]') && getComputedStyle(document.querySelector('[data-tab-panel=\"settings\"]')).display !== 'none'")
                 check(page.js("document.querySelector('[data-testid=\"collapse-toggle-auth\"]')?.getAttribute('aria-expanded') === 'true'"), "Collapse state did not persist across reload")

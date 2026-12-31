@@ -82,6 +82,7 @@ const VI = {
   auth_no_auth_confirm_btn: "Tắt mật khẩu",
   auth_no_auth_enabled: "Đã tắt mật khẩu quản trị (chế độ cục bộ)",
   auth_no_auth_disabled: "Đã tắt chế độ không mật khẩu. Hãy đặt mật khẩu quản trị bên dưới.",
+  auth_no_auth_form_hidden_hint: "Đang tắt mật khẩu quản trị trên máy cục bộ. Gạt tắt công tắc ở trên nếu bạn muốn đặt lại mật khẩu.",
   auth_pw_mismatch: "Mật khẩu nhập lại không khớp",
   auth_pw_too_short: "Tối thiểu 4 ký tự",
   auth_pw_saved: "Đã cập nhật mật khẩu quản trị",
@@ -122,6 +123,8 @@ const VI = {
   label_max_acc_per_proxy: "Tối đa acc/proxy",
   label_proxy_sweep_interval: "Quét (phút)",
   proxy_sweep_interval_hint: "Chu kỳ tự động kiểm tra proxy đang bật và hồi sinh proxy VPN bị rớt mạng (1 đến 1440 phút)",
+  label_proxy_auto_switch: "Tự chuyển proxy",
+  proxy_auto_switch_hint: "Bật: tự chuyển tài khoản sang proxy sạch khác khi proxy lỗi hoặc bị xóa. Tắt: giữ cứng IP cũ, tạm tắt tài khoản khi proxy lỗi và tự bật lại đúng proxy cũ khi hồi phục.",
   btn_refresh: "Làm mới",
   btn_reset: "Đặt lại",
   btn_clear_all: "Xóa tất cả",
@@ -211,7 +214,9 @@ const VI = {
   status_stopped: "Chưa chạy",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Tự loại bỏ",
-  proxy_score_tip: "Điểm chất lượng {score}/100 (hạng {grade}): tính theo độ trễ, khớp quốc gia hai nguồn và độ ổn định",
+  proxy_status_ok: "Tốt",
+  proxy_status_temp_error: "Tạm lỗi",
+  proxy_status_region_blocked: "Bị chặn vùng",
   kind_video: "Video",
   kind_image: "Ảnh",
 
@@ -343,7 +348,7 @@ const VI = {
   opt_ai_pool: "Tự lấy từ Pool (ưu tiên dòng)",
   opt_ai_default: "Chỉ proxy trong dòng / mặc định",
   label_ai_concurrency: "Luồng song song",
-  ai_concurrency_hint: "Số trình duyệt đăng nhập chạy đồng thời (1 đến 10). Mỗi luồng tốn khoảng 250 đến 400 MB RAM.",
+  ai_concurrency_hint: "Số trình duyệt đăng nhập chạy đồng thời (1 đến 10). Mặc định lấy theo Cài đặt, có thể sửa tạm cho lần nhập này. Mỗi luồng tốn khoảng 250 đến 400 MB RAM.",
   label_ai_timeout: "Chờ tối đa (s)",
   opt_ai_share: "Dùng chung proxy (tối đa {n} acc)",
   btn_ai_start: "Bắt đầu nhập",
@@ -422,6 +427,45 @@ const VI = {
   toast_diagnostics_copied: "Đã sao chép báo cáo chẩn đoán (đã ẩn API Key và mật khẩu)",
   settings_diag_title: "Báo cáo chẩn đoán nhanh",
   settings_diag_desc: "Gom phiên bản, trạng thái worker và danh sách lỗi gần nhất (tự động ẩn API Key, cookie, mật khẩu proxy) để gửi hỗ trợ kỹ thuật.",
+  backup_title: "Sao lưu & Khôi phục",
+  backup_hint: "Xuất và khôi phục toàn bộ cấu hình vận hành (tài khoản Muse, proxy, WireGuard, tài khoản VPN, cài đặt runtime và tunnel). Bỏ qua thư mục media, lịch sử tác vụ, API Key và mật khẩu quản trị.",
+  backup_badge_accounts: "{n} tài khoản",
+  backup_badge_proxies: "{n} proxy",
+  backup_badge_vpn: "{n} VPN",
+  backup_export_title: "Sao lưu dữ liệu",
+  backup_export_desc: "Đóng gói tài khoản Muse, proxy, WireGuard, tài khoản VPN, cài đặt hệ thống và tunnel thành một tệp gọn nhẹ (không gồm media, lịch sử tác vụ, API Key và mật khẩu quản trị).",
+  backup_password_label: "Mật khẩu mã hóa (tùy chọn)",
+  backup_password_placeholder: "Để trống để xuất .zip thường (tối thiểu 4 ký tự để mã hóa)",
+  backup_password_hint: "Khi đặt mật khẩu, tệp xuất ra có đuôi .m2abak và được mã hóa bảo vệ cookie cùng khóa WireGuard.",
+  backup_export_btn: "Tải xuống bản sao lưu",
+  backup_exporting: "Đang đóng gói...",
+  backup_export_ok: "Đã tải xuống bản sao lưu",
+  backup_export_ok_path: "Đã lưu bản sao lưu tại {path}",
+  backup_restore_title: "Khôi phục từ tệp",
+  backup_restore_desc: "Chọn tệp .zip hoặc .m2abak để xem trước nội dung rồi khôi phục nóng. Hệ thống tự tạo bản dự phòng trước khi ghi đè.",
+  backup_choose_file: "Chọn tệp sao lưu (.zip, .m2abak)",
+  backup_inspecting: "Đang kiểm tra tệp...",
+  backup_encrypted_notice: "Tệp này được mã hóa. Nhập mật khẩu để giải mã và xem trước nội dung.",
+  backup_unlock_btn: "Giải mã",
+  backup_restore_password_placeholder: "Nhập mật khẩu giải mã bản sao lưu",
+  backup_preview_title: "Nội dung bản sao lưu",
+  backup_preview_meta: "Tạo lúc {time}, phiên bản {version}",
+  backup_preview_accounts: "{n} tài khoản Muse",
+  backup_preview_proxies: "{n} proxy ({wg} WireGuard)",
+  backup_preview_vpn: "{n} tài khoản VPN",
+  backup_preview_runtime: "Cài đặt hệ thống",
+  backup_preview_tunnel: "Cấu hình Tunnel",
+  backup_compat_ok: "Tương thích",
+  backup_compat_migrated: "Tự nâng cấp schema v{from} sang v{to}",
+  backup_compat_warning: "Cần lưu ý tương thích",
+  backup_integrity_ok: "Toàn vẹn SHA-256",
+  backup_restore_btn: "Khôi phục và nạp lại",
+  backup_restoring: "Đang khôi phục...",
+  backup_confirm_title: "Khôi phục dữ liệu từ bản sao lưu?",
+  backup_confirm_msg: "Hệ thống sẽ tự tạo bản dự phòng cho dữ liệu hiện tại rồi ghi đè tài khoản Muse, proxy, WireGuard, VPN, cài đặt runtime và tunnel, sau đó nạp lại ngay. API Key và mật khẩu quản trị hiện tại vẫn giữ nguyên.",
+  backup_restore_ok: "Khôi phục thành công (đã lưu dự phòng: {name})",
+  backup_safety_title: "Bản dự phòng tự động trước khi khôi phục",
+  backup_safety_download: "Tải về",
   dur_gen: "Tạo",
   dur_total: "Tổng",
   view_result: "Mở",
@@ -433,6 +477,7 @@ const VI = {
   confirm_delete_account: "Xóa tài khoản \"{name}\"? Thao tác này không thể hoàn tác.",
   confirm_delete_proxy: "Xóa proxy \"{name}\"?",
   confirm_delete_proxy_bound: "Proxy \"{name}\" đang gắn {n} tài khoản Muse. Khi xóa sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt tài khoản để tránh lộ IP thật. Tiếp tục xóa?",
+  confirm_delete_proxy_bound_no_switch: "Proxy \"{name}\" đang gắn {n} tài khoản Muse. Chế độ tự chuyển proxy đang tắt nên khi xóa sẽ tạm tắt các tài khoản này để không nhảy IP và không lộ IP thật. Tiếp tục xóa?",
   confirm_delete_media: "Xóa tệp \"{name}\"?",
   confirm_delete_media_many: "Xóa vĩnh viễn {n} tệp đã chọn?",
   confirm_rotate_key: "Tạo API Key mới? Key cũ sẽ ngừng hoạt động ngay lập tức.",
@@ -590,8 +635,14 @@ const VI = {
   label_image_timeout: "Giới hạn tạo ảnh (giây)",
   label_video_timeout: "Giới hạn tạo video (giây)",
   label_chat_timeout: "Giới hạn hội thoại (giây)",
-  label_media_retention: "Giữ tệp Media (ngày)",
-  media_retention_hint: "Nhập 0 để giữ vĩnh viễn; lớn hơn 0 sẽ tự xóa các tệp cũ quá số ngày này.",
+  label_media_storage: "Chế độ lưu tệp Media",
+  media_storage_off: "Không lưu (chỉ giữ tạm 15 phút)",
+  media_storage_days: "Tự xóa sau N ngày",
+  media_storage_forever: "Giữ vĩnh viễn",
+  media_storage_desc_off: "Máy chủ chỉ giữ tạm tệp 15 phút để client kịp tải về rồi tự xóa sạch khỏi ổ đĩa (ảnh b64_json xóa ngay sau khi trả về; tệp cũ quá 15 phút cũng tự dọn).",
+  media_storage_desc_days: "Lưu tệp Media cục bộ và tự động xóa các tệp cũ quá số ngày đã chọn (1 đến 365 ngày).",
+  media_storage_desc_forever: "Lưu toàn bộ tệp Media cục bộ trên ổ đĩa và giữ vĩnh viễn cho tới khi bạn tự xóa.",
+  unit_days: "ngày",
   label_max_tasks: "Lịch sử tác vụ tối đa",
   label_busy_retries: "Số lần thử lại khi 503",
   label_keepalive_interval: "Chu kỳ tự gia hạn (phút)",
@@ -599,22 +650,25 @@ const VI = {
   label_relogin_batch: "Số tài khoản mỗi lô đăng nhập",
   relogin_batch_hint: "Số tài khoản hết phiên xử lý mỗi đợt nối tiếp (1 đến 50). Xong đợt này máy tự nối ngay sang đợt kế tiếp.",
   label_relogin_concurrency: "Luồng đăng nhập song song",
-  relogin_concurrency_hint: "Số trình duyệt đăng nhập chạy cùng lúc (1 đến 10) cho cả tự đăng nhập lại thủ công và chạy nền.",
+  relogin_concurrency_hint: "Số trình duyệt đăng nhập chạy cùng lúc (1 đến 10), dùng chung làm mặc định cho tự đăng nhập lại và nhập tự động.",
   label_relogin_cooldown: "Chờ thử lại đăng nhập (giờ)",
   relogin_cooldown_hint: "Thời gian chờ tối thiểu trước khi tự đăng nhập lại cùng một tài khoản nếu lần trước thất bại (1 đến 168 giờ).",
   opt_video_hedge_label: "Chạy dự phòng 2 tài khoản video khi quá tải 503",
   opt_video_hedge_desc: "Khi muse.ai vừa báo quá tải 503, tự chạy song song trên 2 tài khoản rảnh và giữ kết quả xong trước.",
   opt_keepalive_disabled_label: "Gia hạn ngầm cả tài khoản đang tạm tắt",
   opt_keepalive_disabled_desc: "Giữ phiên sống cho tài khoản đang gạt tắt mà không đưa chúng vào luồng xử lý API.",
-  opt_save_media_label: "Lưu tệp Media cục bộ",
-  opt_save_media_desc: "Khi tắt, máy chủ chỉ giữ tạm tệp 15 phút để client kịp tải về rồi tự xóa sạch khỏi ổ đĩa (ảnh b64_json xóa ngay sau khi trả về; tệp cũ quá 15 phút cũng tự dọn).",
   summary_retention_off: "Media: Không lưu (tạm 15p)",
   summary_retention_forever: "Media: Vĩnh viễn",
   summary_retention_days: "Media: {n} ngày",
   summary_timeouts: "Ảnh {i}s, Video {v}s, Chat {c}s",
   queue_budget: "Giới hạn thực thi: video {v}s, ảnh {i}s",
-  toast_queue_saved: "Đã lưu cấu hình hàng đợi",
   toast_settings_saved: "Đã lưu cài đặt",
+  toast_runtime_reset: "Đã khôi phục cấu hình mặc định từ .env",
+  public_base_overrides_tunnel: "Public Base URL đang ghi đè địa chỉ Tunnel ({url}). Xóa trống ô này nếu muốn dùng link của Tunnel.",
+  btn_use_tunnel_url: "Dùng URL Tunnel",
+  runtime_overrides_note: "Đang ghi đè {n} mục so với .env / Docker ({keys})",
+  btn_reset_runtime_defaults: "Về mặc định (.env)",
+  confirm_reset_runtime_defaults: "Xóa toàn bộ cấu hình lưu trong giao diện và quay về giá trị mặc định từ .env / docker-compose.yml?",
   toast_key_rotated: "Đã tạo API Key mới",
 
   // Public Tunnel
@@ -717,6 +771,8 @@ const VI = {
   toast_auto_assign_partial: "Đã gán {assigned} tài khoản, còn {rem} tài khoản chưa có proxy (đang dùng mạng mặc định). Hãy thêm proxy hoặc tăng giới hạn mỗi proxy.",
   toast_proxy_limit_saved: "Đã lưu giới hạn tối đa {n} tài khoản mỗi proxy",
   toast_proxy_sweep_saved: "Đã lưu chu kỳ quét proxy mỗi {n} phút",
+  toast_proxy_auto_switch_on: "Đã bật chế độ tự chuyển tài khoản sang proxy sạch khi proxy lỗi",
+  toast_proxy_auto_switch_off: "Đã tắt tự chuyển proxy: tài khoản sẽ giữ nguyên IP cũ và tạm dừng nếu proxy lỗi",
   dlg_rename_title: "Đổi tên",
   dlg_update_cookie_title: "Cập nhật Cookie",
   label_new_name: "Tên mới",
@@ -769,12 +825,14 @@ const VI = {
   toast_vpn_synced_refreshed: "Đã tự làm mới phiên và đồng bộ tài khoản VPN",
   toast_vpn_updated: "Đã cập nhật thông tin tài khoản VPN",
   toast_vpn_generated: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP)",
-  toast_vpn_generated_scored: "Đã tạo {added} proxy ({ok} đạt kiểm tra IP, điểm TB {score}/100)",
   confirm_delete_vpn: "Xóa tài khoản VPN \"{name}\" và {n} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_delete_vpn_no_switch: "Xóa tài khoản VPN \"{name}\" và {n} proxy WireGuard liên kết? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   confirm_delete_vpn_bulk: "Xóa {accounts} tài khoản VPN đã chọn và toàn bộ {proxies} proxy WireGuard liên kết? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_delete_vpn_bulk_no_switch: "Xóa {accounts} tài khoản VPN đã chọn và toàn bộ {proxies} proxy WireGuard liên kết? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   toast_vpn_deleted_summary: "Đã xóa {accounts} tài khoản VPN và {proxies} proxy",
   toast_vpn_deleted_migrated: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy (chuyển {migrated} tài khoản Muse sang proxy sạch)",
   toast_vpn_deleted_disabled: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy. Cảnh báo: đã tạm tắt {disabled} tài khoản Muse do không còn proxy dự phòng (hãy thêm proxy mới rồi gán và bật lại trong tab Pool).",
+  toast_vpn_deleted_disabled_no_switch: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy. Đã tạm tắt {disabled} tài khoản Muse do chế độ tự chuyển proxy đang tắt (hãy gán proxy mới và bật lại trong tab Pool).",
   toast_vpn_deleted_mixed: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy: chuyển {migrated} tài khoản Muse sang proxy sạch. Cảnh báo: đã tạm tắt {disabled} tài khoản do không còn proxy dự phòng.",
   toast_vpn_deleted_unbound: "Đã xóa {accounts} tài khoản VPN, {proxies} proxy (gỡ proxy {unbound} tài khoản Muse)",
   toast_vpn_deleted_skipped: "Đã xóa {accounts} tài khoản VPN, bỏ qua {skip} tài khoản đang bận",
@@ -868,10 +926,12 @@ const VI = {
   btn_bulk_test: "Kiểm tra",
   btn_bulk_delete: "Xóa",
   confirm_bulk_delete_proxies: "Xóa vĩnh viễn {n} proxy đã chọn? Tài khoản Muse đang gắn sẽ tự chuyển sang proxy sạch còn trống; nếu hết proxy dự phòng sẽ tự tạm tắt để tránh lộ IP thật.",
+  confirm_bulk_delete_proxies_no_switch: "Xóa vĩnh viễn {n} proxy đã chọn? Chế độ tự chuyển proxy đang tắt nên các tài khoản Muse đang gắn sẽ bị tạm tắt để không nhảy IP và không lộ IP thật.",
   toast_bulk_proxies_deleted: "Đã xóa {deleted} proxy (gỡ {unbound} tài khoản)",
   toast_bulk_proxies_deleted_skip: "Đã xóa {deleted} proxy, bỏ qua {skip} proxy đang bận",
   toast_proxies_deleted_migrated: "Đã xóa {deleted} proxy (tự chuyển {migrated} tài khoản Muse sang proxy sạch)",
   toast_proxies_deleted_disabled: "Đã xóa {deleted} proxy. Cảnh báo: đã tạm tắt {disabled} tài khoản Muse do không còn proxy dự phòng (hãy thêm proxy mới rồi gán và bật lại trong tab Pool).",
+  toast_proxies_deleted_disabled_no_switch: "Đã xóa {deleted} proxy. Đã tạm tắt {disabled} tài khoản Muse do chế độ tự chuyển proxy đang tắt (hãy gán proxy mới và bật lại trong tab Pool).",
   toast_proxies_deleted_mixed: "Đã xóa {deleted} proxy: chuyển {migrated} tài khoản Muse sang proxy sạch. Cảnh báo: đã tạm tắt {disabled} tài khoản do không còn proxy dự phòng.",
   toast_bulk_proxies_updated: "Đã cập nhật {n} proxy",
   empty_proxies_filtered: "Không có proxy nào khớp bộ lọc hiện tại.",
@@ -945,6 +1005,7 @@ const EN: Record<TextKey, string> = {
   auth_no_auth_confirm_btn: "Disable password",
   auth_no_auth_enabled: "Admin password disabled (local passwordless mode)",
   auth_no_auth_disabled: "Passwordless mode turned off. Set an admin password below.",
+  auth_no_auth_form_hidden_hint: "Admin password is disabled for local access. Turn off the switch above if you want to set a password again.",
   auth_pw_mismatch: "Passwords do not match",
   auth_pw_too_short: "Minimum 4 characters",
   auth_pw_saved: "Admin password updated",
@@ -985,6 +1046,8 @@ const EN: Record<TextKey, string> = {
   label_max_acc_per_proxy: "Max acc/proxy",
   label_proxy_sweep_interval: "Auto-scan (min)",
   proxy_sweep_interval_hint: "Interval to check enabled proxies and auto-recover offline VPN proxies (1 to 1440 minutes)",
+  label_proxy_auto_switch: "Auto-switch proxy",
+  proxy_auto_switch_hint: "On: move accounts to another healthy proxy when their proxy fails or is deleted. Off: keep accounts locked to their current IP, pause on failure, and resume on the same proxy when it recovers.",
   btn_refresh: "Refresh",
   btn_reset: "Reset",
   btn_clear_all: "Clear All",
@@ -1074,7 +1137,9 @@ const EN: Record<TextKey, string> = {
   status_stopped: "Stopped",
   badge_muse_ok: "Muse OK",
   badge_auto_disabled: "Auto-disabled",
-  proxy_score_tip: "Quality score {score}/100 (grade {grade}): based on latency, dual-source geo match, and stability",
+  proxy_status_ok: "Good",
+  proxy_status_temp_error: "Temporary error",
+  proxy_status_region_blocked: "Region blocked",
   kind_video: "Video",
   kind_image: "Image",
 
@@ -1202,7 +1267,7 @@ const EN: Record<TextKey, string> = {
   opt_ai_pool: "Auto from pool (inline first)",
   opt_ai_default: "Inline proxy or default",
   label_ai_concurrency: "Parallel workers",
-  ai_concurrency_hint: "Number of login browsers running concurrently (1 to 10). Each worker uses about 250 to 400 MB RAM.",
+  ai_concurrency_hint: "Number of login browsers running concurrently (1 to 10). Defaults to Settings and can be overridden for this run. Each worker uses about 250 to 400 MB RAM.",
   label_ai_timeout: "Timeout (s)",
   opt_ai_share: "Allow shared proxy (max {n} acc)",
   btn_ai_start: "Start import",
@@ -1278,6 +1343,45 @@ const EN: Record<TextKey, string> = {
   toast_diagnostics_copied: "Diagnostic report copied (API keys and secrets redacted)",
   settings_diag_title: "Quick diagnostic report",
   settings_diag_desc: "Bundles app version, worker status, and recent errors (automatically strips API keys, cookies, and proxy passwords) for support.",
+  backup_title: "Backup & Restore",
+  backup_hint: "Export and restore operational state (Muse accounts, proxies, WireGuard, VPN accounts, runtime settings, and tunnel). Excludes media files, task history, API key, and admin password.",
+  backup_badge_accounts: "{n} accounts",
+  backup_badge_proxies: "{n} proxies",
+  backup_badge_vpn: "{n} VPN",
+  backup_export_title: "Export backup",
+  backup_export_desc: "Packages Muse accounts, proxies, WireGuard configs, VPN accounts, runtime settings, and tunnel config into one lightweight file (excludes media, task history, API key, and admin password).",
+  backup_password_label: "Encryption password (optional)",
+  backup_password_placeholder: "Leave blank for plain .zip (min 4 chars to encrypt)",
+  backup_password_hint: "With a password set, exports an encrypted .m2abak archive protecting cookies and WireGuard keys.",
+  backup_export_btn: "Download backup",
+  backup_exporting: "Exporting...",
+  backup_export_ok: "Backup downloaded",
+  backup_export_ok_path: "Backup saved to {path}",
+  backup_restore_title: "Restore from file",
+  backup_restore_desc: "Select a .zip or .m2abak archive to inspect contents and hot-reload. A safety snapshot is automatically saved before overwriting.",
+  backup_choose_file: "Choose backup file (.zip, .m2abak)",
+  backup_inspecting: "Inspecting file...",
+  backup_encrypted_notice: "This backup is encrypted. Enter the password to unlock and inspect contents.",
+  backup_unlock_btn: "Unlock",
+  backup_restore_password_placeholder: "Enter backup password",
+  backup_preview_title: "Backup contents",
+  backup_preview_meta: "Created {time}, version {version}",
+  backup_preview_accounts: "{n} Muse accounts",
+  backup_preview_proxies: "{n} proxies ({wg} WireGuard)",
+  backup_preview_vpn: "{n} VPN accounts",
+  backup_preview_runtime: "Runtime settings",
+  backup_preview_tunnel: "Tunnel config",
+  backup_compat_ok: "Compatible",
+  backup_compat_migrated: "Auto-migrated schema v{from} to v{to}",
+  backup_compat_warning: "Compatibility notice",
+  backup_integrity_ok: "SHA-256 verified",
+  backup_restore_btn: "Restore and hot-reload",
+  backup_restoring: "Restoring...",
+  backup_confirm_title: "Restore from backup?",
+  backup_confirm_msg: "This automatically saves a safety snapshot of your current data, overwrites Muse accounts, proxies, WireGuard, VPN accounts, runtime settings, and tunnel config, then hot-reloads immediately. Your current API key and admin password remain unchanged.",
+  backup_restore_ok: "Restore complete (safety backup saved: {name})",
+  backup_safety_title: "Automatic pre-restore safety backups",
+  backup_safety_download: "Download",
   dur_gen: "Generate",
   dur_total: "Total",
   view_result: "Open",
@@ -1289,6 +1393,7 @@ const EN: Record<TextKey, string> = {
   confirm_delete_account: "Delete account \"{name}\"? This cannot be undone.",
   confirm_delete_proxy: "Delete proxy \"{name}\"?",
   confirm_delete_proxy_bound: "Proxy \"{name}\" is bound to {n} Muse accounts. Deleting will auto-switch them to healthy fallback proxies, or temporarily disable them if none are available to avoid leaking the host IP. Continue?",
+  confirm_delete_proxy_bound_no_switch: "Proxy \"{name}\" is bound to {n} Muse accounts. Auto-switch proxy is off, so deleting will temporarily disable these accounts to avoid changing IPs or leaking the host IP. Continue?",
   confirm_delete_media: "Delete file \"{name}\"?",
   confirm_delete_media_many: "Permanently delete {n} selected files?",
   confirm_rotate_key: "Generate a new API Key? The previous key stops working immediately.",
@@ -1443,8 +1548,14 @@ const EN: Record<TextKey, string> = {
   label_image_timeout: "Image timeout (seconds)",
   label_video_timeout: "Video timeout (seconds)",
   label_chat_timeout: "Chat timeout (seconds)",
-  label_media_retention: "Media retention (days)",
-  media_retention_hint: "Set 0 to keep forever; values above 0 auto-clean media older than N days.",
+  label_media_storage: "Media storage mode",
+  media_storage_off: "Do not save (15m relay)",
+  media_storage_days: "Auto-delete after N days",
+  media_storage_forever: "Keep forever",
+  media_storage_desc_off: "Server acts as a temporary relay only, keeping files for 15 minutes for clients to download before auto-deleting from disk (sync b64_json images are deleted immediately; existing files older than 15 minutes are also pruned).",
+  media_storage_desc_days: "Saves media files locally and automatically removes files older than the configured number of days (1 to 365 days).",
+  media_storage_desc_forever: "Saves all media files locally on disk and keeps them forever until you delete them manually.",
+  unit_days: "days",
   label_max_tasks: "Max task history",
   label_busy_retries: "503 busy retries",
   label_keepalive_interval: "Auto-renew interval (min)",
@@ -1452,22 +1563,25 @@ const EN: Record<TextKey, string> = {
   label_relogin_batch: "Auto re-login batch size",
   relogin_batch_hint: "Expired accounts processed per sequential batch (1 to 50). The next batch starts right after the current one finishes.",
   label_relogin_concurrency: "Auto re-login parallel workers",
-  relogin_concurrency_hint: "Concurrent browsers used for auto re-login (1 to 10). Applies to both manual re-login in Pool and background keep-alive batches.",
+  relogin_concurrency_hint: "Concurrent browsers used for login (1 to 10). Shared as the default for auto re-login and manual auto-import.",
   label_relogin_cooldown: "Re-login retry cooldown (hours)",
   relogin_cooldown_hint: "Minimum wait before retrying auto re-login on the same account after an attempt (1 to 168 hours).",
   opt_video_hedge_label: "Dual-account Video Hedge on 503 Overload",
   opt_video_hedge_desc: "After a recent 503 overload, runs video tasks across two idle accounts in parallel and keeps the first to finish.",
   opt_keepalive_disabled_label: "Keep Alive Disabled Accounts",
   opt_keepalive_disabled_desc: "Refreshes sessions in the background for manually disabled accounts without routing live traffic to them.",
-  opt_save_media_label: "Save Media Locally",
-  opt_save_media_desc: "When off, the server acts as a temporary relay only, keeping files for 15 minutes for clients to download before auto-deleting from disk (sync b64_json images are deleted immediately; existing files older than 15 minutes are also pruned).",
   summary_retention_off: "Media: Off (15m relay)",
   summary_retention_forever: "Media: Forever",
   summary_retention_days: "Media: {n}d",
   summary_timeouts: "Img {i}s, Vid {v}s, Chat {c}s",
   queue_budget: "Execution budget: video {v}s, image {i}s",
-  toast_queue_saved: "Queue settings saved",
   toast_settings_saved: "Settings saved",
+  toast_runtime_reset: "Restored default runtime settings from .env",
+  public_base_overrides_tunnel: "Public Base URL is overriding the active Tunnel URL ({url}). Clear it if you want links to use the Tunnel URL.",
+  btn_use_tunnel_url: "Use Tunnel URL",
+  runtime_overrides_note: "Overriding {n} setting(s) from .env / Docker ({keys})",
+  btn_reset_runtime_defaults: "Reset to .env defaults",
+  confirm_reset_runtime_defaults: "Clear all saved UI runtime overrides and restore defaults from .env / docker-compose.yml?",
   toast_key_rotated: "New API Key active",
 
   tunnel_title: "Public Tunnel (Cloudflare)",
@@ -1567,6 +1681,8 @@ const EN: Record<TextKey, string> = {
   toast_auto_assign_partial: "Assigned {assigned}, {rem} still have no proxy (using default network). Add more proxies or raise the limit per proxy.",
   toast_proxy_limit_saved: "Saved limit: max {n} accounts per proxy",
   toast_proxy_sweep_saved: "Saved proxy auto-scan interval: every {n} min",
+  toast_proxy_auto_switch_on: "Enabled auto-switching accounts to healthy proxies on proxy failure",
+  toast_proxy_auto_switch_off: "Disabled auto-switching: accounts stay on their assigned IP and pause if their proxy fails",
   dlg_rename_title: "Rename",
   dlg_update_cookie_title: "Update Cookie",
   label_new_name: "New name",
@@ -1619,12 +1735,14 @@ const EN: Record<TextKey, string> = {
   toast_vpn_synced_refreshed: "Auto-refreshed session and synced VPN account",
   toast_vpn_updated: "VPN account updated",
   toast_vpn_generated: "Created {added} proxies ({ok} passed IP check)",
-  toast_vpn_generated_scored: "Created {added} proxies ({ok} passed IP check, avg score {score}/100)",
   confirm_delete_vpn: "Delete VPN account \"{name}\" and its {n} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_delete_vpn_no_switch: "Delete VPN account \"{name}\" and its {n} linked WireGuard proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   confirm_delete_vpn_bulk: "Delete {accounts} selected VPN accounts and all {proxies} linked WireGuard proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_delete_vpn_bulk_no_switch: "Delete {accounts} selected VPN accounts and all {proxies} linked WireGuard proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   toast_vpn_deleted_summary: "Deleted {accounts} VPN account(s) and {proxies} proxy(ies)",
   toast_vpn_deleted_migrated: "Deleted {accounts} VPN account(s), {proxies} proxy(ies) (migrated {migrated} Muse account(s) to clean proxies)",
   toast_vpn_deleted_disabled: "Deleted {accounts} VPN account(s), {proxies} proxy(ies). Warning: temporarily disabled {disabled} Muse account(s) due to no healthy fallback proxy (add proxies, then re-assign and enable in Pool).",
+  toast_vpn_deleted_disabled_no_switch: "Deleted {accounts} VPN account(s), {proxies} proxy(ies). Temporarily disabled {disabled} Muse account(s) because auto-switch proxy is off (assign a proxy and re-enable in Pool).",
   toast_vpn_deleted_mixed: "Deleted {accounts} VPN account(s), {proxies} proxy(ies): migrated {migrated} Muse account(s). Warning: temporarily disabled {disabled} account(s) due to no healthy fallback proxy.",
   toast_vpn_deleted_unbound: "Deleted {accounts} VPN account(s), {proxies} proxy(ies) (unbound {unbound} Muse account(s))",
   toast_vpn_deleted_skipped: "Deleted {accounts} VPN account(s), skipped {skip} busy account(s)",
@@ -1718,10 +1836,12 @@ const EN: Record<TextKey, string> = {
   btn_bulk_test: "Test",
   btn_bulk_delete: "Delete",
   confirm_bulk_delete_proxies: "Permanently delete {n} selected proxies? Bound Muse accounts will auto-switch to healthy fallback proxies, or be temporarily disabled if none are available to avoid leaking the host IP.",
+  confirm_bulk_delete_proxies_no_switch: "Permanently delete {n} selected proxies? Auto-switch proxy is off, so bound Muse accounts will be temporarily disabled to avoid changing IPs or leaking the host IP.",
   toast_bulk_proxies_deleted: "Deleted {deleted} proxies (unbound {unbound} accounts)",
   toast_bulk_proxies_deleted_skip: "Deleted {deleted} proxies, skipped {skip} busy",
   toast_proxies_deleted_migrated: "Deleted {deleted} proxy(ies) (migrated {migrated} Muse account(s) to clean proxies)",
   toast_proxies_deleted_disabled: "Deleted {deleted} proxy(ies). Warning: temporarily disabled {disabled} Muse account(s) due to no healthy fallback proxy (add proxies, then re-assign and enable in Pool).",
+  toast_proxies_deleted_disabled_no_switch: "Deleted {deleted} proxy(ies). Temporarily disabled {disabled} Muse account(s) because auto-switch proxy is off (assign a proxy and re-enable in Pool).",
   toast_proxies_deleted_mixed: "Deleted {deleted} proxy(ies): migrated {migrated} Muse account(s). Warning: temporarily disabled {disabled} account(s) due to no healthy fallback proxy.",
   toast_bulk_proxies_updated: "Updated {n} proxies",
   empty_proxies_filtered: "No proxies match the current filters.",
@@ -1826,7 +1946,7 @@ function summarizeModelText(raw: string, lang: Lang): string {
     return lang === "vi" ? "IP/khu vực không được hỗ trợ" : "Region or IP not supported by Muse"
   }
   if (
-    /违规|政策|安全策略|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|不允许|not\s*allowed|vi\s*phạm|chính\s*sách(?:\s*nội\s*dung)?|không\s*được\s*phép|ポリシー違反|정책\s*위반/i.test(
+    /违规|政策|安全(?:策略|检查|审查|检测)|content\s*policy|safety\s*(?:policy|filter|guidelines?|check|review|system)|blocked\s+by\s+(?:the\s+|a\s+)?(?:[\w']+\s+){0,4}safety|policy\s*violation|不允许|not\s*allowed|vi\s*phạm|chính\s*sách(?:\s*nội\s*dung)?|không\s*được\s*phép|ポリシー違反|정책\s*위반/i.test(
       txt
     )
   ) {
@@ -2148,6 +2268,20 @@ const SERVER_EN_EXACT_VI: Record<string, string> = {
   "Selected pool proxy failed IP quality check or is disabled": "Proxy đã chọn không đạt kiểm tra chất lượng IP hoặc đang bị tắt",
   "Selected pool proxy is disabled": "Proxy đã chọn đang bị tắt",
   "Selected pool proxy is unreachable": "Proxy đã chọn không thể kết nối",
+  "Backup password must be at least 4 characters": "Mật khẩu mã hóa tối thiểu 4 ký tự",
+  "Backup password is required": "Cần nhập mật khẩu để giải mã bản sao lưu",
+  "Incorrect backup password or corrupted file": "Sai mật khẩu hoặc tệp sao lưu bị hỏng",
+  "Uploaded backup file is empty": "Tệp sao lưu trống",
+  "Backup file exceeds 50 MB size limit": "Tệp sao lưu vượt quá giới hạn 50 MB",
+  "File is not a valid Muse2API backup archive": "Tệp không phải bản sao lưu Muse2API hợp lệ",
+  "Backup archive is missing manifest.json": "Tệp sao lưu thiếu thông tin manifest.json",
+  "Unsupported backup format": "Định dạng sao lưu không được hỗ trợ",
+  "Cannot restore while generation tasks or account operations are active": "Không thể khôi phục khi đang có tác vụ tạo hoặc thao tác tài khoản đang chạy",
+  "Another backup or restore operation is already in progress": "Đang có tiến trình sao lưu hoặc khôi phục khác chạy",
+  "Safety backup not found": "Không tìm thấy bản dự phòng",
+  "Tunnel configuration restored while tunnel is active; restart the tunnel to apply changes": "Đã khôi phục cấu hình Tunnel khi Tunnel đang bật; hãy khởi động lại Tunnel để áp dụng",
+  "wiremux binary not found; WireGuard tunnels were restored but not started": "Không tìm thấy wiremux; cấu hình WireGuard đã được khôi phục nhưng chưa khởi động",
+  "Invalid backup schema_version in manifest.json": "Thông tin schema_version trong manifest.json không hợp lệ",
   "VPN proxy authentication failed (HTTP 407)": "Proxy đăng nhập VPN sai tài khoản hoặc mật khẩu (HTTP 407)",
   "VPN proxy authentication failed (SOCKS5 credentials too long)": "Thông tin đăng nhập proxy SOCKS5 quá dài (tối đa 255 ký tự)",
   "VPN proxy authentication failed (SOCKS5 method rejected)": "Proxy SOCKS5 từ chối phương thức xác thực",
@@ -2241,6 +2375,7 @@ const SERVER_EN_EXACT_VI: Record<string, string> = {
   "Upload control not found on page": "Không tìm thấy nút tải tệp trên trang Muse",
   "Failed to attach reference media": "Không đính kèm được ảnh/tệp tham chiếu",
   "Media generated but failed to download": "Đã tạo xong nhưng không tải được file về",
+  "Media generated, download timed out": "Đã tạo xong nhưng tải file bị quá thời gian",
   "Muse returned only the uploaded reference media, no new output": "Muse chỉ trả lại ảnh mẫu đã tải lên, chưa có kết quả mới",
   "Muse session authentication failed": "Xác thực phiên Muse thất bại",
   "Muse session valid (default network)": "Phiên Muse hợp lệ (mạng mặc định)",
@@ -2374,6 +2509,15 @@ const SERVER_EN_PATTERNS_VI: Array<[RegExp, string]> = [
   [/^Duplicate WireGuard PrivateKey\s*\(already used by (.+)\)$/, "Trùng PrivateKey WireGuard (đã dùng ở $1)"],
   [/^WireGuard local ports exhausted\s*\(([^)]+)\)$/, "Hết cổng nội bộ WireGuard ($1)"],
   [/^(\d+)\s+accounts are still bound to this proxy.*$/, "Đang có $1 tài khoản gắn proxy này, hãy gỡ liên kết hoặc xác nhận xóa"],
+  [/^Backup schema v(\d+)(?:\s*\(app ([^)]+)\))?\s+requires a newer Muse2API version \(this version supports up to v(\d+)\)\. Please upgrade before restoring\.$/, "Bản sao lưu dùng cấu trúc v$1 (phiên bản $2), cần bản Muse2API mới hơn (hiện tại chỉ hỗ trợ đến v$3). Hãy nâng cấp trước khi khôi phục."],
+  [/^Backup schema v(\d+) is no longer supported \(minimum v(\d+)\)$/, "Bản sao lưu cấu trúc v$1 đã quá cũ, không còn được hỗ trợ (tối thiểu v$2)"],
+  [/^Backup integrity check failed for (.+)$/, "Kiểm tra toàn vẹn SHA-256 thất bại tại tệp $1 (tệp có thể bị chỉnh sửa hoặc hỏng)"],
+  [/^Backup integrity check failed: missing (.+)$/, "Thiếu tệp $1 so với danh sách kiểm tra toàn vẹn trong bản sao lưu"],
+  [/^Backup integrity check failed: unverified file (.+)$/, "Phát hiện tệp lạ chưa xác thực ($1) trong bản sao lưu"],
+  [/^Missing WireGuard config file for proxy '(.+)'$/, "Thiếu tệp cấu hình WireGuard cho proxy '$1' trong bản sao lưu"],
+  [/^Backup was created by a newer app version \(([^)]+) vs current ([^)]+)\); newer fields not supported by this version will be skipped$/, "Bản sao lưu được tạo từ phiên bản mới hơn ($1 so với hiện tại $2); các trường mới chưa hỗ trợ sẽ được bỏ qua"],
+  [/^Skipped (\d+) unsupported setting field\(s\): (.+)$/, "Đã bỏ qua $1 trường cài đặt chưa hỗ trợ: $2"],
+  [/^Ignored (\d+) unrecognized archive file\(s\): (.+)$/, "Đã bỏ qua $1 tệp không nhận diện được trong bản sao lưu: $2"],
   [/^Account\s+(.+?)\s+is busy,\s*cannot unbind proxy$/, "Tài khoản $1 đang chạy tác vụ, chưa thể gỡ proxy"],
   [/^Login timed out after\s+(\d+)s$/, "Quá thời gian chờ đăng nhập ($1s)"],
   [/^Line\s+(\d+):\s*(.+)$/, "Dòng $1: $2"],
@@ -2409,8 +2553,11 @@ const SERVER_EN_PATTERNS_VI: Array<[RegExp, string]> = [
   [/^Auto-restored on recovered proxy (.+)$/, "Đã tự bật lại trên proxy vừa hồi $1"],
   [/^Auto-restored on proxy (.+)$/, "Đã tự bật lại trên proxy $1"],
   [/^Disabled: proxy (.+) failed IP check, no healthy fallback$/, "Đã tắt: proxy $1 lỗi IP, không còn proxy sạch thay thế"],
+  [/^Disabled: proxy (.+) unavailable, auto-switch off$/, "Đã tạm tắt: proxy $1 không khả dụng (tự chuyển proxy đang tắt)"],
   [/^Disabled: VPN account (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: tài khoản VPN $1 đã xóa, không còn proxy sạch thay thế"],
+  [/^Disabled: VPN account (.+) removed, auto-switch off$/, "Đã tạm tắt: tài khoản VPN $1 đã xóa (tự chuyển proxy đang tắt)"],
   [/^Disabled: proxy (.+) removed, no healthy fallback proxy$/, "Đã tạm tắt: proxy $1 đã xóa, không còn proxy sạch thay thế"],
+  [/^Disabled: proxy (.+) removed, auto-switch off$/, "Đã tạm tắt: proxy $1 đã xóa (tự chuyển proxy đang tắt)"],
   [/^Account blocked by Muse \(([^)]+)\)$/, "Tài khoản bị Muse chặn ($1)"],
 ]
 
@@ -2526,9 +2673,52 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       : "Muse media service overloaded (503), retry later"
   }
 
-  const textOnly = trimmed.match(/^(?:模型未生成媒体，仅返回文本|Muse returned text only)[:：]\s*(.+)$/i)
-  if (textOnly) {
-    const inner = summarizeModelText(textOnly[1], lang)
+  const policyWithDetail = trimmed.match(/^Prompt rejected by Muse content policy[:：]\s*(.+)$/i)
+  if (policyWithDetail) {
+    const rawDetail = stripWidgetMarkup(policyWithDetail[1]).slice(0, 420)
+    if (!rawDetail) {
+      return lang === "vi" ? "Nội dung bị Muse từ chối theo chính sách" : "Prompt rejected by Muse content policy"
+    }
+    return lang === "vi"
+      ? `Nội dung bị Muse từ chối theo chính sách: ${rawDetail}`
+      : `Prompt rejected by Muse content policy: ${rawDetail}`
+  }
+
+  const ackWithDetail = trimmed.match(/^Muse acknowledged without returning media[:：]\s*(.+)$/i)
+  if (ackWithDetail) {
+    const rawDetail = stripWidgetMarkup(ackWithDetail[1]).slice(0, 420)
+    if (!rawDetail) {
+      return lang === "vi"
+        ? "Muse chỉ phản hồi xác nhận, chưa trả file"
+        : "Muse acknowledged without returning media"
+    }
+    return lang === "vi"
+      ? `Muse chỉ phản hồi xác nhận, chưa trả file: ${rawDetail}`
+      : `Muse acknowledged without returning media: ${rawDetail}`
+  }
+
+  const textOnlyEn = trimmed.match(/^Muse returned text only[:：]\s*(.+)$/i)
+  if (textOnlyEn) {
+    const rawDetail = stripWidgetMarkup(textOnlyEn[1]).slice(0, 420)
+    const inner = summarizeModelText(rawDetail, lang)
+    const isPoolInternal =
+      lang === "vi"
+        ? inner.startsWith("Hết hạn mức") || inner.startsWith("IP/khu vực") || inner.startsWith("Máy chủ Muse")
+        : inner.includes("limit reached") ||
+          inner.includes("quota reached") ||
+          inner.includes("not supported") ||
+          inner.includes("overloaded")
+    if (isPoolInternal) {
+      return inner
+    }
+    return lang === "vi"
+      ? `Muse chỉ trả về chữ, không có file: ${rawDetail}`
+      : `Muse returned text only: ${rawDetail}`
+  }
+
+  const textOnlyZh = trimmed.match(/^模型未生成媒体，仅返回文本[:：]\s*(.+)$/i)
+  if (textOnlyZh) {
+    const inner = summarizeModelText(textOnlyZh[1], lang)
     if (lang === "vi") {
       if (
         inner.startsWith("Hết hạn mức") ||
@@ -2563,7 +2753,14 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       if (m) {
         const inner = translateStructuredMessage(m[1].trim(), lang, depth + 1)
         const label = labels[lang]
-        if (unwrapClean && inner && !HAN_RE.test(inner)) {
+        const hasVerbatimPrefix =
+          inner.startsWith("Nội dung bị Muse từ chối theo chính sách:") ||
+          inner.startsWith("Prompt rejected by Muse content policy:") ||
+          inner.startsWith("Muse chỉ trả về chữ, không có file:") ||
+          inner.startsWith("Muse returned text only:") ||
+          inner.startsWith("Muse chỉ phản hồi xác nhận, chưa trả file:") ||
+          inner.startsWith("Muse acknowledged without returning media:")
+        if (unwrapClean && inner && (!HAN_RE.test(inner) || hasVerbatimPrefix)) {
           return inner
         }
         return `${label}: ${inner}`
@@ -2583,6 +2780,16 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
     return lang === "vi"
       ? `Lỗi đường truyền proxy (${pxErr[1].trim()})`
       : `Proxy transport error (${pxErr[1].trim()})`
+  }
+  if (/^(?:download timed out|download failed:\s*(?:timeout\b|.*download stream stalled|.*timed out)|noise download\s+\S+\s+timed out)/i.test(trimmed)) {
+    return lang === "vi"
+      ? "Đã tạo xong nhưng tải file bị quá thời gian"
+      : "Media generated, download timed out"
+  }
+  if (/^download failed:\s*.+/i.test(trimmed)) {
+    return lang === "vi"
+      ? "Đã tạo xong nhưng không tải được file về"
+      : "Media generated but failed to download"
   }
 
   if (!HAN_RE.test(trimmed)) {
