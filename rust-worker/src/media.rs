@@ -99,8 +99,15 @@ fn pending_neg_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|生成(?:了)?(?:提示词|文案|脚本|大纲|清单|列表)|[？?]\s*$|this message couldn['’]t be displayed|message formatting couldn['’]t load|\bscheduled\s+task\b|\bview\s+scheduled\s+task\b|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)"
+            r"(?i)(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|this message couldn['’]t be displayed|message formatting couldn['’]t load|\bscheduled\s+task\b|\bview\s+scheduled\s+task\b|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)"
         ).unwrap()
+    })
+}
+
+fn pending_non_media_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)生成(?:了)?(?:提示词|文案|脚本|大纲|分镜|清单|列表)|[？?]\s*$").unwrap()
     })
 }
 
@@ -108,7 +115,7 @@ fn pending_pos_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)|(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b|(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi|(?:đã\s*gửi\s*tạo|khi\s*có\s*file\s*(?:mình|tôi)?\s*sẽ\s*gửi|xong\s*(?:mình|tôi)?\s*(?:sẽ\s*)?gửi)|(?:動画|ビデオ|画像)[^。\n]{0,20}(?:生成|作成|レンダリング)(?:して|中|開始|完了)|(?:영상|비디오|이미지)[^.\n]{0,20}(?:생성|제작|렌더링)\s*(?:중|시작|완료)|(?:estoy\s*)?(?:generando|creando|renderizando)\s*(?:el\s*|tu\s*|un\s*)?(?:video|vídeo|clip|imagen)|(?:gerando|criando|renderizando)\s*(?:o\s*|seu\s*|um\s*)?(?:vídeo|video|imagem)|(?:en\s*train\s*de\s*)?(?:générer|créer)\s*(?:la\s*|une\s*|votre\s*)?(?:vidéo|image)|(?:erstelle|generiere)\s*(?:das\s*|ein\s*|dein\s*)?(?:video|bild)|(?:создаю|генерирую|рендерю)\s*(?:видео|ролик|изображение)|กำลัง(?:สร้าง|เรนเดอร์|ทำ)(?:วิดีโอ|คลิป|ภาพ|รูป)|(?:sedang\s*)?(?:membuat|menghasilkan|merender)\s*(?:video|klip|gambar)"
+            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)|(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:(?:your|the|a|an)\s+)?(?:\S+\s+){0,3}(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b|(?:đang|bắt\s*đầu|đã\s*bắt\s*đầu)\s*(?:tạo|dựng|xuất|render)\s*(?:video|clip|ảnh|hình)|(?:video|clip|ảnh)\s*(?:đang\s*được\s*(?:tạo|dựng|xử\s*lý)|đã\s*(?:tạo|dựng)\s*xong)|(?:tạo|dựng|render)\s*xong\s*(?:mình|tôi)?\s*sẽ\s*gửi|(?:đã\s*gửi\s*tạo|khi\s*có\s*file\s*(?:mình|tôi)?\s*sẽ\s*gửi|xong\s*(?:mình|tôi)?\s*(?:sẽ\s*)?gửi)|(?:動画|ビデオ|画像)[^。\n]{0,20}(?:生成|作成|レンダリング)(?:して|中|開始|完了)|(?:영상|비디오|이미지)[^.\n]{0,20}(?:생성|제작|렌더링)\s*(?:중|시작|완료)|(?:estoy\s*)?(?:generando|creando|renderizando)\s*(?:el\s*|tu\s*|un\s*)?(?:video|vídeo|clip|imagen)|(?:gerando|criando|renderizando)\s*(?:o\s*|seu\s*|um\s*)?(?:vídeo|video|imagem)|(?:en\s*train\s*de\s*)?(?:générer|créer)\s*(?:la\s*|une\s*|votre\s*)?(?:vidéo|image)|(?:erstelle|generiere)\s*(?:das\s*|ein\s*|dein\s*)?(?:video|bild)|(?:создаю|генерирую|рендерю)\s*(?:видео|ролик|изображение)|กำลัง(?:สร้าง|เรนเดอร์|ทำ)(?:วิดีโอ|คลิป|ภาพ|รูป)|(?:sedang\s*)?(?:membuat|menghasilkan|merender)\s*(?:video|klip|gambar)"
         ).unwrap()
     })
 }
@@ -190,12 +197,17 @@ pub fn is_policy_rejected(text: &str) -> bool {
     !clean.is_empty() && policy_word_re().is_match(&clean)
 }
 
+pub fn is_negative_media_reply(text: &str) -> bool {
+    pending_neg_re().is_match(text)
+}
+
 pub fn is_media_status_pending(text: &str) -> bool {
     if is_quota_exhausted(text)
         || is_region_blocked(text)
         || is_policy_rejected(text)
         || is_service_busy(text)
         || pending_neg_re().is_match(text)
+        || pending_non_media_re().is_match(text)
     {
         return false;
     }
@@ -218,7 +230,7 @@ pub fn is_service_busy(text: &str) -> bool {
 
 pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
     if let Some(tag @ ("REGION" | "POLICY")) = parse_err_tag(text) {
-        let clean = clean_text(text, 240);
+        let clean = clean_text(text, 420);
         // Preserve structured tag so downstream summarize_model_error keeps the exact cause.
         return Some(if clean.is_empty() {
             format!("[MUSE_ERR:{tag}]")
@@ -228,7 +240,7 @@ pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
     }
     let re = if expect == "video" { refusal_video_re() } else { refusal_image_re() };
     for line in text.lines().rev() {
-        let clean = clean_text(line, 240);
+        let clean = clean_text(line, 420);
         if clean.is_empty() {
             continue;
         }
@@ -237,10 +249,6 @@ pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn has_cjk(s: &str) -> bool {
-    s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
 }
 
 fn quota_7d_re() -> &'static Regex {
@@ -287,7 +295,7 @@ fn policy_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)违规|政策|安全策略|不允许|違規|不允許|(?:(?:视频|图片|图像|媒体)(?:生成)?服务|生成服务|安全策略?|内容审核|风控|安全)(?:拦截|屏蔽|过滤)|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности"
+            r"(?i)违规|政策|安全(?:策略|检查|审查|检测)|不允许|違規|不允許|(?:(?:视频|图片|图像|媒体)(?:生成)?服务|生成服务|安全策略?|内容审核|风控|安全)(?:拦截|屏蔽|过滤)|content\s*policy|safety\s*(?:policy|filter|guidelines?|check|review|system)|blocked\s+by\s+(?:the\s+|a\s+)?(?:[\w']+\s+){0,4}safety|policy\s*violation|\bnot\s*allowed\b|vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности"
         )
         .unwrap()
     })
@@ -319,6 +327,21 @@ pub fn is_streaming_quota_ready(text: &str) -> bool {
         || clean.contains(". ")
 }
 
+fn with_verbatim_detail(prefix: &str, clean: &str) -> String {
+    let short: String = clean.chars().take(420).collect();
+    if short.is_empty() || short.eq_ignore_ascii_case(prefix) {
+        return prefix.to_string();
+    }
+    if short.len() > prefix.len()
+        && short.is_char_boundary(prefix.len())
+        && short[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && short[prefix.len()..].starts_with(':')
+    {
+        return short;
+    }
+    format!("{prefix}: {short}")
+}
+
 pub fn summarize_model_error(text: &str, kind: &str) -> String {
     let tag = parse_err_tag(text);
     let clean = clean_text(text, 2000);
@@ -344,17 +367,16 @@ pub fn summarize_model_error(text: &str, kind: &str) -> String {
         return "Region or IP not supported by Muse".to_string();
     }
     if tag == Some("POLICY") || policy_word_re().is_match(&clean) {
-        return "Prompt rejected by Muse content policy".to_string();
+        return with_verbatim_detail("Prompt rejected by Muse content policy", &clean);
     }
     if is_service_busy(&clean) {
         return "Muse media service overloaded (503)".to_string();
     }
     if ack_text_re().is_match(&clean) {
-        return "Muse acknowledged without returning media".to_string();
+        return with_verbatim_detail("Muse acknowledged without returning media", &clean);
     }
-    if !clean.is_empty() && !has_cjk(&clean) {
-        let short: String = clean.chars().take(420).collect();
-        return format!("Muse returned text only: {short}");
+    if !clean.is_empty() {
+        return with_verbatim_detail("Muse returned text only", &clean);
     }
     "Muse returned text only without media".to_string()
 }
@@ -462,7 +484,13 @@ pub fn classify_failure(assistant_text: &str, history_events: &[Value], expect: 
                 return ("busy", summarize_model_error(&signals, "busy"));
             }
             if is_policy_rejected(&signals) {
-                return ("refusal", summarize_model_error(&signals, "refusal"));
+                let detail = clean_text(assistant_text, 420);
+                let msg = if !detail.is_empty() {
+                    with_verbatim_detail("Prompt rejected by Muse content policy", &detail)
+                } else {
+                    summarize_model_error(&signals, "refusal")
+                };
+                return ("refusal", msg);
             }
         }
     }
@@ -735,8 +763,25 @@ mod tests {
         assert_eq!(summarize_model_error("滚动 24 小时视频额度已耗尽", "quota"), "24h video limit reached");
         assert_eq!(summarize_model_error("视频服务过载（503）", "busy"), "Muse media service overloaded (503)");
         assert_eq!(summarize_model_error("视频没生成成功：你所在的国家/地区不支持视频生成", "refusal"), "Region or IP not supported by Muse");
-        assert_eq!(summarize_model_error("正在按纯文本 brief 生成 5 秒视频", "text_only"), "Muse acknowledged without returning media");
-        assert_eq!(summarize_model_error("一段未知的中文回复内容", "text_only"), "Muse returned text only without media");
+        assert_eq!(
+            summarize_model_error("正在按纯文本 brief 生成 5 秒视频", "text_only"),
+            "Muse acknowledged without returning media: 正在按纯文本 brief 生成 5 秒视频"
+        );
+        assert_eq!(
+            summarize_model_error("一段未知的中文回复内容", "text_only"),
+            "Muse returned text only: 一段未知的中文回复内容"
+        );
+        assert_eq!(summarize_model_error("", "text_only"), "Muse returned text only without media");
+        assert!(is_media_status_pending(
+            "Generating your 5-second clip from that first frame, survivor, crowbar, flickering headlights, push-in."
+        ));
+        assert!(!is_negative_media_reply(
+            "Generating your 5-second clip from that first frame, survivor, crowbar."
+        ));
+        assert!(!is_negative_media_reply("Should I generate this in 16:9 or 9:16?"));
+        assert!(!is_negative_media_reply("已按你上传的那张图作为第一帧生成提示词。"));
+        assert!(is_negative_media_reply("The image could not be generated for this request."));
+        assert!(is_negative_media_reply("抱歉，无法生成包含血腥画面的图片。"));
         assert!(!is_streaming_quota_ready("未生成 MP4，视频额度已达上限"));
         assert!(is_streaming_quota_ready("未生成 MP4，视频额度已达上限（last 7 days limit）"));
         assert!(is_streaming_quota_ready("当前视频额度已用完，请稍后再试。"));
@@ -796,7 +841,17 @@ mod tests {
 
         let vi_policy = "Yêu cầu này vi phạm chính sách nội dung của Muse.";
         assert!(is_policy_rejected(vi_policy));
-        assert_eq!(summarize_model_error(vi_policy, "refusal"), "Prompt rejected by Muse content policy");
+        assert_eq!(
+            summarize_model_error(vi_policy, "refusal"),
+            format!("Prompt rejected by Muse content policy: {vi_policy}")
+        );
+
+        let safety_check = "Generation was blocked by a safety check, so no image was produced for this shot.";
+        assert!(is_policy_rejected(safety_check));
+        assert_eq!(
+            summarize_model_error(safety_check, "refusal"),
+            format!("Prompt rejected by Muse content policy: {safety_check}")
+        );
 
         assert!(is_media_status_pending("Đang tạo video 5 giây cho bạn, tạo xong mình sẽ gửi."));
         assert!(!is_media_status_pending("Harper ơi, mình phải báo thẳng: chưa có file video để giao."));
@@ -859,10 +914,13 @@ mod tests {
         assert_eq!(kind2, "generation");
         assert!(msg2.starts_with("Muse returned text only:"));
 
-        // Tagged refusals must survive media_refusal_text -> summarize_model_error even without keyword prose
+        // Tagged refusals must survive media_refusal_text -> summarize_model_error with verbatim detail
         let tagged_policy = "[MUSE_ERR:POLICY] 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。";
         let refusal_p = media_refusal_text(tagged_policy, "video").expect("tagged policy refusal");
-        assert_eq!(summarize_model_error(&refusal_p, "refusal"), "Prompt rejected by Muse content policy");
+        assert_eq!(
+            summarize_model_error(&refusal_p, "refusal"),
+            "Prompt rejected by Muse content policy: 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
+        );
         assert!(!is_media_status_pending(tagged_policy));
 
         let tagged_region = "[MUSE_ERR:REGION] 视频无法生成。";
@@ -872,9 +930,12 @@ mod tests {
         // Untagged Chinese service interception and late-offset history signals (>600 chars)
         let untagged_block = "生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。";
         assert!(is_policy_rejected(untagged_block));
-        assert_eq!(summarize_model_error(untagged_block, "refusal"), "Prompt rejected by Muse content policy");
+        assert_eq!(
+            summarize_model_error(untagged_block, "refusal"),
+            format!("Prompt rejected by Muse content policy: {untagged_block}")
+        );
         let long_policy = format!("{} safety filter triggered", "甲".repeat(700));
-        assert_eq!(summarize_model_error(&long_policy, "refusal"), "Prompt rejected by Muse content policy");
+        assert!(summarize_model_error(&long_policy, "refusal").starts_with("Prompt rejected by Muse content policy: "));
 
         // Underscore budget_exhausted error codes and formatting-load display errors
         assert!(is_quota_exhausted("Error: video_daily_budget_exhausted"));

@@ -230,6 +230,35 @@ const FORBIDDEN_PUNCT_RE = /[\u00b7\u2014\u2013]/;
     i18nMod.translateServerMessage(longTextOnly, 'vi').length > 250,
     'text_only errors must keep up to 420 chars for copy/diagnostics',
   );
+  // Verbatim customer-facing Muse replies preserve raw text in any language (including CJK)
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Prompt rejected by Muse content policy: 该请求触发了安全检查，未生成图片。',
+      'vi',
+    ),
+    'Nội dung bị Muse từ chối theo chính sách: 该请求触发了安全检查，未生成图片。',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: 该请求包含敏感画面，未生成图片。',
+      'vi',
+    ),
+    'Muse chỉ trả về chữ, không có file: 该请求包含敏感画面，未生成图片。',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: Generation was blocked by a safety check.',
+      'en',
+    ),
+    'Muse returned text only: Generation was blocked by a safety check.',
+  );
+  assert.equal(
+    i18nMod.translateServerMessage(
+      'Muse returned text only: [[hatch_widget:abc]]',
+      'vi',
+    ),
+    'Muse chỉ trả về chữ, không có file',
+  );
 }
 
 // 2. Check docs, config, and tools have zero CJK characters

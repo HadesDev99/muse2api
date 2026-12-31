@@ -31,9 +31,9 @@ use uuid::Uuid;
 
 use crate::media::{
     builtin_prompt_re, classify_failure, extract_candidates, extract_done_text,
-    is_media_status_pending, is_quota_exhausted, is_region_blocked, is_service_busy,
-    is_streaming_quota_ready, media_refusal_text, pick_ext, summarize_model_error, Candidate,
-    VIDEO_EXTS,
+    is_media_status_pending, is_negative_media_reply, is_quota_exhausted, is_region_blocked,
+    is_service_busy, is_streaming_quota_ready, media_refusal_text, pick_ext,
+    summarize_model_error, Candidate, VIDEO_EXTS,
 };
 use crate::noise::{DownloadState, NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
@@ -51,6 +51,7 @@ const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
 
 const INLINE_IMAGE_MAX: usize = 8 * 1024 * 1024;
 const FS_WRITE_CHUNK: usize = 512 * 1024;
+const EXECUTION_NUDGE: &str = "No media file was produced yet. Execute the built-in generation tool now and deliver the finished file directly without a text-only confirmation. If generation fails or is blocked, start your reply with [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], [MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason.";
 
 mod tokio_util_stream {
     use std::pin::Pin;
@@ -648,6 +649,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     let mut seen_paths: HashSet<String> = HashSet::new();
     let t_sent = Instant::now();
     let mut builtin_sent = 0u8;
+    let mut nudge_sent = 0u8;
+    let mut nudged_mid = String::new();
+    let mut nudged_txt = String::new();
+    let mut nudge_at: Option<Instant> = None;
     let mut sub_sid: Option<u64> = None;
     let mut result: Option<Result<Value, (&'static str, String)>> = None;
     let mut can_reuse = false;
@@ -659,6 +664,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
         sub_sid = Some(sid);
         let mut last_asst_txt = String::new();
+        let mut last_asst_mid = String::new();
         let mut msg_texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut task_done_at: Option<Instant> = None;
         let mut pending_media_seen = false;
@@ -748,6 +754,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     }
                     if !full_txt.is_empty() {
                         last_asst_txt = full_txt.clone();
+                        last_asst_mid = mid.to_string();
                         if is_media_status_pending(&full_txt) {
                             pending_media_seen = true;
                         }
@@ -841,8 +848,12 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             }
 
             if let Some(done_at) = task_done_at {
-                if !pending_media_seen && !last_asst_txt.is_empty() && done_at.elapsed() >= Duration::from_millis(2500)
-                {
+                let settle_wait = if pending_media_seen {
+                    Duration::from_secs(6)
+                } else {
+                    Duration::from_secs(3)
+                };
+                if !last_asst_txt.is_empty() && done_at.elapsed() >= settle_wait {
                     if let Some(s) = sub_sid.take() {
                         conn.send_reset(s).await;
                     }
@@ -851,49 +862,95 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         utf8_percent_encode(&session_id, PATH_ENCODE_SET)
                     );
                     let mut hist_evs: Vec<Value> = Vec::new();
-                    if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
-                        if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
-                            if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
-                                hist_evs = evs.clone();
-                                for cand in extract_candidates(evs, &req.expect) {
-                                    if seen_paths.insert(cand.path.clone()) {
-                                        match download_candidate(
-                                            &st,
-                                            &mut conn,
-                                            &req.account_id,
-                                            &req.creds,
-                                            req.proxy.as_ref(),
-                                            &cand,
-                                            &req.expect,
-                                            &upload_hashes,
-                                            &media_dir,
-                                            deadline,
-                                        )
-                                        .await
-                                        {
-                                            Ok(Some(v)) => {
-                                                can_reuse = true;
-                                                result = Some(Ok(v));
-                                                break 'push;
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                result = Some(Err(err));
-                                                break 'push;
+                    let mut idle_confirmed = false;
+                    // Double-check /health and /chat/history 2s apart so background media handoffs never cut off early.
+                    for check_idx in 0..2 {
+                        if check_idx > 0 {
+                            let rem_check = deadline.saturating_duration_since(Instant::now());
+                            if rem_check <= Duration::from_secs(3) {
+                                idle_confirmed = false;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
+                            if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
+                                if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                                    hist_evs = evs.clone();
+                                    for cand in extract_candidates(evs, &req.expect) {
+                                        if seen_paths.insert(cand.path.clone()) {
+                                            match download_candidate(
+                                                &st,
+                                                &mut conn,
+                                                &req.account_id,
+                                                &req.creds,
+                                                req.proxy.as_ref(),
+                                                &cand,
+                                                &req.expect,
+                                                &upload_hashes,
+                                                &media_dir,
+                                                deadline,
+                                            )
+                                            .await
+                                            {
+                                                Ok(Some(v)) => {
+                                                    can_reuse = true;
+                                                    result = Some(Ok(v));
+                                                    break 'push;
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    result = Some(Err(err));
+                                                    break 'push;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        if !is_daemon_idle(&mut conn).await {
+                            idle_confirmed = false;
+                            break;
+                        }
+                        idle_confirmed = true;
                     }
-                    if is_daemon_idle(&mut conn).await {
-                        result = Some(Err(classify_failure(&last_asst_txt, &hist_evs, &req.expect)));
+                    if idle_confirmed {
+                        let (err_kind, err_msg) = classify_failure(&last_asst_txt, &hist_evs, &req.expect);
+                        let rem_nudge = deadline.saturating_duration_since(Instant::now());
+                        if err_kind == "generation"
+                            && nudge_sent == 0
+                            && rem_nudge > Duration::from_secs(35)
+                            && !is_negative_media_reply(&last_asst_txt)
+                        {
+                            nudge_sent += 1;
+                            nudged_mid = last_asst_mid.clone();
+                            nudged_txt = last_asst_txt.clone();
+                            nudge_at = Some(Instant::now());
+                            eprintln!(
+                                "[rust-worker] idle without media, nudging account={} session={}",
+                                req.account_id,
+                                &session_id[..session_id.len().min(8)]
+                            );
+                            let reply = json!({
+                                "session_id": session_id,
+                                "items": [{"type": "text", "text": EXECUTION_NUDGE}],
+                            })
+                            .to_string();
+                            if matches!(
+                                conn
+                                    .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
+                                    .await,
+                                Ok((200 | 201 | 202, _, _))
+                            ) {
+                                break 'push;
+                            }
+                        }
+                        result = Some(Err((err_kind, err_msg)));
                         break 'push;
                     }
                     break 'push;
                 }
-                // Even if Muse echoed a pending phrase earlier, fall back to history polling once task.status completed.
                 if done_at.elapsed() >= Duration::from_secs(6) {
                     if let Some(s) = sub_sid.take() {
                         conn.send_reset(s).await;
@@ -996,6 +1053,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         let mut last_txt = String::new();
         let mut last_msg_id = String::new();
         let mut txt_stable = 0u32;
+        let mut idle_polls = 0u32;
         let mut quota_stable = 0u32;
         let mut refusal_stable = 0u32;
         let mut reconnects = 0u32;
@@ -1134,12 +1192,20 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             if cur_txt.is_empty() {
                 continue;
             }
+            if let Some(na) = nudge_at {
+                let stale_pre_nudge = (!nudged_mid.is_empty() && cur_mid == nudged_mid)
+                    || (nudged_mid.is_empty() && !nudged_txt.is_empty() && cur_txt == nudged_txt);
+                if stale_pre_nudge && na.elapsed() < Duration::from_secs(15) {
+                    continue;
+                }
+            }
             if cur_txt == last_txt && cur_mid == last_msg_id {
                 txt_stable += 1;
             } else {
                 last_txt = cur_txt.clone();
-                last_msg_id = cur_mid;
+                last_msg_id = cur_mid.clone();
                 txt_stable = 0;
+                idle_polls = 0;
                 quota_stable = 0;
                 refusal_stable = 0;
             }
@@ -1184,10 +1250,52 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
                 continue;
             }
-            let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
-            if settled && is_daemon_idle(&mut conn).await {
-                result = Some(Err(classify_failure(&cur_txt, evs, &req.expect)));
-                break;
+            if txt_stable >= 2 && elapsed > 8.0 {
+                if is_daemon_idle(&mut conn).await {
+                    idle_polls += 1;
+                } else {
+                    idle_polls = 0;
+                }
+                let needed_idle = if is_media_status_pending(&cur_txt) { 6 } else { 2 };
+                if idle_polls >= needed_idle {
+                    let (err_kind, err_msg) = classify_failure(&cur_txt, evs, &req.expect);
+                    let rem_nudge = deadline.saturating_duration_since(Instant::now());
+                    if err_kind == "generation"
+                        && nudge_sent == 0
+                        && rem_nudge > Duration::from_secs(35)
+                        && !is_negative_media_reply(&cur_txt)
+                    {
+                        nudge_sent += 1;
+                        nudged_mid = cur_mid;
+                        nudged_txt = cur_txt.clone();
+                        nudge_at = Some(Instant::now());
+                        eprintln!(
+                            "[rust-worker] poll idle without media, nudging account={} session={}",
+                            req.account_id,
+                            &session_id[..session_id.len().min(8)]
+                        );
+                        let reply = json!({
+                            "session_id": session_id,
+                            "items": [{"type": "text", "text": EXECUTION_NUDGE}],
+                        })
+                        .to_string();
+                        if matches!(
+                            conn
+                                .request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20))
+                                .await,
+                            Ok((200 | 201 | 202, _, _))
+                        ) {
+                            last_txt.clear();
+                            txt_stable = 0;
+                            idle_polls = 0;
+                            continue;
+                        }
+                    }
+                    result = Some(Err((err_kind, err_msg)));
+                    break;
+                }
+            } else {
+                idle_polls = 0;
             }
         }
     }

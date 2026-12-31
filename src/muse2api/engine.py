@@ -3834,11 +3834,27 @@ class MuseEngine:
         re.I,
     )
     _POLICY_WORD_RE = re.compile(
-        r"违规|政策|安全策略|不允许|違規|不允許|"
+        r"违规|政策|安全(?:策略|检查|审查|检测)|不允许|違規|不允許|"
         r"(?:(?:视频|图片|图像|媒体)(?:生成)?服务|生成服务|安全策略?|内容审核|风控|安全)(?:拦截|屏蔽|过滤)|"
-        r"content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|\bnot\s*allowed\b|"
+        r"content\s*policy|safety\s*(?:policy|filter|guidelines?|check|review|system)|"
+        r"blocked\s+by\s+(?:the\s+|a\s+)?(?:[\w']+\s+){0,4}safety|policy\s*violation|\bnot\s*allowed\b|"
         r"vi\s*phạm|vi\s*pham|chính\s*sách(?:\s*nội\s*dung)?|bộ\s*lọc\s*an\s*toàn|tiêu\s*chuẩn\s*an\s*toàn|không\s*được\s*phép|"
         r"ポリシー違反|安全性ポリシー|정책\s*위반|안전\s*정책|política\s*de\s*contenido|politique\s*de\s*contenu|inhaltsrichtlinie|политик[аи]\s*безопасности",
+        re.I,
+    )
+    _MEDIA_NEG_RE = re.compile(
+        r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
+        r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+        r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
+        r"(?:generated|created|completed|ready)|"
+        r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
+        r"[^.\n]{0,60}\b(?:generated|created|ready)|"
+        r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
+        r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
+        r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|"
+        r"(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|"
+        r"(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|"
+        r"đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)",
         re.I,
     )
 
@@ -3879,6 +3895,10 @@ class MuseEngine:
         return len(clean) >= 60 or any(ch in clean for ch in ("。", "！", "\n")) or ". " in clean
 
     @classmethod
+    def _is_negative_media_reply(cls, text: str) -> bool:
+        return bool(cls._DISPLAY_ERROR_RE.search(text or "") or cls._MEDIA_NEG_RE.search(text or ""))
+
+    @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
         if (
@@ -3886,23 +3906,8 @@ class MuseEngine:
             or cls._media_region_blocked(text)
             or cls._media_policy_rejected(text)
             or cls._media_service_busy(text)
-            or bool(cls._DISPLAY_ERROR_RE.search(text or ""))
+            or cls._is_negative_media_reply(text)
         ):
-            return False
-        if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
-                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
-                r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
-                r"(?:generated|created|completed|ready)|"
-                r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
-                r"[^.\n]{0,60}\b(?:generated|created|ready)|"
-                r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
-                r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
-                r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b|"
-                r"(?:chưa|không|chẳng)\s*(?:có\s*file|tạo\s*được|thể\s*tạo|thể\s*giao|thành\s*công|xuất\s*được)|"
-                r"(?:tạo|dựng|xuất|render)[^.!?\n]{0,24}(?:thất\s*bại|bị\s*lỗi|không\s*thành\s*công|bị\s*từ\s*chối|bị\s*chặn)|"
-                r"đã\s*thử\s*tạo[^.!?\n]{0,40}(?:nhưng|song|tuy\s*nhiên|không|thất\s*bại|lỗi)",
-                text, re.I):
             return False
         return bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
@@ -3910,7 +3915,7 @@ class MuseEngine:
             r"(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|"
             r"(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)(?!提示词|文案|脚本|大纲|分镜|清单|列表)(?![^。！？!?\n]{0,16}[？?])|"
             r"(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|"
-            r"(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|"
+            r"(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:(?:your|the|a|an)\s+)?(?:\S+\s+){0,3}(?:video|clip|image|animation)|"
             r"(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|"
             r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
             r"(?:第一帧|首帧)(?:参考图)?(?:生成了?|开始生成)(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
@@ -3977,7 +3982,7 @@ class MuseEngine:
             return ""
         tag = cls._parse_err_tag(text)
         if tag in ("REGION", "POLICY"):
-            clean = cls._clean_model_text(text, limit=240)
+            clean = cls._clean_model_text(text, limit=420)
             # Preserve structured tag so downstream _summarize_model_error keeps the exact cause.
             return f"[MUSE_ERR:{tag}] {clean}" if clean else f"[MUSE_ERR:{tag}]"
         patterns = [
@@ -3990,7 +3995,7 @@ class MuseEngine:
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image",
         ]
         for line in reversed((text or "").splitlines()):
-            clean = cls._clean_model_text(line, limit=240)
+            clean = cls._clean_model_text(line, limit=420)
             if not clean:
                 continue
             if any(re.search(pattern, clean, re.I) for pattern in patterns) or (
@@ -3999,9 +4004,18 @@ class MuseEngine:
                 return clean
         return ""
 
+    @staticmethod
+    def _with_verbatim_detail(prefix: str, clean: str) -> str:
+        short = (clean or "")[:420]
+        if not short or short.lower() == prefix.lower():
+            return prefix
+        if short.lower().startswith(f"{prefix.lower()}:"):
+            return short
+        return f"{prefix}: {short}"
+
     @classmethod
     def _summarize_model_error(cls, text: str, kind: str = "text_only") -> str:
-        """Convert raw Muse prose (including Chinese) into concise English for errors/notes."""
+        """Keep pool-internal errors concise and preserve verbatim Muse text for customer-facing failures."""
         tag = cls._parse_err_tag(text)
         clean = cls._clean_model_text(text, limit=2000)
         if kind == "busy" or tag == "BUSY":
@@ -4019,7 +4033,7 @@ class MuseEngine:
         if tag == "REGION" or cls._media_region_blocked(clean):
             return "Region or IP not supported by Muse"
         if tag == "POLICY" or cls._media_policy_rejected(clean):
-            return "Prompt rejected by Muse content policy"
+            return cls._with_verbatim_detail("Prompt rejected by Muse content policy", clean)
         if cls._media_service_busy(clean):
             return "Muse media service overloaded (503)"
         if re.search(
@@ -4027,9 +4041,9 @@ class MuseEngine:
             clean,
             re.I,
         ):
-            return "Muse acknowledged without returning media"
-        if clean and not re.search(r"[\u3400-\u9fff]", clean):
-            return f"Muse returned text only: {clean[:420]}"
+            return cls._with_verbatim_detail("Muse acknowledged without returning media", clean)
+        if clean:
+            return cls._with_verbatim_detail("Muse returned text only", clean)
         return "Muse returned text only without media"
 
     # ---------------- Byte Extraction ----------------

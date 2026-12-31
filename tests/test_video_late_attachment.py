@@ -17,12 +17,13 @@ def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
     names = {"_wait_attachment", "_parse_err_tag", "_clean_model_text", "_media_refusal_text",
-             "_media_status_pending", "_media_service_busy", "_media_quota_exhausted",
-             "_media_region_blocked", "_media_policy_rejected", "_summarize_model_error",
-             "_click_builtin_option", "_open_video_viewer"}
+             "_is_negative_media_reply", "_media_status_pending", "_media_service_busy",
+             "_media_quota_exhausted", "_media_region_blocked", "_media_policy_rejected",
+             "_with_verbatim_detail", "_summarize_model_error", "_click_builtin_option",
+             "_open_video_viewer"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
         isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and (
-            t.id.startswith(("_SERVICE_BUSY", "_QUOTA_EXHAUSTED", "_ERR_TAG", "_REGION_", "_POLICY_")))
+            t.id.startswith(("_SERVICE_BUSY", "_QUOTA_EXHAUSTED", "_ERR_TAG", "_REGION_", "_POLICY_", "_MEDIA_NEG", "_DISPLAY_ERROR")))
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],

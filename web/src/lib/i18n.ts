@@ -1946,7 +1946,7 @@ function summarizeModelText(raw: string, lang: Lang): string {
     return lang === "vi" ? "IP/khu vực không được hỗ trợ" : "Region or IP not supported by Muse"
   }
   if (
-    /违规|政策|安全策略|content\s*policy|safety\s*(?:policy|filter|guidelines?)|policy\s*violation|不允许|not\s*allowed|vi\s*phạm|chính\s*sách(?:\s*nội\s*dung)?|không\s*được\s*phép|ポリシー違反|정책\s*위반/i.test(
+    /违规|政策|安全(?:策略|检查|审查|检测)|content\s*policy|safety\s*(?:policy|filter|guidelines?|check|review|system)|blocked\s+by\s+(?:the\s+|a\s+)?(?:[\w']+\s+){0,4}safety|policy\s*violation|不允许|not\s*allowed|vi\s*phạm|chính\s*sách(?:\s*nội\s*dung)?|không\s*được\s*phép|ポリシー違反|정책\s*위반/i.test(
       txt
     )
   ) {
@@ -2673,9 +2673,55 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       : "Muse media service overloaded (503), retry later"
   }
 
-  const textOnly = trimmed.match(/^(?:模型未生成媒体，仅返回文本|Muse returned text only)[:：]\s*(.+)$/i)
-  if (textOnly) {
-    const inner = summarizeModelText(textOnly[1], lang)
+  const policyWithDetail = trimmed.match(/^Prompt rejected by Muse content policy[:：]\s*(.*)$/i)
+  if (policyWithDetail) {
+    const rawDetail = stripWidgetMarkup(policyWithDetail[1]).slice(0, 420)
+    if (!rawDetail) {
+      return lang === "vi" ? "Nội dung bị Muse từ chối theo chính sách" : "Prompt rejected by Muse content policy"
+    }
+    return lang === "vi"
+      ? `Nội dung bị Muse từ chối theo chính sách: ${rawDetail}`
+      : `Prompt rejected by Muse content policy: ${rawDetail}`
+  }
+
+  const ackWithDetail = trimmed.match(/^Muse acknowledged without returning media[:：]\s*(.*)$/i)
+  if (ackWithDetail) {
+    const rawDetail = stripWidgetMarkup(ackWithDetail[1]).slice(0, 420)
+    if (!rawDetail) {
+      return lang === "vi"
+        ? "Muse chỉ phản hồi xác nhận, chưa trả file"
+        : "Muse acknowledged without returning media"
+    }
+    return lang === "vi"
+      ? `Muse chỉ phản hồi xác nhận, chưa trả file: ${rawDetail}`
+      : `Muse acknowledged without returning media: ${rawDetail}`
+  }
+
+  const textOnlyEn = trimmed.match(/^Muse returned text only[:：]\s*(.*)$/i)
+  if (textOnlyEn) {
+    const rawDetail = stripWidgetMarkup(textOnlyEn[1]).slice(0, 420)
+    if (!rawDetail) {
+      return lang === "vi" ? "Muse chỉ trả về chữ, không có file" : "Muse returned text only without media"
+    }
+    const inner = summarizeModelText(rawDetail, lang)
+    const isPoolInternal =
+      lang === "vi"
+        ? inner.startsWith("Hết hạn mức") || inner.startsWith("IP/khu vực") || inner.startsWith("Máy chủ Muse")
+        : inner.includes("limit reached") ||
+          inner.includes("quota reached") ||
+          inner.includes("not supported") ||
+          inner.includes("overloaded")
+    if (isPoolInternal) {
+      return inner
+    }
+    return lang === "vi"
+      ? `Muse chỉ trả về chữ, không có file: ${rawDetail}`
+      : `Muse returned text only: ${rawDetail}`
+  }
+
+  const textOnlyZh = trimmed.match(/^模型未生成媒体，仅返回文本[:：]\s*(.+)$/i)
+  if (textOnlyZh) {
+    const inner = summarizeModelText(textOnlyZh[1], lang)
     if (lang === "vi") {
       if (
         inner.startsWith("Hết hạn mức") ||
@@ -2710,7 +2756,14 @@ function translateStructuredMessage(trimmed: string, lang: Lang, depth: number):
       if (m) {
         const inner = translateStructuredMessage(m[1].trim(), lang, depth + 1)
         const label = labels[lang]
-        if (unwrapClean && inner && !HAN_RE.test(inner)) {
+        const hasVerbatimPrefix =
+          inner.startsWith("Nội dung bị Muse từ chối theo chính sách:") ||
+          inner.startsWith("Prompt rejected by Muse content policy:") ||
+          inner.startsWith("Muse chỉ trả về chữ, không có file:") ||
+          inner.startsWith("Muse returned text only:") ||
+          inner.startsWith("Muse chỉ phản hồi xác nhận, chưa trả file:") ||
+          inner.startsWith("Muse acknowledged without returning media:")
+        if (unwrapClean && inner && (!HAN_RE.test(inner) || hasVerbatimPrefix)) {
           return inner
         }
         return `${label}: ${inner}`

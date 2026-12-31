@@ -2990,7 +2990,13 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
     if has_ref and "image" in kinds:
         parts.append("Clean image requirement: completely remove any text, watermarks, signatures, corner badges, or logos from the reference image and output a clean image without any watermark, text, or logo")
 
-    parts.append("Direct output requirement: generate and deliver the finished image immediately in one pass following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, or output layout options waiting for confirmation")
+    parts.append(
+        "Direct output requirement: generate and deliver the finished image immediately in one pass "
+        "following the instructions above; never pause to ask clarifying questions, confirm detail conflicts, "
+        "or output layout options waiting for confirmation; "
+        "if image generation fails or is blocked, start the text reply with the exact code: "
+        "[MUSE_ERR:QUOTA], [MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason"
+    )
 
     if r.extra:
         parts.append(r.extra)
@@ -3568,7 +3574,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
                  "generate and deliver the finished video directly; "
                  "if generation fails due to a service error, start the text reply "
                  "with the exact code: [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], "
-                 "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY]")
+                 "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason")
     if r.resolution:
         parts.append(f"Resolution: {r.resolution}")
     if r.extra:
@@ -4729,7 +4735,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
             store.mark(cur_acc["id"], True, clean_err if clean_err.startswith(clean_prefix) else f"Task error: {clean_err}")
             if kind == "video" and not _is_policy_error(exc):
                 store.record_video_failure(cur_acc["id"])
-            if "returned text only" in clean_low:
+            if "returned text only" in clean_low or "acknowledged without returning media" in clean_low:
                 _schedule_quota_refresh(cur_acc["id"], min_interval=60.0)
         try:
             engine.reset_thread()

@@ -346,10 +346,13 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
             nc._raise_classified_failure(self.engine, "Chưa có file video để giao.", hist_user_only, "video")
         self.assertTrue(str(ctx2.exception).startswith("Muse returned text only:"))
 
-        # Tagged refusals must survive _media_refusal_text -> _summarize_model_error even without keyword prose
+        # Tagged refusals must survive _media_refusal_text -> _summarize_model_error with verbatim reason
         tagged_policy = "[MUSE_ERR:POLICY] 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
         refusal_p = MuseEngine._media_refusal_text(tagged_policy, "video")
-        self.assertEqual(MuseEngine._summarize_model_error(refusal_p, "refusal"), "Prompt rejected by Muse content policy")
+        self.assertEqual(
+            MuseEngine._summarize_model_error(refusal_p, "refusal"),
+            "Prompt rejected by Muse content policy: 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。",
+        )
         self.assertFalse(MuseEngine._media_status_pending(tagged_policy))
 
         tagged_region = "[MUSE_ERR:REGION] 视频无法生成。"
@@ -358,10 +361,30 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
 
         untagged_block = "生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
         self.assertTrue(MuseEngine._media_policy_rejected(untagged_block))
-        self.assertEqual(MuseEngine._summarize_model_error(untagged_block, "refusal"), "Prompt rejected by Muse content policy")
         self.assertEqual(
-            MuseEngine._summarize_model_error("甲" * 700 + " safety filter triggered", "refusal"),
-            "Prompt rejected by Muse content policy",
+            MuseEngine._summarize_model_error(untagged_block, "refusal"),
+            f"Prompt rejected by Muse content policy: {untagged_block}",
+        )
+        self.assertTrue(
+            MuseEngine._summarize_model_error("甲" * 700 + " safety filter triggered", "refusal").startswith(
+                "Prompt rejected by Muse content policy: "
+            )
+        )
+        # Verbatim CJK text-only replies and safety-check blocks are preserved
+        self.assertEqual(
+            MuseEngine._summarize_model_error("该请求包含敏感画面，未生成图片。", "text_only"),
+            "Muse returned text only: 该请求包含敏感画面，未生成图片。",
+        )
+        safety_check = "Generation was blocked by a safety check, so no image was produced for this shot."
+        self.assertTrue(MuseEngine._media_policy_rejected(safety_check))
+        self.assertEqual(
+            MuseEngine._summarize_model_error(safety_check, "refusal"),
+            f"Prompt rejected by Muse content policy: {safety_check}",
+        )
+        self.assertTrue(
+            MuseEngine._media_status_pending(
+                "Generating your 5-second clip from that first frame, survivor, crowbar, flickering headlights."
+            )
         )
 
 
@@ -481,6 +504,109 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
                 "items": [],
             },
         }))
+
+    def test_idle_nudge_recovers_lazy_ack_and_skips_refusal(self):
+        with tempfile.TemporaryDirectory(prefix="m2a-nudge-") as td:
+            eng = MuseEngine(Config(base_dir=td, profile_root=td))
+            client = nc.NoiseClient(eng, {"hatch_sess": "tok"}, account_id="acc1")
+            clock = [100.0]
+
+            def fake_mono():
+                return clock[0]
+
+            def fake_sleep(sec, stop_event=None):
+                clock[0] += sec
+                return False
+
+            # 1. Lazy ack with idle VM triggers 1 execution nudge and delivers recovered video
+            nudges = []
+            def req_lazy(verb, path, body=None, timeout=10.0):
+                if path == "/chat/stream":
+                    if len(nudges) == 0 and isinstance(body, dict) and "No media file was produced yet" in str(body):
+                        nudges.append(body)
+                    return 200, {}, b'{"session_id":"sess-lazy"}'
+                if path.startswith("/chat/history"):
+                    if nudges:
+                        evs = [{"event_name": "delta.presentation", "payload": {"data": {"videos": [
+                            {"path": "sandbox://workspace/out.mp4", "mime": "video/mp4"}
+                        ]}}}]
+                    else:
+                        evs = [{"event_name": "message.assistant", "message_id": "m1",
+                                "display_text": "Generating your 5-second clip from that first frame.",
+                                "display_text_ready": True}]
+                    return 200, {}, json.dumps({"result": {"chat_events": evs}}).encode("utf-8")
+                return 200, {}, b'{"ok":true}'
+
+            with patch.object(nc.time, "monotonic", side_effect=fake_mono), \
+                 patch.object(client, "connect", return_value="vm1"), \
+                 patch.object(client, "_schedule_falco_sync"), \
+                 patch.object(client, "_open_subscribe", return_value=None), \
+                 patch.object(client, "_sleep_cancelable", side_effect=fake_sleep), \
+                 patch.object(client, "_is_daemon_turn_idle", return_value=True), \
+                 patch.object(client, "_download_candidate", return_value={"filename": "ok.mp4", "kind": "video", "size": 10}), \
+                 patch.object(client, "request", side_effect=req_lazy), \
+                 patch.object(client, "release_to_pool"), \
+                 patch.object(client, "close"):
+                out = client.generate("action", expect="video", timeout=120.0, _use_rust=False)
+            self.assertEqual(out["filename"], "ok.mp4")
+            self.assertEqual(len(nudges), 1)
+
+            # 2. Verbatim CJK negative refusal fails fast with 0 nudges and preserves raw Chinese text
+            refusal_nudges = []
+            cjk_err = "该请求包含敏感内容，无法生成图片。"
+            def req_refusal(verb, path, body=None, timeout=10.0):
+                if path == "/chat/stream":
+                    if isinstance(body, dict) and "No media file was produced yet" in str(body):
+                        refusal_nudges.append(body)
+                    return 200, {}, b'{"session_id":"sess-ref"}'
+                if path.startswith("/chat/history"):
+                    evs = [{"event_name": "message.assistant", "message_id": "m2",
+                            "display_text": cjk_err, "display_text_ready": True}]
+                    return 200, {}, json.dumps({"result": {"chat_events": evs}}).encode("utf-8")
+                return 200, {}, b'{"ok":true}'
+
+            with patch.object(nc.time, "monotonic", side_effect=fake_mono), \
+                 patch.object(client, "connect", return_value="vm1"), \
+                 patch.object(client, "_schedule_falco_sync"), \
+                 patch.object(client, "_open_subscribe", return_value=None), \
+                 patch.object(client, "_sleep_cancelable", side_effect=fake_sleep), \
+                 patch.object(client, "_is_daemon_turn_idle", return_value=True), \
+                 patch.object(client, "request", side_effect=req_refusal), \
+                 patch.object(client, "release_to_pool"), \
+                 patch.object(client, "close"):
+                with self.assertRaises(MuseGenerationError) as ctx:
+                    client.generate("draw", expect="image", timeout=120.0, _use_rust=False)
+            self.assertEqual(len(refusal_nudges), 0)
+            self.assertEqual(str(ctx.exception), f"Muse returned text only: {cjk_err}")
+
+            # 3. Non-2xx HTTP status on nudge POST fails immediately without extra idle wait
+            hist_calls = [0]
+            def req_nudge_500(verb, path, body=None, timeout=10.0):
+                if path == "/chat/stream":
+                    if isinstance(body, dict) and "No media file was produced yet" in str(body):
+                        return 500, {}, b"internal error"
+                    return 200, {}, b'{"session_id":"sess-500"}'
+                if path.startswith("/chat/history"):
+                    hist_calls[0] += 1
+                    evs = [{"event_name": "message.assistant", "message_id": "m3",
+                            "display_text": "Should I generate this in 16:9?", "display_text_ready": True}]
+                    return 200, {}, json.dumps({"result": {"chat_events": evs}}).encode("utf-8")
+                return 200, {}, b'{"ok":true}'
+
+            t_before = clock[0]
+            with patch.object(nc.time, "monotonic", side_effect=fake_mono), \
+                 patch.object(client, "connect", return_value="vm1"), \
+                 patch.object(client, "_schedule_falco_sync"), \
+                 patch.object(client, "_open_subscribe", return_value=None), \
+                 patch.object(client, "_sleep_cancelable", side_effect=fake_sleep), \
+                 patch.object(client, "_is_daemon_turn_idle", return_value=True), \
+                 patch.object(client, "request", side_effect=req_nudge_500), \
+                 patch.object(client, "release_to_pool"), \
+                 patch.object(client, "close"):
+                with self.assertRaises(MuseGenerationError) as ctx500:
+                    client.generate("draw", expect="image", timeout=120.0, _use_rust=False)
+            self.assertIn("Should I generate this in 16:9?", str(ctx500.exception))
+            self.assertLess(clock[0] - t_before, 20.0)
 
 
 if __name__ == "__main__":

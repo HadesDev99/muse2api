@@ -1007,7 +1007,13 @@ def _raise_classified_failure(engine, assistant_text: str, history_events: list[
             if engine._media_service_busy(signals):
                 raise MuseServiceBusyError(engine._summarize_model_error(signals, kind="busy"))
             if engine._media_policy_rejected(signals):
-                raise MuseModelRefusalError(engine._summarize_model_error(signals, kind="refusal"))
+                detail = engine._clean_model_text(assistant_text, limit=420)
+                msg = (
+                    engine._with_verbatim_detail("Prompt rejected by Muse content policy", detail)
+                    if detail
+                    else engine._summarize_model_error(signals, kind="refusal")
+                )
+                raise MuseModelRefusalError(msg)
 
     raise MuseGenerationError(engine._summarize_model_error(assistant_text, kind="text_only"))
 
@@ -2336,12 +2342,23 @@ class NoiseClient:
             progress_40 = False
             progress_60 = False
             builtin_sent = 0
+            nudge_sent = 0
+            nudged_mid = ""
+            nudged_txt = ""
+            nudge_at: float | None = None
+            nudge_prompt = (
+                "No media file was produced yet. Execute the built-in generation tool now and deliver the "
+                "finished file directly without a text-only confirmation. If generation fails or is blocked, "
+                "start your reply with [MUSE_ERR:QUOTA_7D], [MUSE_ERR:QUOTA_24H], [MUSE_ERR:QUOTA], "
+                "[MUSE_ERR:REGION], [MUSE_ERR:BUSY], or [MUSE_ERR:POLICY], followed by the exact reason."
+            )
 
             # Push-first real-time NDJSON subscription (zero polling traffic).
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
                 last_asst_txt = ""
+                last_asst_mid = ""
                 msg_texts: dict[str, list[str]] = {}
                 task_done_at: float | None = None
                 pending_media_seen = False
@@ -2421,6 +2438,7 @@ class NoiseClient:
                             full_txt = self._extract_done_text(pl) or "".join(msg_texts.get(mid, ())).strip()
                             if full_txt:
                                 last_asst_txt = full_txt
+                                last_asst_mid = mid
                                 if self.engine._media_status_pending(full_txt):
                                     pending_media_seen = True
                                 cands = _extract_presentation_candidates([{"event_name": "message.assistant", "display_text": full_txt, "payload": pl}], expect)
@@ -2472,29 +2490,66 @@ class NoiseClient:
                     if sub_sid is None:
                         break
 
-                    if task_done_at is not None and not pending_media_seen and last_asst_txt:
-                        if (time.monotonic() - task_done_at) >= 2.5:
+                    if task_done_at is not None and last_asst_txt:
+                        settle_wait = 6.0 if pending_media_seen else 3.0
+                        if (time.monotonic() - task_done_at) >= settle_wait:
                             self._send_reset(sub_sid)
                             sub_sid = None
-                            h_code, _, h_body = self.request(
-                                "GET", f"/chat/history?limit=25&session_id={urllib.parse.quote(session_id)}", timeout=10.0,
-                            )
                             hist_evs: list[dict] = []
-                            if h_code == 200:
+                            idle_confirmed = False
+                            for check_idx in range(2):
+                                if check_idx > 0:
+                                    if (deadline - time.monotonic()) <= 3.0:
+                                        idle_confirmed = False
+                                        break
+                                    if self._sleep_cancelable(2.0, stop_event):
+                                        raise MuseGenerationError("Client disconnected, task stopped")
+                                h_code, _, h_body = self.request(
+                                    "GET", f"/chat/history?limit=25&session_id={urllib.parse.quote(session_id)}", timeout=10.0,
+                                )
+                                if h_code == 200:
+                                    try:
+                                        evs = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
+                                        hist_evs = evs
+                                        for cand in _extract_presentation_candidates(evs, expect):
+                                            if cand["path"] not in seen_paths:
+                                                seen_paths.add(cand["path"])
+                                                out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
+                                                if out:
+                                                    can_reuse = True
+                                                    return out
+                                    except Exception:
+                                        pass
+                                if not self._is_daemon_turn_idle():
+                                    idle_confirmed = False
+                                    break
+                                idle_confirmed = True
+                            if idle_confirmed:
                                 try:
-                                    evs = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
-                                    hist_evs = evs
-                                    for cand in _extract_presentation_candidates(evs, expect):
-                                        if cand["path"] not in seen_paths:
-                                            seen_paths.add(cand["path"])
-                                            out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
-                                            if out:
-                                                can_reuse = True
-                                                return out
-                                except Exception:
-                                    pass
-                            if self._is_daemon_turn_idle():
-                                _raise_classified_failure(self.engine, last_asst_txt, hist_evs, expect)
+                                    _raise_classified_failure(self.engine, last_asst_txt, hist_evs, expect)
+                                except (MuseQuotaExhaustedError, MuseModelRefusalError, MuseServiceBusyError):
+                                    raise
+                                except MuseGenerationError:
+                                    if (
+                                        nudge_sent == 0
+                                        and (deadline - time.monotonic()) > 35.0
+                                        and not self.engine._is_negative_media_reply(last_asst_txt)
+                                    ):
+                                        nudge_sent += 1
+                                        nudged_mid = last_asst_mid
+                                        nudged_txt = last_asst_txt
+                                        nudge_at = time.monotonic()
+                                        log.info("[Noise Nudge] VM idle without media on session %s, nudging execution", session_id[:8])
+                                        try:
+                                            n_code, _, _ = self.request("POST", "/chat/stream", {
+                                                "session_id": session_id,
+                                                "items": [{"type": "text", "text": nudge_prompt}],
+                                            }, timeout=20.0)
+                                            if n_code in (200, 201, 202):
+                                                break
+                                        except Exception:
+                                            pass
+                                    raise
                             break
 
                     if task_done_at is not None and (time.monotonic() - task_done_at) >= 6.0:
@@ -2547,6 +2602,7 @@ class NoiseClient:
             # Fallback polling loop (only entered if /chat/subscribe failed, dropped, or closed early).
             last_txt = ""
             txt_stable = 0
+            idle_polls = 0
             quota_stable = 0
             refusal_stable = 0
             last_msg_id = ""
@@ -2632,11 +2688,18 @@ class NoiseClient:
                 ready = bool(latest.get("display_text_ready"))
                 if not cur_txt:
                     continue
+                if nudge_at is not None and (time.monotonic() - nudge_at) < 15.0:
+                    stale_pre_nudge = (bool(nudged_mid) and cur_msg_id == nudged_mid) or (
+                        not nudged_mid and bool(nudged_txt) and cur_txt == nudged_txt
+                    )
+                    if stale_pre_nudge:
+                        continue
 
                 if cur_txt == last_txt and cur_msg_id == last_msg_id:
                     txt_stable += 1
                 else:
                     last_txt, last_msg_id, txt_stable = cur_txt, cur_msg_id, 0
+                    idle_polls = 0
                     quota_stable = 0
                     refusal_stable = 0
 
@@ -2670,9 +2733,41 @@ class NoiseClient:
                         raise MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal"))
                     continue
 
-                if not self.engine._media_status_pending(cur_txt):
-                    if txt_stable >= 6 and elapsed > 8.0 and self._is_daemon_turn_idle():
-                        _raise_classified_failure(self.engine, cur_txt, events, expect)
+                if txt_stable >= 2 and elapsed > 8.0:
+                    if self._is_daemon_turn_idle():
+                        idle_polls += 1
+                    else:
+                        idle_polls = 0
+                    needed_idle = 6 if self.engine._media_status_pending(cur_txt) else 2
+                    if idle_polls >= needed_idle:
+                        try:
+                            _raise_classified_failure(self.engine, cur_txt, events, expect)
+                        except (MuseQuotaExhaustedError, MuseModelRefusalError, MuseServiceBusyError):
+                            raise
+                        except MuseGenerationError:
+                            if (
+                                nudge_sent == 0
+                                and (deadline - time.monotonic()) > 35.0
+                                and not self.engine._is_negative_media_reply(cur_txt)
+                            ):
+                                nudge_sent += 1
+                                nudged_mid = cur_msg_id
+                                nudged_txt = cur_txt
+                                nudge_at = time.monotonic()
+                                log.info("[Noise Nudge] Poll idle without media on session %s, nudging execution", session_id[:8])
+                                try:
+                                    n_code, _, _ = self.request("POST", "/chat/stream", {
+                                        "session_id": session_id,
+                                        "items": [{"type": "text", "text": nudge_prompt}],
+                                    }, timeout=20.0)
+                                    if n_code in (200, 201, 202):
+                                        last_txt, txt_stable, idle_polls = "", 0, 0
+                                        continue
+                                except Exception:
+                                    pass
+                            raise
+                else:
+                    idle_polls = 0
 
             if sub_sid is not None:
                 try:
